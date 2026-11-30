@@ -199,12 +199,7 @@ export class ReplayBuffer {
    * Drain buffered messages up to (and including) the given offset.
    * Messages with offsetMs > maxOffsetMs remain in the buffer for later
    * emission via the normal flushUpTo() path. When maxOffsetMs is omitted,
-   * all messages are drained (equivalent to the old drainAll()).
-   *
-   * Used when returning from a hidden tab state with a replay source.
-   * Draining only messages at or near the current playback position
-   * prevents future messages (e.g., from prefetch) from appearing
-   * before past messages, preserving time ordering.
+   * all messages are drained.
    */
   drainUpTo(maxOffsetMs?: number): ChatMessage[] {
     if (maxOffsetMs == null) {
@@ -245,9 +240,7 @@ export class ReplayBuffer {
    * Drain all buffered messages regardless of their offsetMs.
    *
    * Returns every unconsumed message currently in the buffer (sorted by
-   * offsetMs) and clears the buffer. Used when returning from a hidden
-   * tab state — accumulated replay messages need to be routed through
-   * the backlog controller for gradual emission instead of bursting.
+   * offsetMs) and clears the buffer.
    */
   drainAll(): ChatMessage[] {
     const messages: ChatMessage[] = [];
