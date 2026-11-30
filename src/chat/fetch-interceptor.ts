@@ -117,7 +117,8 @@ function requestUrl(input: RequestInfo | URL): string {
  * @param targetWindow Window whose fetch is used by the page making chat requests.
  * @param getSettings  Callback returning current overlay settings (needed by extractChatEvents).
  * @param onMessages   Called with parsed ChatMessage[] whenever a chat response is intercepted.
- * @returns            Unsubscribe function that restores the original fetch.
+ * @returns            Unsubscribe function that retires clone reads and restores fetch
+ *                     if this interceptor still owns the window binding.
  */
 export function installFetchInterceptor(
   targetWindow: Window & typeof globalThis,
@@ -133,7 +134,8 @@ export function installFetchInterceptor(
   // Capture the current fetch at install time so we chain properly with other patches.
   const originalFetch = targetWindow.fetch;
   const responseIdentityCache = new Set<string>();
-  let isActive = true;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   let inFlightCloneReads = 0;
 
   function interceptedFetch(
@@ -151,6 +153,7 @@ export function installFetchInterceptor(
 
     // Let the original request proceed normally — we only eavesdrop.
     const response = originalFetch.call(this, input, init);
+    if (signal.aborted) return response;
 
     // Reserve clone/read work synchronously so a burst of unresolved chat
     // responses cannot retain an unbounded number of response branches.
@@ -165,13 +168,13 @@ export function installFetchInterceptor(
     void (async () => {
       try {
         const res = await response;
-        if (!isActive) return;
+        if (signal.aborted) return;
         const cloned = res.clone();
 
         // Read once for JSON parsing, but retain only a compact identity after
         // this asynchronous scope completes.
-        const text = await readBoundedChatResponseText(cloned);
-        if (!isActive) return;
+        const text = await readBoundedChatResponseText(cloned, undefined, signal);
+        if (signal.aborted) return;
         if (!rememberResponseIdentity(responseIdentityCache, text)) {
           log.debug('chat.interceptor.skip-duplicate');
           return;
@@ -185,11 +188,13 @@ export function installFetchInterceptor(
           if (events.length > 0) {
             const messages = events.map((e) => e.message);
             log.debug('chat.interceptor.messages-received', { count: messages.length });
-            if (isActive) onMessages(messages);
+            if (!signal.aborted) onMessages(messages);
           }
         }
       } catch (error: unknown) {
-        log.debug('chat.interceptor.parse-failed', { error: String(error) });
+        if (!signal.aborted) {
+          log.debug('chat.interceptor.parse-failed', { error: String(error) });
+        }
         // Silently ignore parse failures — the fallback poll loop handles this.
       } finally {
         inFlightCloneReads--;
@@ -202,7 +207,7 @@ export function installFetchInterceptor(
   targetWindow.fetch = interceptedFetch as typeof window.fetch;
 
   const restore = (): void => {
-    isActive = false;
+    lifetime.abort();
     responseIdentityCache.clear();
     if (targetWindow.fetch === interceptedFetch) {
       targetWindow.fetch = originalFetch;
