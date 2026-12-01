@@ -161,6 +161,88 @@ describe('RuntimeManager', () => {
     return player;
   };
 
+  it('retains admitted pending work through play, duplicate admission, and replacement', () => {
+    const rm = new RuntimeManager(
+      createOpts({ settings: makeDefaults({ backlogMode: 'full', backlogMaxRate: 0 }) })
+    );
+    const player = installPlayer();
+    const video = document.createElement('video');
+    player.append(video);
+    const pending: ChatMessage[] = [];
+    const renderer = {
+      addMessage: vi.fn((message: ChatMessage) => pending.push(message)),
+      requeueAdmittedMessage: vi.fn(),
+      setStandbyStatus: vi.fn(),
+      pauseForVideo: vi.fn(),
+      resumeForVideo: vi.fn(),
+      trimBackgroundQueue: vi.fn(),
+      drainPendingQueue: vi.fn(() =>
+        pending.splice(0).map((message) => ({ message, trackDrops: true }))
+      ),
+      getLaneUtilization: () => 0,
+      laneCount: 8,
+      observability: new ObservabilityReporter(),
+    };
+    const chatSource = { mode: 'live', setPauseReason: vi.fn() };
+    const internal = rm as unknown as {
+      state: string;
+      settings: OverlaySettings;
+      sessionDedup: { clear(): void };
+      renderer: typeof renderer | null;
+      chatSource: typeof chatSource | null;
+      backlogController: {
+        updateConfig(config: { backlogMaxRate: number }): void;
+        drainPending(): ChatMessage[];
+        destroy(): void;
+      } | null;
+      startVideoPauseListeners(): void;
+      stopVideoPauseListeners(): void;
+      routeMessages(messages: ChatMessage[]): void;
+    };
+    internal.state = 'active';
+    internal.settings = makeDefaults({ backlogMode: 'full', backlogMaxRate: 0 });
+    internal.renderer = renderer;
+    internal.chatSource = chatSource;
+    const known: ChatMessage = {
+      id: 'accepted-pending',
+      text: 'pending',
+      content: [{ type: 'text', content: 'pending' }],
+      kind: 'text',
+      timestamp: Date.now(),
+      authorType: 'normal',
+    };
+    try {
+      internal.startVideoPauseListeners();
+      internal.routeMessages([known]);
+      expect(pending).toEqual([known]);
+      video.dispatchEvent(new Event('play'));
+      expect(renderer.drainPendingQueue).toHaveBeenCalledExactlyOnceWith();
+      expect(renderer.resumeForVideo).toHaveBeenCalledExactlyOnceWith();
+      expect(pending).toEqual([]);
+      const backlog = internal.backlogController;
+      if (!backlog) throw new Error('Expected backlog controller after queue transfer');
+      expect(backlog.drainPending()).toEqual([known]);
+
+      internal.sessionDedup.clear();
+      internal.routeMessages([{ ...known }]);
+      expect(renderer.addMessage).toHaveBeenCalledTimes(1);
+
+      const replacement: ChatMessage = { ...known, actionType: 'replace', text: 'new' };
+      internal.routeMessages([replacement]);
+      expect(backlog.drainPending()).toEqual([replacement]);
+      backlog.updateConfig({ backlogMaxRate: 10 });
+      expect(renderer.requeueAdmittedMessage).toHaveBeenCalledExactlyOnceWith(replacement, {
+        trackDrops: true,
+      });
+      internal.routeMessages([{ ...known }]);
+      expect(renderer.addMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      internal.stopVideoPauseListeners();
+      internal.backlogController?.destroy();
+      player.remove();
+    }
+  });
+
   it('constructs without throwing', () => {
     expect(() => new RuntimeManager(createOpts())).not.toThrow();
   });
@@ -1171,7 +1253,9 @@ describe('RuntimeManager', () => {
         resume: vi.fn(),
         clearPausedDuration: vi.fn(),
         trimBackgroundQueue: vi.fn(),
-        drainPendingQueue: vi.fn(() => []),
+        drainPendingQueue: vi.fn<() => Array<{ message: ChatMessage; trackDrops: boolean }>>(
+          () => []
+        ),
         getActiveMessageCount: vi.fn(() => 0),
         getQueueLength: vi.fn(() => 0),
         getMsSinceLastRenderActivity: vi.fn(() => 0),
@@ -1190,6 +1274,9 @@ describe('RuntimeManager', () => {
       const internals = rm as unknown as {
         state: string;
         hiddenSince: number | null;
+        backlogController: {
+          takeRendererPending: (entries: ReturnType<typeof renderer.drainPendingQueue>) => void;
+        } | null;
         renderer: typeof renderer | null;
         chatSource: typeof source | null;
         standbyController: { pause: () => void; resume: () => void; isStandby: () => boolean };
@@ -1270,6 +1357,32 @@ describe('RuntimeManager', () => {
         vi.useRealTimers();
       }
     });
+
+    it.each([false, true])(
+      'transfers actual pending work on foreground return (video paused=%s)',
+      (videoPaused) => {
+        const h = makeHarness(videoPaused);
+        const message: ChatMessage = {
+          id: 'foreground-pending',
+          text: 'pending',
+          content: [{ type: 'text', content: 'pending' }],
+          kind: 'text',
+          timestamp: Date.now(),
+          authorType: 'normal',
+        };
+        const entries = [{ message, trackDrops: true }];
+        const takeRendererPending = vi.fn();
+        h.internals.backlogController = { takeRendererPending };
+        h.renderer.drainPendingQueue.mockReturnValueOnce(entries);
+        try {
+          h.setVisibility('hidden');
+          h.setVisibility('visible');
+          expect(takeRendererPending).toHaveBeenCalledExactlyOnceWith(entries);
+        } finally {
+          h.cleanup();
+        }
+      }
+    );
 
     it('keeps a paused video paused across visibilitychange, pageshow, and resume', () => {
       vi.useFakeTimers();

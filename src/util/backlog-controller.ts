@@ -22,7 +22,12 @@
  */
 
 import type { BacklogMode, ChatMessage, Pauseable } from '@app-types';
+import { getRenderMessageResourceViolation } from '@chat/render-resource-limits';
 import { clearSafeTimeout } from '@piesp/browser-core/async';
+import type {
+  RendererPendingAccounting,
+  RendererPendingMessage,
+} from '@renderer/renderer-contracts';
 import { isPriorityMessage } from '@util/backlog-helpers';
 import { BacklogIndicator } from '@util/backlog-indicator';
 import { BacklogSampler } from '@util/backlog-sampler';
@@ -76,6 +81,8 @@ export class BacklogInjectionController implements Pauseable {
   // oxlint-disable-next-line no-unused-private-class-members -- Security regression tests inspect this counter without widening the production API.
   private trackingRebuildCount = 0;
   private backlogSeenIds = new Set<string>();
+  private rendererOwned = new Map<number, RendererPendingAccounting>();
+  private waitingForRenderer = false;
   private backlogPendingIndices = new Map<string, number>();
   private isActive = false;
   private isInjecting = false;
@@ -111,7 +118,10 @@ export class BacklogInjectionController implements Pauseable {
   /** Callback for replacement targets already accepted outside this backlog. */
   public isKnownMessageId: ((id: string) => boolean) | null = null;
   /** Callback to be set by RuntimeManager */
-  public onBacklogMessage: ((message: ChatMessage) => void) | null = null;
+  public canDeliverRendererPending: (() => boolean) | null = null;
+  public onBacklogMessage:
+    | ((message: ChatMessage, accounting?: RendererPendingAccounting) => void)
+    | null = null;
 
   constructor(
     config: BacklogControllerConfig,
@@ -133,10 +143,19 @@ export class BacklogInjectionController implements Pauseable {
    * When the offset exceeds 64 entries, compacts via slice() to
    * reclaim memory without splice() overhead on every tick.
    */
-  private dequeueBacklog(): ChatMessage | undefined {
+  private dequeueBacklog(): {
+    message: ChatMessage;
+    accounting: RendererPendingAccounting | undefined;
+  } | null {
     while (this.backlogQueueOffset < this.backlogQueue.length) {
-      const dequeuedIndex = this.backlogQueueOffset++;
+      const dequeuedIndex = this.backlogQueueOffset;
       const message = this.backlogQueue[dequeuedIndex];
+      const accounting = this.rendererOwned.get(dequeuedIndex);
+      if (message && accounting !== undefined && this.canDeliverRendererPending?.() === false) {
+        this.waitingForRenderer = true;
+        return null;
+      }
+      this.backlogQueueOffset++;
       this.backlogQueue[dequeuedIndex] = undefined;
       this.ordinarySearchCursor = Math.max(this.ordinarySearchCursor, this.backlogQueueOffset);
       if (!message) continue;
@@ -150,9 +169,9 @@ export class BacklogInjectionController implements Pauseable {
       if (this.backlogQueueOffset > BACKLOG_QUEUE_COMPACT_THRESHOLD) {
         this.compactPendingQueue();
       }
-      return message;
+      return { message, accounting };
     }
-    return undefined;
+    return null;
   }
 
   private rebuildPendingTracking(): void {
@@ -194,9 +213,12 @@ export class BacklogInjectionController implements Pauseable {
     this.ordinarySearchCursor = 0;
     this.backlogSeenIds.clear();
     this.backlogPendingIndices.clear();
+    this.rendererOwned.clear();
+    this.waitingForRenderer = false;
   }
 
   private removePendingIdentity(message: ChatMessage, index: number): void {
+    this.rendererOwned.delete(index);
     if (message.id && this.backlogPendingIndices.get(message.id) === index) {
       this.backlogPendingIndices.delete(message.id);
       this.backlogSeenIds.delete(message.id);
@@ -211,11 +233,16 @@ export class BacklogInjectionController implements Pauseable {
 
   private compactPendingQueue(): void {
     const compacted: ChatMessage[] = [];
+    const rendererOwned = new Map<number, RendererPendingAccounting>();
     for (let index = this.backlogQueueOffset; index < this.backlogQueue.length; index++) {
       const message = this.backlogQueue[index];
-      if (message) compacted.push(message);
+      if (!message) continue;
+      const accounting = this.rendererOwned.get(index);
+      if (accounting !== undefined) rendererOwned.set(compacted.length, accounting);
+      compacted.push(message);
     }
     this.backlogQueue = compacted;
+    this.rendererOwned = rendererOwned;
     this.backlogQueueOffset = 0;
     this.rebuildPendingTracking();
   }
@@ -238,14 +265,19 @@ export class BacklogInjectionController implements Pauseable {
     return null;
   }
 
-  private recordCapacityDrop(message: ChatMessage, reason: BacklogCapacityDropReason): void {
+  private recordCapacityDrop(
+    message: ChatMessage,
+    reason: BacklogCapacityDropReason,
+    accounting: RendererPendingAccounting | undefined
+  ): void {
     const count = ++this.capacityDropCounts[reason];
-    this.observability?.onMessageReceived();
-    this.observability?.onMessageDropped(
-      reason === 'protected-capacity-full' || reason === 'ordinary-capacity-full'
-        ? 'queue_priority'
-        : 'queue_replaced'
-    );
+    if (accounting === undefined) this.observability?.onMessageReceived();
+    if (accounting?.trackDrops !== false)
+      this.observability?.onMessageDropped(
+        reason === 'protected-capacity-full' || reason === 'ordinary-capacity-full'
+          ? 'queue_priority'
+          : 'queue_replaced'
+      );
 
     const details = {
       reason,
@@ -280,8 +312,9 @@ export class BacklogInjectionController implements Pauseable {
       this.backlogQueue[index] = undefined;
       this.pendingCount--;
       this.ordinaryPendingCount--;
+      const accounting = this.rendererOwned.get(index);
       this.removePendingIdentity(message, index);
-      this.recordCapacityDrop(message, 'capacity-reduction-ordinary');
+      this.recordCapacityDrop(message, 'capacity-reduction-ordinary', accounting);
       toRemove--;
     }
 
@@ -296,8 +329,9 @@ export class BacklogInjectionController implements Pauseable {
       if (!message) continue;
       this.backlogQueue[index] = undefined;
       this.pendingCount--;
+      const accounting = this.rendererOwned.get(index);
       this.removePendingIdentity(message, index);
-      this.recordCapacityDrop(message, 'capacity-reduction-protected');
+      this.recordCapacityDrop(message, 'capacity-reduction-protected', accounting);
       toRemove--;
     }
 
@@ -318,51 +352,73 @@ export class BacklogInjectionController implements Pauseable {
    * Replacements update an undelivered entry in place, or are appended when
    * the prior version was already emitted, so ID dedup never discards them.
    */
-  private appendMessage(message: ChatMessage): boolean {
+  private appendMessage(
+    message: ChatMessage,
+    accounting: RendererPendingAccounting | undefined
+  ): boolean {
     const id = message.id;
     if (message.actionType === 'replace') {
       if (!id) return false;
       const pendingIndex = this.backlogPendingIndices.get(id);
       if (pendingIndex !== undefined) {
+        if (this.rendererOwned.has(pendingIndex) && getRenderMessageResourceViolation(message)) {
+          return false;
+        }
         const previous = this.backlogQueue[pendingIndex];
         if (previous && !BacklogInjectionController.isProtectedPendingMessage(previous)) {
           this.ordinaryPendingCount--;
         }
+        if (accounting !== undefined && !this.rendererOwned.has(pendingIndex))
+          this.rendererOwned.set(pendingIndex, accounting);
         this.backlogQueue[pendingIndex] = message;
         return false;
       }
 
-      if (this.isKnownMessageId?.(id) !== true) return false;
-    } else if (id && (this.backlogSeenIds.has(id) || this.isKnownMessageId?.(id) === true)) {
+      if (accounting === undefined && this.isKnownMessageId?.(id) !== true) return false;
+    } else if (id && this.backlogSeenIds.has(id)) {
+      const pendingIndex = this.backlogPendingIndices.get(id);
+      if (
+        accounting !== undefined &&
+        pendingIndex !== undefined &&
+        !this.rendererOwned.has(pendingIndex)
+      )
+        this.rendererOwned.set(pendingIndex, accounting);
+      return false;
+    } else if (id && accounting === undefined && this.isKnownMessageId?.(id) === true) {
       return false;
     }
 
-    return this.appendValidatedMessage(message);
+    return this.appendValidatedMessage(message, accounting);
   }
 
-  private appendValidatedMessage(message: ChatMessage): boolean {
+  private appendValidatedMessage(
+    message: ChatMessage,
+    accounting: RendererPendingAccounting | undefined
+  ): boolean {
     if (this.pendingCount >= this.pendingCapacity) {
       if (!BacklogInjectionController.isProtectedPendingMessage(message)) {
-        this.recordCapacityDrop(message, 'ordinary-capacity-full');
+        this.recordCapacityDrop(message, 'ordinary-capacity-full', accounting);
         return false;
       }
       if (this.ordinaryPendingCount === 0) {
-        this.recordCapacityDrop(message, 'protected-capacity-full');
+        this.recordCapacityDrop(message, 'protected-capacity-full', accounting);
         return false;
       }
 
       const replacementIndex = this.findOldestOrdinaryIndex();
       if (replacementIndex === null) {
-        this.recordCapacityDrop(message, 'protected-capacity-full');
+        this.recordCapacityDrop(message, 'protected-capacity-full', accounting);
         return false;
       }
       const evicted = this.backlogQueue[replacementIndex];
       if (!evicted) return false;
+      const evictedTrackDrops = this.rendererOwned.get(replacementIndex);
       this.removePendingIdentity(evicted, replacementIndex);
       this.backlogQueue[replacementIndex] = message;
       this.ordinaryPendingCount--;
       this.addPendingIdentity(message, replacementIndex);
-      this.recordCapacityDrop(evicted, 'overflow-ordinary-evicted');
+      if (accounting !== undefined) this.rendererOwned.set(replacementIndex, accounting);
+      this.recordCapacityDrop(evicted, 'overflow-ordinary-evicted', evictedTrackDrops);
       return true;
     }
 
@@ -373,13 +429,17 @@ export class BacklogInjectionController implements Pauseable {
       this.ordinaryPendingCount++;
     }
     this.addPendingIdentity(message, pendingIndex);
+    if (accounting !== undefined) this.rendererOwned.set(pendingIndex, accounting);
     return true;
   }
 
-  private appendUniqueMessages(messages: readonly ChatMessage[]): number {
+  private appendUniqueMessages(
+    messages: readonly ChatMessage[],
+    ownership?: ReadonlyMap<ChatMessage, RendererPendingAccounting>
+  ): number {
     let added = 0;
     for (const message of messages) {
-      if (this.appendMessage(message)) added++;
+      if (this.appendMessage(message, ownership?.get(message))) added++;
     }
     return added;
   }
@@ -395,11 +455,15 @@ export class BacklogInjectionController implements Pauseable {
    * The controller's normal pending maps double as the bounded candidate
    * identity state, then are cleared before the sampled result is enqueued.
    */
-  private collectInitialCandidates(messages: readonly ChatMessage[], now: number): ChatMessage[] {
+  private collectInitialCandidates(
+    messages: readonly ChatMessage[],
+    now: number,
+    ownership?: ReadonlyMap<ChatMessage, RendererPendingAccounting>
+  ): ChatMessage[] {
     this.clearPendingState();
     for (const message of messages) {
       if (!this.isInitialMessageInMode(message, now)) continue;
-      this.appendMessage(message);
+      this.appendMessage(message, ownership?.get(message));
     }
 
     const candidates = this.drainPending();
@@ -409,14 +473,39 @@ export class BacklogInjectionController implements Pauseable {
 
   // ── Public API ───────────────────────────────────────────
 
-  /** Called when initial seed messages arrive */
   startBacklogInjection(messages: ChatMessage[]): void {
+    this.startInjectionWithMessages(messages);
+  }
+
+  /** Take over messages removed from the current renderer's pending queue. */
+  takeRendererPending(entries: RendererPendingMessage[]): void {
+    const ownership = new Map(entries.map(({ message, ...accounting }) => [message, accounting]));
+    this.startInjectionWithMessages(
+      entries.map(({ message }) => message),
+      ownership
+    );
+  }
+
+  /** Keep replacements in their transferred slot and block duplicate adds. */
+  consumeRendererPendingUpdate(message: ChatMessage): boolean {
+    if (!message.id || this.rendererOwned.size === 0) return false;
+    const index = this.backlogPendingIndices.get(message.id);
+    if (index === undefined || !this.rendererOwned.has(index)) return false;
+    if (message.actionType === 'replace')
+      this.appendMessage(message, this.rendererOwned.get(index));
+    return true;
+  }
+
+  private startInjectionWithMessages(
+    messages: ChatMessage[],
+    ownership?: ReadonlyMap<ChatMessage, RendererPendingAccounting>
+  ): void {
     if (messages.length === 0) return;
 
     // If already injecting, queue additional messages into the existing
     // injection rather than resetting state and losing progress.
     if (this.isActive) {
-      const added = this.appendUniqueMessages(messages);
+      const added = this.appendUniqueMessages(messages, ownership);
       this.syncTotalBacklog();
       if (added > 0) {
         log.debug('backlog.injection-queued', { added, total: this.totalBacklog });
@@ -428,7 +517,7 @@ export class BacklogInjectionController implements Pauseable {
     // messages into the existing backlog rather than replacing the queue
     // and silently discarding pending messages.
     if (this.paused && this.backlogQueue.length > 0) {
-      const added = this.appendUniqueMessages(messages);
+      const added = this.appendUniqueMessages(messages, ownership);
       this.syncTotalBacklog();
       if (added > 0) {
         log.debug('backlog.paused-merge', { added, total: this.totalBacklog });
@@ -443,7 +532,7 @@ export class BacklogInjectionController implements Pauseable {
     }
 
     const now = Date.now();
-    const candidates = this.collectInitialCandidates(messages, now);
+    const candidates = this.collectInitialCandidates(messages, now, ownership);
     if (this.config.backlogMode === 'recent') {
       log.debug('backlog.recent-filtered', {
         total: messages.length,
@@ -461,8 +550,10 @@ export class BacklogInjectionController implements Pauseable {
     this.processedBacklog = 0;
 
     // Priority work remains first, but is metered through the same queue.
-    for (const message of priorityMessages) this.appendValidatedMessage(message);
-    for (const message of normalMessages) this.appendValidatedMessage(message);
+    for (const message of priorityMessages)
+      this.appendValidatedMessage(message, ownership?.get(message));
+    for (const message of normalMessages)
+      this.appendValidatedMessage(message, ownership?.get(message));
     this.syncTotalBacklog();
     this.isActive = this.totalBacklog > 0;
     this.injectionStartTime = now;
@@ -521,14 +612,24 @@ export class BacklogInjectionController implements Pauseable {
    * of the queue, without modifying the controller's internal state
    * (caller should destroy() afterward).
    */
-  drainPending(): ChatMessage[] {
+  drainPending(forNewRenderer = false): ChatMessage[] {
     if (!this.isActive && this.backlogQueueLength === 0) return [];
     const messages: ChatMessage[] = [];
     for (let i = this.backlogQueueOffset; i < this.backlogQueue.length; i++) {
       const msg = this.backlogQueue[i];
-      if (msg !== undefined) messages.push(msg);
+      if (msg === undefined) continue;
+      // A new renderer has no old replacement target. Re-admit the latest undelivered content.
+      messages.push(
+        forNewRenderer && this.rendererOwned.has(i) && msg.actionType === 'replace'
+          ? { ...msg, actionType: 'add' }
+          : msg
+      );
     }
     return messages;
+  }
+
+  resumeRendererPending(): void {
+    if (this.waitingForRenderer && !this.paused) this.startInjection();
   }
 
   /** Pause/resume injection when the render queue is overloaded */
@@ -554,6 +655,7 @@ export class BacklogInjectionController implements Pauseable {
     this.processedBacklog = 0;
     this.isKnownMessageId = null;
     this.onBacklogMessage = null;
+    this.canDeliverRendererPending = null;
   }
 
   // ── Injection lifecycle ──────────────────────────────────
@@ -592,18 +694,26 @@ export class BacklogInjectionController implements Pauseable {
       return;
     }
 
-    const message = this.dequeueBacklog();
-    if (!message) {
-      this.finishBacklogInjection();
+    this.waitingForRenderer = false;
+    const next = this.dequeueBacklog();
+    if (!next) {
+      if (this.waitingForRenderer) {
+        this.isInjecting = false;
+        this.injectionTimer = clearSafeTimeout(this.injectionTimer);
+      } else {
+        this.finishBacklogInjection();
+      }
       return;
     }
+    const { message, accounting } = next;
     message.isBacklog = true;
     this.processedBacklog++;
 
     const progress = this.totalBacklog > 0 ? this.processedBacklog / this.totalBacklog : 1;
     this.observability?.updateBacklogProgress(progress);
     this.indicator.update(this.processedBacklog, this.totalBacklog);
-    this.onBacklogMessage?.(message);
+    if (accounting !== undefined) this.onBacklogMessage?.(message, accounting);
+    else this.onBacklogMessage?.(message);
 
     if (!this.isActive) return;
     // Delivery can synchronously signal renderer congestion. Do not leave a

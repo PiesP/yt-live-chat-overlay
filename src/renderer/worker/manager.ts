@@ -15,6 +15,7 @@
 import type { AccessibleChatMessage, ChatMessage, OverlaySettings } from '@app-types';
 import type { Overlay } from '@app/overlay';
 import { createWorkerUrl, workerSupported } from '@platform/worker-factory';
+import type { PresentationAccounting } from '@renderer/renderer-contracts';
 import { createLogger } from '@util/logging';
 import type { ObservabilityReporter } from '@util/observability';
 
@@ -59,7 +60,7 @@ export interface WorkerRecoveryMessage {
   /** Present only for a validated, current-epoch active Worker message. */
   activeMotion?: WorkerRecoveryMotion;
   /** A timed-out Worker may have drawn this retained message after its last report. */
-  presentationAccounting?: 'reported' | 'unknown';
+  presentationAccounting?: PresentationAccounting;
 }
 
 export interface WorkerRecoveryMotion

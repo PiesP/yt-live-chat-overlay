@@ -741,7 +741,7 @@ export class RuntimeManager {
    * Drain backlog first so a continuing restart can re-inject it later.
    */
   private restartChatSourceSoft(): void {
-    const pendingBacklog = this.backlogController?.drainPending() ?? [];
+    const pendingBacklog = this.backlogController?.drainPending(true) ?? [];
     this.sessionGeneration += 1;
     // Clear identity before disposal so re-entrant notifications cannot
     // match a retiring session.
@@ -1332,9 +1332,14 @@ export class RuntimeManager {
     );
 
     this.backlogController.isKnownMessageId = (id) => this.sessionDedup.has(id);
-    this.backlogController.onBacklogMessage = (msg) => {
-      if (!this.acceptForRenderer(msg, msg.actionType === 'replace')) return;
-      renderer.addMessage(msg);
+    this.backlogController.canDeliverRendererPending = () => !renderer.isVideoPaused;
+    this.backlogController.onBacklogMessage = (msg, accounting) => {
+      if (accounting) {
+        if (msg.id) this.sessionDedup.mark(msg.id);
+        renderer.requeueAdmittedMessage(msg, accounting);
+      } else if (this.acceptForRenderer(msg, msg.actionType === 'replace')) {
+        renderer.addMessage(msg);
+      }
     };
 
     renderer.onBacklogPauseChange = (paused: boolean) => {
@@ -1589,7 +1594,7 @@ export class RuntimeManager {
         if (pendingMessages && pendingMessages.length > 0 && this.renderer) {
           log.info('runtime.foreground.video-paused-backlog', { count: pendingMessages.length });
           this.ensureBacklogController(this.renderer);
-          this.backlogController?.startBacklogInjection(pendingMessages);
+          this.backlogController?.takeRendererPending(pendingMessages);
         }
         this.chatSource?.setPauseReason('visibility', false);
         this.clearHidden();
@@ -1617,7 +1622,7 @@ export class RuntimeManager {
       const pendingMessages = this.renderer?.drainPendingQueue();
       if (pendingMessages && pendingMessages.length > 0 && this.renderer) {
         this.ensureBacklogController(this.renderer);
-        this.backlogController?.startBacklogInjection(pendingMessages);
+        this.backlogController?.takeRendererPending(pendingMessages);
       } else {
         this.renderer?.trimBackgroundQueue();
       }
@@ -1774,11 +1779,12 @@ export class RuntimeManager {
           const pendingMessages = this.renderer?.drainPendingQueue();
           if (pendingMessages && pendingMessages.length > 0 && this.renderer) {
             this.ensureBacklogController(this.renderer);
-            this.backlogController?.startBacklogInjection(pendingMessages);
+            this.backlogController?.takeRendererPending(pendingMessages);
           } else {
             this.renderer?.trimBackgroundQueue();
           }
           this.renderer?.resumeForVideo();
+          this.backlogController?.resumeRendererPending();
           this.chatSource?.setPauseReason('video', false);
         }
       },
@@ -1925,16 +1931,10 @@ export class RuntimeManager {
     }
   }
 
-  /**
-   * Accept a message for rendering only if its id has not been rendered
-   * already in this session.  This guard survives renderer resets so that
-   * replayLatestMessages and backlog re-injection never re-emit messages
-   * that were already shown on screen.
-   *
-   * Messages without an id (rare edge case) are always accepted.
-   */
+  /** Record admission before handing new work to the renderer. */
   private acceptForRenderer(message: ChatMessage, knownBacklogReplacement = false): boolean {
     if (!message.id) return true;
+    if (this.backlogController?.consumeRendererPendingUpdate(message)) return false;
     // Only a replacement for a message already accepted in this session may
     // bypass normal deduplication. The backlog controller can additionally
     // attest that it replaced a still-pending entry with the same ID.
