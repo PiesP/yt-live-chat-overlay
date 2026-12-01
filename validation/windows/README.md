@@ -1379,3 +1379,25 @@ and `locale-domains.json` retain the observations and cleanup. Review the PNGs
 with the controller's source/core, build/bundle hashes and installed browser
 version. This artifact fixture does not qualify extension installation,
 Translator model availability, live YouTube, or the unrelated native/PiP flows.
+
+## Installed Edge clone-reader retirement
+
+Place exactly `{"scenario":"clone-reader-retirement"}` in the ignored
+`validation/windows/inputs/clone-reader-retirement.json` and run installed Edge
+with `--browser msedge --mode desktop --installation extension`. Use a fresh
+extension installation without other selectors, extension-upgrade input, or public URLs.
+
+The fixture routes a private live-watch page and holds the original native
+Response stream open across a same-document navigation. It requires the
+installed overlay's clone reader to unlock and reach EOF before the original
+closes. It then checks the original Response identity and all 27 original
+bytes, zero source cancellations, and a working fetch wrapper in the next
+session. The extension's packaged scripts run unchanged. The receipt records
+the installation and bridge, the page outcome, and normal browser and profile
+cleanup. This fixture uses a controlled page with no live YouTube or media
+playback evidence.
+
+For an isolated comparison checkout known to contain the old behavior, add
+`"comparisonOnly":true` to the selector object. This arm requires the clone to
+remain locked until the original closes and reports reproduced. A reproduced
+comparison is evidence of the regression on that checkout.

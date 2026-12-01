@@ -12,6 +12,7 @@ import {
   runChromeInstallation,
   runNaturalChromeQualification,
 } from './chrome-install.ts';
+import { readCloneReaderSelector } from './clone-reader-retirement.ts';
 import { runFirefoxInstallation } from './firefox-install.ts';
 
 type LiveObservation = { mode: 'duration'; duration_seconds: 1200 };
@@ -48,6 +49,17 @@ export async function run(options: InstallationOptions) {
     assert.equal(options.headless ?? false, false, 'Composition runtime requires headed Edge');
     assert.equal(liveObservation, null, 'Composition runtime cannot use duration observation');
     assert.deepEqual(options.liveUrls ?? [], [], 'Composition runtime cannot use public live URLs');
+  }
+  if (await readCloneReaderSelector(options.root)) {
+    assert.equal(options.browserName, 'msedge', 'Clone-reader retirement requires installed Edge');
+    assert.equal(
+      options.installation,
+      'extension',
+      'Clone-reader retirement requires the extension'
+    );
+    assert.equal(options.headless ?? false, false, 'Clone-reader retirement requires headed Edge');
+    assert.equal(liveObservation, null, 'Clone-reader retirement cannot use duration observation');
+    assert.deepEqual(options.liveUrls ?? [], [], 'Clone-reader retirement cannot use public URLs');
   }
   const qualification = await readNaturalChromeQualification(options.root);
   if (qualification !== null) {
