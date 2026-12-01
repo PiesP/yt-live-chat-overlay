@@ -1762,16 +1762,13 @@ export class CanvasRenderer implements RuntimeRenderer {
       const dims = this.overlay.getDimensions();
       if (!dims) return;
 
-      // ── Peek-based drain: messages stay in queue until placement succeeds ──
       // Previously, drainQueue used a dequeue→retry→refill cycle with a skip
       // limit.  When the limit was exceeded (4+ consecutive collisions in a
       // single frame), dequeued messages beyond the limit were permanently lost
       // — removed from the queue but never added to retryQueue.
       //
-      // Snapshot the queue and try a bounded, rotating set of candidates,
-      // and only remove (removeAll) those that were successfully placed.
-      // Messages that fail placement stay in the queue for the next frame.
-      // This guarantees zero message loss from internal queue management.
+      // Try a bounded, rotating set from the queue snapshot. Remove placed
+      // and permanently oversized messages. Keep transient failures queued.
       const eligible = this.pendingQueue
         .toArray()
         .filter((message) => !this.capacityDeferred.has(message));

@@ -140,6 +140,86 @@ describe('Canvas drain batch bookkeeping', () => {
     expect(queue.map((m) => m.id)).toEqual(Array.from({ length: 90 }, (_, id) => id));
   });
 
+  it('matches reserved service and retains transient failures across mixed bursts', () => {
+    type Message = { id: number; priority: number };
+    const queue = new HighFirstPriorityBucketQueue<Message>();
+    let pending: Message[] = [];
+    const cursors = new Map<number, Message>();
+    const lastAttempted = new Map<number, number>();
+    const priorityOf = (message: Message) => message.priority;
+    let resume: number | undefined;
+    let expectedResume: number | undefined;
+    let state = 0x39ac8217;
+    const next = (limit: number) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return (state >>> 16) % limit;
+    };
+
+    for (let frame = 0; frame < 36; frame++) {
+      const arrivals = 18 + next(15);
+      for (let index = 0; index < arrivals; index++) {
+        const message = { id: frame * 100 + index, priority: [200, 0, -50][next(3)] ?? 0 };
+        pending.push(message);
+        queue.enqueue(message, message.priority);
+      }
+      const priorities = [...new Set(pending.map(priorityOf))].sort((a, b) => b - a);
+      const start = priorities.indexOf(expectedResume ?? Number.NaN);
+      const ordered =
+        start < 0 ? priorities : [...priorities.slice(start), ...priorities.slice(0, start)];
+      let extra = 32 - ordered.length;
+      const expected = ordered.flatMap((priority) => {
+        const members = pending.filter((message) => message.priority === priority);
+        const count = 1 + Math.min(extra, members.length - 1);
+        extra -= count - 1;
+        const after =
+          1 + members.findIndex((message) => message.id === lastAttempted.get(priority));
+        return [...members.slice(after), ...members.slice(0, after)].slice(0, count);
+      });
+
+      const selected = selectDrainCandidates(
+        queue.toArray(),
+        priorityOf,
+        cursors,
+        undefined,
+        resume
+      );
+      expect(
+        selected.map((message) => message.id),
+        `frame ${frame} assignments`
+      ).toEqual(expected.map((message) => message.id));
+      const budget = 4 + next(29);
+      const attempts = expected.slice(0, budget);
+      const results = attempts.map(() => next(4));
+      const removed = new Set(attempts.filter((_, index) => results[index] !== 0));
+      for (const message of attempts) lastAttempted.set(message.priority, message.id);
+      const batch = createDrainBatch(selected);
+      for (const [index, message] of selected.slice(0, budget).entries()) {
+        cursors.set(message.priority, message);
+        recordDrainResult(batch, message, {
+          placed: (results[index] ?? 0) >= 2,
+          oversized: results[index] === 1,
+        });
+      }
+      commitDrainBatch(queue, batch);
+      pending = pending.filter((message) => !removed.has(message));
+      expect(queue.toArray(), `frame ${frame} remaining order`).toEqual(
+        [...pending].sort((a, b) => b.priority - a.priority)
+      );
+
+      const last = attempts.at(-1);
+      const attemptedPriorities = [...new Set(expected.map(priorityOf))];
+      expectedResume = undefined;
+      resume = undefined;
+      if (last && attempts.length < expected.length && attemptedPriorities.length > 1) {
+        const nextGroup =
+          (attemptedPriorities.indexOf(last.priority) + 1) % attemptedPriorities.length;
+        expectedResume = attemptedPriorities[nextGroup];
+        resume = nextDrainPriority(selected, priorityOf, last.priority);
+      }
+      expect(resume, `frame ${frame} continuation`).toBe(expectedResume);
+    }
+  });
+
   it('visits high priority first and resumes another group after a time-budget interruption', () => {
     const queue = [
       ...Array.from({ length: 40 }, (_, id) => ({ id, priority: 100 })),
