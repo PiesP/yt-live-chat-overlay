@@ -28,6 +28,7 @@ import * as liveRenderingModule from '../../../validation/windows/live-rendering
 import * as naturalChromeModule from '../../../validation/windows/natural-chrome.ts';
 
 const {
+  capturePublicOpacitySettings,
   cleanupChromeInstallation,
   enableDeveloperMode,
   readOwnedBrowserProcessId,
@@ -50,6 +51,85 @@ const {
   readBoundedPackagedResource,
   readBundledUserscriptVersion,
 } = chromeInstallModule;
+
+describe('public opacity settings snapshot', () => {
+  it('waits for the handle within the remaining budget and captures the same document', async () => {
+    const settings = { outline: { enabled: true, opacity: 0.8 } };
+    const getSettings = vi.fn(() => settings);
+    const dispose = vi.fn(async () => {});
+    const waitForFunction = vi.fn(async (read: () => unknown) => {
+      const script = `(${read})()`;
+      expect(runInNewContext(script, { window: {} })).toBe(false);
+      const snapshot: unknown = runInNewContext(script, {
+        window: { __ytChatOverlay: { getSettings } },
+        performance: { timeOrigin: 51 },
+      });
+      return { jsonValue: async () => snapshot, dispose };
+    });
+    const page = { waitForFunction } as unknown as Page;
+
+    expect(await capturePublicOpacitySettings(page, 1400)).toEqual({
+      status: 'captured',
+      settings,
+      timeOrigin: 51,
+    });
+    expect(waitForFunction).toHaveBeenCalledWith(expect.any(Function), undefined, {
+      timeout: 1400,
+    });
+    expect(getSettings).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('caps waits and distinguishes a missing handle from a browser evaluation error', async () => {
+    const waitForFunction = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error('private timeout details'), { name: 'TimeoutError' })
+      )
+      .mockRejectedValueOnce(new Error('private evaluation details'));
+    const page = { waitForFunction } as unknown as Page;
+
+    expect(await capturePublicOpacitySettings(page, 0)).toEqual({
+      status: 'unverified',
+      reason: 'page-budget-exhausted',
+    });
+    expect(waitForFunction).not.toHaveBeenCalled();
+    expect(await capturePublicOpacitySettings(page, 12_000)).toEqual({
+      status: 'unverified',
+      reason: 'handle-unavailable',
+    });
+    expect(waitForFunction).toHaveBeenCalledWith(expect.any(Function), undefined, {
+      timeout: 10_000,
+    });
+    expect(await capturePublicOpacitySettings(page, 1000)).toEqual({
+      status: 'unverified',
+      reason: 'evaluation-failed',
+    });
+  });
+
+  it('reports a settings read failure without serializing the page exception', async () => {
+    const dispose = vi.fn(async () => {});
+    const waitForFunction = vi.fn(async (read: () => unknown) => {
+      const snapshot: unknown = runInNewContext(`(${read})()`, {
+        window: {
+          __ytChatOverlay: {
+            getSettings() {
+              throw new Error('private settings details');
+            },
+          },
+        },
+      });
+      return { jsonValue: async () => snapshot, dispose };
+    });
+    const page = { waitForFunction } as unknown as Page;
+
+    expect(await capturePublicOpacitySettings(page, 1000)).toEqual({
+      status: 'unverified',
+      reason: 'read-failed',
+    });
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+});
 
 function playbackPage(video: {
   muted: boolean;

@@ -70,6 +70,7 @@ type AdRedirect = {
   resourceError: string | null;
 };
 type AdCorsMessage = { source: string; destination: string };
+type ObservedAdCorsMessage = AdCorsMessage & { order: number; commit: Commit | null };
 type DiscardedAdHop = {
   route: 'source' | 'destination' | 'youtube-other' | 'google-other' | 'other' | 'unusable-url';
   redirectResponsePresent: boolean;
@@ -86,6 +87,11 @@ type DiscardedAdTrace = {
   hops: DiscardedAdHop[];
   continuityLost: boolean;
   omittedHops: number;
+  terminal: 'finished' | 'missing-allow-origin' | 'other-failure' | 'multiple' | null;
+  resourceError: string | null;
+  resourceErrors: number;
+  terminalBeforeLaterHop: boolean;
+  lastHopOrder: number;
 };
 
 const SETUP_MS = 3_000;
@@ -304,7 +310,7 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const commits: Commit[] = [];
   const adRedirects = new Map<string, AdRedirect>();
   const discardedAdTraces = new Map<string, DiscardedAdTrace>();
-  const adCorsMessages: AdCorsMessage[] = [];
+  const adCorsMessages: ObservedAdCorsMessage[] = [];
   const pageAdObservation = {
     sourceRequests: 0,
     destinationRequests: 0,
@@ -337,6 +343,8 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   let adRedirectOverflow = 0;
   let discardedAdTraceOverflow = 0;
   let adCorsMessageOverflow = 0;
+  let eventOrder = 0;
+  let currentWatchCommit: Commit | null = null;
   let active = true;
   let finished = false;
   let state: 'ready' | 'unavailable' = 'unavailable';
@@ -365,10 +373,23 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
       hops: [hop],
       continuityLost: !hop.redirectResponsePresent,
       omittedHops: 0,
+      terminal: null,
+      resourceError: null,
+      resourceErrors: 0,
+      terminalBeforeLaterHop: false,
+      lastHopOrder: eventOrder,
     });
+  };
+  const noteDiscardedTerminal = (
+    id: string,
+    outcome: 'finished' | 'missing-allow-origin' | 'other-failure'
+  ) => {
+    const trace = discardedAdTraces.get(id);
+    if (trace) trace.terminal = trace.terminal === null ? outcome : 'multiple';
   };
   const onRequest = (payload: unknown) => {
     if (!active) return;
+    eventOrder++;
     const event = record(payload);
     const request = record(event?.request);
     const id = boundedId(event?.requestId);
@@ -381,6 +402,9 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     if (!id) return;
     const discarded = discardedAdTraces.get(id);
     if (discarded) {
+      discarded.lastHopOrder = eventOrder;
+      discarded.terminalBeforeLaterHop ||=
+        discarded.terminal !== null || discarded.resourceErrors > 0;
       if (!discarded.continuityLost && discarded.hops.length < MAX_DISCARDED_AD_HOPS) {
         const hop = discardedAdHop(event, url, ad, discarded.source);
         discarded.hops.push(hop);
@@ -512,19 +536,22 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const onFinished = (payload: unknown) => {
     if (!active) return;
     const event = record(payload);
-    const entry = requests.get(boundedId(event?.requestId) ?? '');
+    const id = boundedId(event?.requestId) ?? '';
+    noteDiscardedTerminal(id, 'finished');
+    const entry = requests.get(id);
     if (entry) entry.finished = true;
   };
   const onFailed = (payload: unknown) => {
     if (!active) return;
     const event = record(payload);
-    const ad = adRedirects.get(boundedId(event?.requestId) ?? '');
-    if (ad) {
-      ad.missingAllowOrigin =
-        record(event?.corsErrorStatus)?.corsError === 'MissingAllowOriginHeader' &&
-        event?.errorText === 'net::ERR_FAILED';
-    }
-    const entry = requests.get(boundedId(event?.requestId) ?? '');
+    const id = boundedId(event?.requestId) ?? '';
+    const missingAllowOrigin =
+      record(event?.corsErrorStatus)?.corsError === 'MissingAllowOriginHeader' &&
+      event?.errorText === 'net::ERR_FAILED';
+    const ad = adRedirects.get(id);
+    if (ad) ad.missingAllowOrigin = missingAllowOrigin;
+    noteDiscardedTerminal(id, missingAllowOrigin ? 'missing-allow-origin' : 'other-failure');
+    const entry = requests.get(id);
     if (!entry) return;
     entry.failed = true;
     const reason = event?.blockedReason;
@@ -535,6 +562,7 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     if (!active) return;
     const frame = record(record(payload)?.frame);
     if (!frame || frame.parentId !== undefined) return;
+    currentWatchCommit = null;
     const frameId = boundedId(frame.id);
     const loaderId = boundedId(frame.loaderId);
     const identity =
@@ -542,11 +570,13 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         ? options.classifyUrl(frame.url)
         : null;
     if (!frameId || !loaderId || !identity?.watchDocumentSha256) return;
-    commits.push({ frameId, loaderId, watchSha: identity.watchDocumentSha256 });
+    currentWatchCommit = { frameId, loaderId, watchSha: identity.watchDocumentSha256 };
+    commits.push(currentWatchCommit);
     if (commits.length > MAX_COMMITS) commits.shift();
   };
   const onLog = (payload: unknown) => {
     if (!active) return;
+    eventOrder++;
     const entry = record(record(payload)?.entry);
     if (typeof entry?.text !== 'string') return;
     if (entry.text.length > 4096) {
@@ -570,18 +600,28 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
       const message = adCorsMessage(entry.text);
       if (message) {
         bump('cdpCorsLogAccepted');
-        if (adCorsMessages.length < MAX_AD_REQUESTS) adCorsMessages.push(message);
-        else adCorsMessageOverflow = Math.min(65_535, adCorsMessageOverflow + 1);
+        if (adCorsMessages.length < MAX_AD_REQUESTS) {
+          adCorsMessages.push({ ...message, order: eventOrder, commit: currentWatchCommit });
+        } else adCorsMessageOverflow = Math.min(65_535, adCorsMessageOverflow + 1);
       }
     }
-    const ad = adRedirects.get(boundedId(entry.networkRequestId) ?? '');
+    const id = boundedId(entry.networkRequestId) ?? '';
     const resourceError =
       entry.level === 'error' && entry.text === 'Failed to load resource: net::ERR_FAILED';
     const resourceHint = resourceError && adRouteHint(entry.url);
     if (resourceHint) bump('cdpResourceErrorHint');
     if ((corsLogHint || resourceHint) && boundedId(entry.workerId)) bump('cdpAdLogWithWorkerId');
-    if (resourceError) {
-      if (ad && entry.source === 'network') ad.resourceError = adRoute(entry.url)?.sha ?? null;
+    if (resourceError && entry.source === 'network') {
+      const ad = adRedirects.get(id);
+      const discarded = discardedAdTraces.get(id);
+      if (ad || discarded) {
+        const route = adRoute(entry.url);
+        if (ad) ad.resourceError = route?.sha ?? null;
+        if (discarded) {
+          discarded.resourceError = route?.kind === 'destination' ? route.sha : null;
+          discarded.resourceErrors = Math.min(65_535, discarded.resourceErrors + 1);
+        }
+      }
     }
     const warning = options.classifyWarning(entry.text);
     if (!warning.ownedResourcePath) return;
@@ -704,19 +744,67 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         adCorsMessageOverflow,
         adObservation: state === 'ready' ? adObservation : null,
         pageAdObservation,
-        discardedAdTraces: [...discardedAdTraces].map(([id, trace]) => ({
-          requestIdSha256: digest(id),
-          sourceUrlSha256: trace.source.source,
-          rejectionReason: trace.rejectionReason,
-          watchDocumentSha256:
+        discardedAdTraces: [...discardedAdTraces].map(([id, trace]) => {
+          const watchDocumentSha256 =
             commits.find(
               (commit) =>
                 commit.frameId === trace.source.frameId && commit.loaderId === trace.source.loaderId
-            )?.watchSha ?? null,
-          hops: trace.hops,
-          continuityLost: trace.continuityLost,
-          omittedHops: trace.omittedHops,
-        })),
+            )?.watchSha ?? null;
+          const finalHop = trace.hops.at(-1);
+          const destination = finalHop?.destinationSha256 ?? null;
+          const resourceErrorLinked =
+            destination !== null &&
+            trace.resourceErrors === 1 &&
+            trace.resourceError === destination;
+          const matchingCorsMessages =
+            destination === null
+              ? 0
+              : adCorsMessages.filter(
+                  (message) =>
+                    message.source === trace.source.source &&
+                    message.destination === destination &&
+                    message.order > trace.lastHopOrder &&
+                    message.commit?.frameId === trace.source.frameId &&
+                    message.commit.loaderId === trace.source.loaderId
+                ).length;
+          // A same-source attempt with missing hop evidence may own the unkeyed log.
+          const sourceTraceCount =
+            [...adRedirects.values()].filter((ad) => ad.source === trace.source.source).length +
+            [...discardedAdTraces.values()].filter(
+              (candidate) => candidate.source.source === trace.source.source
+            ).length;
+          return {
+            requestIdSha256: digest(id),
+            sourceUrlSha256: trace.source.source,
+            rejectionReason: trace.rejectionReason,
+            watchDocumentSha256,
+            hops: trace.hops,
+            continuityLost: trace.continuityLost,
+            omittedHops: trace.omittedHops,
+            terminal: trace.terminal,
+            terminalBeforeLaterHop: trace.terminalBeforeLaterHop,
+            resourceErrorLinked,
+            matchingCorsMessages,
+            uniqueObservedTerminalPair:
+              watchDocumentSha256 !== null &&
+              trace.terminal === 'missing-allow-origin' &&
+              resourceErrorLinked &&
+              matchingCorsMessages === 1 &&
+              sourceTraceCount === 1 &&
+              !trace.terminalBeforeLaterHop &&
+              !trace.continuityLost &&
+              trace.omittedHops === 0 &&
+              adRedirectOverflow === 0 &&
+              discardedAdTraceOverflow === 0 &&
+              adCorsMessageOverflow === 0 &&
+              trace.source.destination === null &&
+              trace.hops[0]?.previousWasSource === true &&
+              finalHop?.campaignMatches === true &&
+              trace.hops.every(
+                (hop) => hop.frameMatches && hop.loaderMatches && hop.redirectStatus === 302
+              ),
+          };
+        }),
         adRedirects: [...adRedirects].map(([id, ad]) => {
           const commit = commits.find(
             (item) => item.frameId === ad.frameId && item.loaderId === ad.loaderId

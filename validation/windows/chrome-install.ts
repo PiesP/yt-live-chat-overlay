@@ -279,6 +279,56 @@ export async function preparePublicVideoPlayback(page: Page): Promise<WorkflowSt
       };
     });
 }
+
+type PublicOpacitySettings = ReturnType<NonNullable<Window['__ytChatOverlay']>['getSettings']>;
+type PublicOpacitySnapshot =
+  | { status: 'captured'; settings: PublicOpacitySettings; timeOrigin: number }
+  | {
+      status: 'unverified';
+      reason: 'page-budget-exhausted' | 'handle-unavailable' | 'evaluation-failed' | 'read-failed';
+    };
+
+/** Wait for the installed overlay to publish its handle before reading preferences. */
+export async function capturePublicOpacitySettings(
+  page: Page,
+  remainingMs: number
+): Promise<PublicOpacitySnapshot> {
+  if (remainingMs <= 0) return { status: 'unverified', reason: 'page-budget-exhausted' };
+  try {
+    const result = await page.waitForFunction(
+      (): PublicOpacitySnapshot | false => {
+        const app = window.__ytChatOverlay;
+        if (!app) return false;
+        try {
+          const settings = app.getSettings();
+          if (settings) return { status: 'captured', settings, timeOrigin: performance.timeOrigin };
+        } catch {
+          // Keep page-provided error details out of the evidence.
+        }
+        return { status: 'unverified', reason: 'read-failed' };
+      },
+      undefined,
+      { timeout: Math.min(10_000, remainingMs) }
+    );
+    try {
+      const snapshot = await result.jsonValue();
+      return snapshot || { status: 'unverified', reason: 'handle-unavailable' };
+    } catch {
+      return { status: 'unverified', reason: 'evaluation-failed' };
+    } finally {
+      await result.dispose().catch(() => {});
+    }
+  } catch (error) {
+    return {
+      status: 'unverified',
+      reason:
+        error instanceof Error && error.name === 'TimeoutError'
+          ? 'handle-unavailable'
+          : 'evaluation-failed',
+    };
+  }
+}
+
 type LiveObservation = {
   url: string;
   status: string;
@@ -288,6 +338,9 @@ type LiveObservation = {
   finalUrl?: string;
   title?: string;
   video?: WorkflowStep;
+  opacitySettingsSnapshot?:
+    | { status: 'captured' }
+    | Extract<PublicOpacitySnapshot, { status: 'unverified' }>;
   fontSize?: number;
   renderedMessages?: number;
   canvasAttached?: boolean;
@@ -1760,9 +1813,7 @@ async function inspectLivePage(
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
   let originalShowDebugOverlay: boolean | undefined;
-  let originalOpacitySettings:
-    | ReturnType<NonNullable<Window['__ytChatOverlay']>['getSettings']>
-    | undefined;
+  let originalOpacitySettings: PublicOpacitySettings | undefined;
   let opacityTimeOrigin: number | undefined;
   let opacityReopened: string | undefined;
   const observationStartedAt = performance.now();
@@ -1834,6 +1885,8 @@ async function inspectLivePage(
   let deadlineReached = false;
   let deadlineCleanup: Promise<unknown> | undefined;
   const screenshot = `live-${index}.png`;
+  const deadlineMs = 120_000;
+  const deadlineAt = performance.now() + deadlineMs;
   const deadline = setTimeout(() => {
     deadlineReached = true;
     deadlineCleanup = page
@@ -1845,7 +1898,7 @@ async function inspectLivePage(
         () => {}
       )
       .finally(() => page.close().catch(() => {}));
-  }, 120_000);
+  }, deadlineMs);
   let nativeNetworkCapture: Awaited<ReturnType<typeof beginChromiumNetworkDiagnostics>> | null =
     null;
   try {
@@ -1880,12 +1933,17 @@ async function inspectLivePage(
     }
     observation.phase = 'settings';
     if (opacitySelected) {
-      originalOpacitySettings = await page.evaluate(() => {
-        const app = window.__ytChatOverlay;
-        if (!app) throw new Error('Public opacity settings owner is unavailable');
-        return app.getSettings();
-      });
-      opacityTimeOrigin = await page.evaluate(() => performance.timeOrigin);
+      const snapshot = await capturePublicOpacitySettings(
+        page,
+        Math.floor(deadlineAt - performance.now())
+      );
+      if (snapshot.status === 'unverified') {
+        observation.opacitySettingsSnapshot = snapshot;
+        throw new Error('Public opacity settings snapshot unavailable');
+      }
+      observation.opacitySettingsSnapshot = { status: 'captured' };
+      originalOpacitySettings = snapshot.settings;
+      opacityTimeOrigin = snapshot.timeOrigin;
     }
     const modal = await openPublicSettingsDialog(page);
     const fontSize = modal.locator('input[name="fontSize"]');
@@ -2218,9 +2276,11 @@ async function inspectLivePage(
             ? 'provider-playability-unavailable'
             : !observation.provider.chatRendererFound && observation.phase?.startsWith('chat')
               ? 'provider-chat-renderer-unavailable'
-              : error instanceof Error && error.name === 'TimeoutError'
-                ? `${observation.phase}-timeout`
-                : `${observation.phase}-error`;
+              : observation.opacitySettingsSnapshot?.status === 'unverified'
+                ? `settings-snapshot-${observation.opacitySettingsSnapshot.reason}`
+                : error instanceof Error && error.name === 'TimeoutError'
+                  ? `${observation.phase}-timeout`
+                  : `${observation.phase}-error`;
   } finally {
     clearTimeout(deadline);
     if (deadlineCleanup) await deadlineCleanup;

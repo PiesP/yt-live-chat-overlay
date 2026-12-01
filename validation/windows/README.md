@@ -370,7 +370,10 @@ For the focused root/outline opacity regression, create the ignored
 and once with the installed extension for Worker configuration and real
 extension storage. The selector admits no duration or upgrade campaign and
 skips unrelated installed fixture suites. Normal explicitly supplied public
-URLs still use the existing live smoke owner.
+URLs still use the existing live smoke owner. The smoke waits for the
+installed overlay handle within the existing page deadline before taking
+the initial opacity settings snapshot. Its receipt reports whether the
+snapshot was captured or why the read stopped.
 
 The bounded fixture checks both input domains, outline 20% through preview,
 disable/re-enable, close and fresh-document reload, then root input 20% clamping
@@ -887,8 +890,12 @@ collector also records the first reason a tracked chain was discarded and
 up to four observed hops on the same request ID, including the rejecting hop.
 It records only a coarse route category for URLs outside the two diagnostic
 routes. Later same-ID events with missing redirect evidence end observation
-of that sequence. Discarded traces remain separate from the strict join. The
-public console error gate still applies.
+of that sequence. The diagnostic can associate a terminal network failure
+and resource error with the same CDP request ID. An unkeyed CORS console
+message must match the exact URL fingerprints after the final hop on the
+same observed watch document, with no competing same-source trace.
+Matching evidence is limited to the session. Discarded traces remain separate from
+the strict join, and the public console error gate still applies.
 
 Firefox uses the installed system executable and native WebDriver BiDi temporary
 installation; it does not require Playwright's patched Firefox executable.

@@ -88,6 +88,101 @@ function warning(session: FakeSession, requestId?: string) {
 afterEach(() => vi.useRealTimers());
 
 describe('native Chromium warning and policy diagnostics', () => {
+  it.each([
+    { resourceId: 'tracked', corsMessages: 1, linked: true },
+    { resourceId: 'other', corsMessages: 1, linked: false },
+    { resourceId: 'tracked', corsMessages: 2, linked: false },
+    { resourceId: 'tracked', corsMessages: 1, linked: false, early: true },
+    { resourceId: 'tracked', corsMessages: 1, linked: false, away: true },
+    { resourceId: 'tracked', corsMessages: 1, linked: false, otherTrace: 'blocked' },
+    { resourceId: 'tracked', corsMessages: 1, linked: false, otherTrace: 'omitted' },
+  ])('correlates bounded discarded terminal evidence %#', async (control) => {
+    const session = new FakeSession();
+    const capture = await beginChromiumNetworkDiagnostics(options(session));
+    const source = 'https://www.youtube.com/measurement/follow_on/123/?private=source';
+    const relay = 'https://private-host.invalid/private-path';
+    const destination = 'https://www.google.com/pagead/1p-user-list/123/?private=destination';
+    const redirect = (url: string, previous: string, requestId = 'tracked') =>
+      session.emit('Network.requestWillBeSent', {
+        requestId,
+        frameId: 'watch-frame',
+        loaderId: 'watch-loader',
+        request: { url },
+        redirectResponse: { url: previous, status: 302 },
+      });
+    const logCors = () => {
+      for (let index = 0; index < control.corsMessages; index++) {
+        session.emit('Log.entryAdded', {
+          entry: {
+            source: 'javascript',
+            level: 'error',
+            text: `Access to fetch at '${destination}' (redirected from '${source}') from origin 'https://www.youtube.com' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.`,
+          },
+        });
+      }
+    };
+    if ('early' in control) logCors();
+    session.emit('Page.frameNavigated', {
+      frame: { id: 'watch-frame', loaderId: 'watch-loader', url: watch },
+    });
+    request(session, 'tracked', source, 'watch-frame', 'watch-loader');
+    redirect(relay, source);
+    redirect(destination, relay);
+    session.emit('Network.loadingFailed', {
+      requestId: 'tracked',
+      corsErrorStatus: { corsError: 'MissingAllowOriginHeader' },
+      errorText: 'net::ERR_FAILED',
+    });
+    session.emit('Log.entryAdded', {
+      entry: {
+        networkRequestId: control.resourceId,
+        source: 'network',
+        level: 'error',
+        text: 'Failed to load resource: net::ERR_FAILED',
+        url: destination,
+      },
+    });
+    if ('away' in control) {
+      session.emit('Page.frameNavigated', {
+        frame: { id: 'watch-frame', loaderId: 'other-loader', url: 'https://example.invalid/' },
+      });
+    }
+    if (!('early' in control)) logCors();
+    if ('otherTrace' in control) {
+      request(session, 'competitor', source, 'watch-frame', 'watch-loader');
+      if (control.otherTrace === 'blocked') {
+        session.emit('Network.responseReceivedExtraInfo', {
+          requestId: 'competitor',
+          statusCode: 302,
+          headers: { Location: destination },
+        });
+        session.emit('Network.loadingFailed', {
+          requestId: 'competitor',
+          corsErrorStatus: { corsError: 'MissingAllowOriginHeader' },
+          errorText: 'net::ERR_FAILED',
+        });
+      } else {
+        redirect(relay, source, 'competitor');
+        for (let index = 0; index < 3; index++) redirect(relay, relay, 'competitor');
+        redirect(destination, relay, 'competitor');
+      }
+    }
+    const result = await capture.finish();
+    expect(result.adRedirects).toHaveLength(
+      'otherTrace' in control && control.otherTrace === 'blocked' ? 1 : 0
+    );
+    expect(result.discardedAdTraces).toMatchObject([
+      {
+        terminal: 'missing-allow-origin',
+        resourceErrorLinked: control.resourceId === 'tracked',
+        matchingCorsMessages: 'early' in control || 'away' in control ? 0 : control.corsMessages,
+        uniqueObservedTerminalPair: control.linked,
+      },
+      ...('otherTrace' in control && control.otherTrace === 'omitted' ? [{ omittedHops: 1 }] : []),
+    ]);
+    expect(JSON.stringify(result)).not.toMatch(/private-host|private-path|private=/);
+  });
+
   it('retains bounded same-ID hops after dropping a chain from the strict join', async () => {
     const session = new FakeSession();
     const capture = await beginChromiumNetworkDiagnostics(options(session));
