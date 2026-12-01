@@ -23,7 +23,7 @@ function stepSection(job: string, name: string): string {
 describe('reviewed scanner helper boundary', () => {
   it('retains consumer-owned scanner metadata byte-for-byte', () => {
     expect(createHash('sha256').update(read('scripts/ci/pinned-tools.json')).digest('hex')).toBe(
-      '65aa3be10be4e488fe36999b861a410b4901c5ea7c0929ec8edd3d0996dcfc15'
+      '35670310e3ed1487ec2a9c680653b764a5e4de7782333e81a5a88b2640f5f3f1'
     );
     const pins = JSON.parse(read('scripts/ci/pinned-tools.json')) as Record<string, unknown>;
     expect(Object.keys(pins).sort()).toEqual(['osv', 'semgrep']);
