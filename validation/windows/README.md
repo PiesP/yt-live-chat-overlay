@@ -883,6 +883,11 @@ redirect evidence stores URL fingerprints and omits raw URLs, headers and
 console text. Fixed-size counters report what Playwright page requests and
 the page CDP session observed, including requests rejected before a chain
 could be recorded. A zero count only describes the observed channel. The
+collector also records the first reason a tracked chain was discarded and
+up to four observed hops on the same request ID, including the rejecting hop.
+It records only a coarse route category for URLs outside the two diagnostic
+routes. Later same-ID events with missing redirect evidence end observation
+of that sequence. Discarded traces remain separate from the strict join. The
 public console error gate still applies.
 
 Firefox uses the installed system executable and native WebDriver BiDi temporary

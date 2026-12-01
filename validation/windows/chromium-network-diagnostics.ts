@@ -70,11 +70,29 @@ type AdRedirect = {
   resourceError: string | null;
 };
 type AdCorsMessage = { source: string; destination: string };
+type DiscardedAdHop = {
+  route: 'source' | 'destination' | 'youtube-other' | 'google-other' | 'other' | 'unusable-url';
+  redirectResponsePresent: boolean;
+  redirectStatus: number | null;
+  previousWasSource: boolean;
+  frameMatches: boolean;
+  loaderMatches: boolean;
+  campaignMatches: boolean | null;
+  destinationSha256: string | null;
+};
+type DiscardedAdTrace = {
+  source: AdRedirect;
+  rejectionReason: NonNullable<ReturnType<typeof adHopRejection>>;
+  hops: DiscardedAdHop[];
+  continuityLost: boolean;
+  omittedHops: number;
+};
 
 const SETUP_MS = 3_000;
 const CLEANUP_MS = 3_000;
 const MAX_REQUESTS = 32;
 const MAX_AD_REQUESTS = 16;
+const MAX_DISCARDED_AD_HOPS = 4;
 const MAX_WARNINGS = 16;
 const MAX_COMMITS = 4;
 const MAX_ID = 128;
@@ -139,6 +157,51 @@ function adRoute(value: unknown) {
   } catch {
     // Unrecognized URLs are outside this diagnostic.
   }
+  return null;
+}
+
+function discardedAdHop(
+  event: Record<string, unknown> | null,
+  url: unknown,
+  ad: ReturnType<typeof adRoute>,
+  source: AdRedirect
+): DiscardedAdHop {
+  let route: DiscardedAdHop['route'] = ad?.kind ?? 'unusable-url';
+  if (!ad && typeof url === 'string' && url.length <= 2048) {
+    try {
+      const origin = new URL(url).origin;
+      route =
+        origin === 'https://www.youtube.com'
+          ? 'youtube-other'
+          : origin === 'https://www.google.com'
+            ? 'google-other'
+            : 'other';
+    } catch {
+      // Only retain the fact the URL could not be classified.
+    }
+  }
+  const redirect = record(event?.redirectResponse);
+  return {
+    route,
+    redirectResponsePresent: redirect !== null,
+    redirectStatus: boundedStatus(redirect?.status),
+    previousWasSource: adRoute(redirect?.url)?.sha === source.source,
+    frameMatches: event?.frameId === source.frameId,
+    loaderMatches: event?.loaderId === source.loaderId,
+    campaignMatches: ad ? ad.campaign === source.campaign : null,
+    destinationSha256: ad?.kind === 'destination' ? ad.sha : null,
+  };
+}
+
+function adHopRejection(source: AdRedirect, hop: DiscardedAdHop) {
+  if (hop.route === 'unusable-url') return 'unusable-url';
+  if (source.destination) return 'hop-after-accepted-destination';
+  if (!hop.redirectResponsePresent) return 'missing-redirect-response';
+  if (hop.route !== 'destination') return 'outside-destination-route';
+  if (!hop.campaignMatches) return 'campaign-mismatch';
+  if (hop.redirectStatus !== 302) return 'status-mismatch';
+  if (!hop.previousWasSource) return 'source-url-mismatch';
+  if (!hop.frameMatches || !hop.loaderMatches) return 'frame-or-loader-mismatch';
   return null;
 }
 
@@ -240,6 +303,7 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const warnings: Warning[] = [];
   const commits: Commit[] = [];
   const adRedirects = new Map<string, AdRedirect>();
+  const discardedAdTraces = new Map<string, DiscardedAdTrace>();
   const adCorsMessages: AdCorsMessage[] = [];
   const pageAdObservation = {
     sourceRequests: 0,
@@ -271,6 +335,7 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   let requestOverflow = 0;
   let warningOverflow = 0;
   let adRedirectOverflow = 0;
+  let discardedAdTraceOverflow = 0;
   let adCorsMessageOverflow = 0;
   let active = true;
   let finished = false;
@@ -280,6 +345,27 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const listen = (event: string, listener: (payload: unknown) => void) => {
     session?.on(event, listener);
     listeners.push([event, listener]);
+  };
+  const discardAdEntry = (
+    id: string,
+    source: AdRedirect,
+    hop: DiscardedAdHop,
+    rejectionReason: DiscardedAdTrace['rejectionReason']
+  ) => {
+    adRedirects.delete(id);
+    bump('trackedRedirectRejected');
+    if (discardedAdTraces.has(id)) return;
+    if (discardedAdTraces.size >= MAX_AD_REQUESTS) {
+      discardedAdTraceOverflow = Math.min(65_535, discardedAdTraceOverflow + 1);
+      return;
+    }
+    discardedAdTraces.set(id, {
+      source,
+      rejectionReason,
+      hops: [hop],
+      continuityLost: !hop.redirectResponsePresent,
+      omittedHops: 0,
+    });
   };
   const onRequest = (payload: unknown) => {
     if (!active) return;
@@ -293,27 +379,31 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     if (hint && !ad) bump('rejectedRequestUrl');
     if (hint && !id) bump('rejectedRequestId');
     if (!id) return;
-    if (typeof url !== 'string' || url.length > 2048) {
-      if (adRedirects.delete(id)) bump('trackedRedirectRejected');
-      return;
+    const discarded = discardedAdTraces.get(id);
+    if (discarded) {
+      if (!discarded.continuityLost && discarded.hops.length < MAX_DISCARDED_AD_HOPS) {
+        const hop = discardedAdHop(event, url, ad, discarded.source);
+        discarded.hops.push(hop);
+        discarded.continuityLost = !hop.redirectResponsePresent;
+      } else {
+        discarded.omittedHops = Math.min(65_535, discarded.omittedHops + 1);
+        discarded.continuityLost ||= record(event?.redirectResponse) === null;
+      }
     }
     const adEntry = adRedirects.get(id);
+    if (typeof url !== 'string' || url.length > 2048) {
+      if (adEntry)
+        discardAdEntry(id, adEntry, discardedAdHop(event, url, ad, adEntry), 'unusable-url');
+      return;
+    }
     if (adEntry) {
-      const redirect = record(event?.redirectResponse);
-      if (
-        !adEntry.destination &&
-        ad?.kind === 'destination' &&
-        ad.campaign === adEntry.campaign &&
-        redirect?.status === 302 &&
-        adRoute(redirect.url)?.sha === adEntry.source &&
-        event?.frameId === adEntry.frameId &&
-        event.loaderId === adEntry.loaderId
-      ) {
-        adEntry.destination = ad.sha;
-        bump('trackedRedirectFollowed');
+      const hop = discardedAdHop(event, url, ad, adEntry);
+      const rejection = adHopRejection(adEntry, hop);
+      if (rejection) {
+        discardAdEntry(id, adEntry, hop, rejection);
       } else {
-        adRedirects.delete(id);
-        bump('trackedRedirectRejected');
+        adEntry.destination = hop.destinationSha256;
+        bump('trackedRedirectFollowed');
       }
     } else if (ad?.kind === 'destination') {
       bump('destinationWithoutSource');
@@ -547,6 +637,7 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     warnings.length = 0;
     commits.length = 0;
     adRedirects.clear();
+    discardedAdTraces.clear();
     adCorsMessages.length = 0;
   }
   return {
@@ -609,9 +700,23 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         requestOverflow,
         warningOverflow,
         adRedirectOverflow,
+        discardedAdTraceOverflow,
         adCorsMessageOverflow,
         adObservation: state === 'ready' ? adObservation : null,
         pageAdObservation,
+        discardedAdTraces: [...discardedAdTraces].map(([id, trace]) => ({
+          requestIdSha256: digest(id),
+          sourceUrlSha256: trace.source.source,
+          rejectionReason: trace.rejectionReason,
+          watchDocumentSha256:
+            commits.find(
+              (commit) =>
+                commit.frameId === trace.source.frameId && commit.loaderId === trace.source.loaderId
+            )?.watchSha ?? null,
+          hops: trace.hops,
+          continuityLost: trace.continuityLost,
+          omittedHops: trace.omittedHops,
+        })),
         adRedirects: [...adRedirects].map(([id, ad]) => {
           const commit = commits.find(
             (item) => item.frameId === ad.frameId && item.loaderId === ad.loaderId

@@ -88,6 +88,72 @@ function warning(session: FakeSession, requestId?: string) {
 afterEach(() => vi.useRealTimers());
 
 describe('native Chromium warning and policy diagnostics', () => {
+  it('retains bounded same-ID hops after dropping a chain from the strict join', async () => {
+    const session = new FakeSession();
+    const capture = await beginChromiumNetworkDiagnostics(options(session));
+    const source = 'https://www.youtube.com/measurement/follow_on/123/?private=source';
+    const relay = 'https://private-host.invalid/private-path?private=relay';
+    const destination = 'https://www.google.com/pagead/1p-user-list/123/?private=destination';
+    const hop = (id: string, url: string, previous: string) =>
+      session.emit('Network.requestWillBeSent', {
+        requestId: id,
+        frameId: 'watch-frame',
+        loaderId: 'watch-loader',
+        request: { url },
+        redirectResponse: { url: previous, status: 302 },
+      });
+    session.emit('Page.frameNavigated', {
+      frame: { id: 'watch-frame', loaderId: 'watch-loader', url: watch },
+    });
+    request(session, 'tracked', source, 'watch-frame', 'watch-loader');
+    hop('tracked', relay, source);
+    hop('different-request', destination, relay);
+    hop('tracked', destination, relay);
+    request(session, 'tracked', destination, 'watch-frame', 'watch-loader');
+    hop('tracked', destination, relay);
+
+    request(session, 'long-chain', source, 'watch-frame', 'watch-loader');
+    hop('long-chain', relay, source);
+    for (let index = 0; index < 5; index++) hop('long-chain', relay, relay);
+    request(session, 'long-chain', destination, 'watch-frame', 'watch-loader');
+    const result = await capture.finish();
+    expect(result.adRedirects).toEqual([]);
+    expect(result.discardedAdTraces).toMatchObject([
+      {
+        watchDocumentSha256: watchSha,
+        rejectionReason: 'outside-destination-route',
+        continuityLost: true,
+        omittedHops: 1,
+        hops: [
+          {
+            route: 'other',
+            redirectStatus: 302,
+            previousWasSource: true,
+            frameMatches: true,
+            loaderMatches: true,
+            destinationSha256: null,
+          },
+          {
+            route: 'destination',
+            redirectStatus: 302,
+            previousWasSource: false,
+            campaignMatches: true,
+            destinationSha256: createHash('sha256').update(destination).digest('hex'),
+          },
+          { route: 'destination', redirectResponsePresent: false, redirectStatus: null },
+        ],
+      },
+      {
+        continuityLost: true,
+        omittedHops: 3,
+        hops: Array.from({ length: 4 }, () => ({ route: 'other' })),
+      },
+    ]);
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toMatch(/private-host|private-path|private=/);
+    expect(serialized).not.toContain(createHash('sha256').update(relay).digest('hex'));
+  });
+
   it('counts absent and rejected ad chains separately without recording raw values', async () => {
     const session = new FakeSession();
     const capture = await beginChromiumNetworkDiagnostics(options(session));
