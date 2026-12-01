@@ -25,7 +25,7 @@ invalid metadata, API failure, or digest drift fails. Later checks continue
 after an earlier failure.
 
 The workflow pins consumer data at
-`8386b9806993bff97d7a629e56c0d030a8b9e263` and provider code at
+`428ab89cf4467fdfd74c52118fb7de1ca8d9546c` and provider code at
 `4a5b22d012896fda0541b54104288da8d4a1bd75`, independently by full SHA.
 Both paths run after the selected Node setup, and no scanner code or pin data
 comes from a candidate PR checkout. The provider snapshots in
