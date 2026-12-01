@@ -58,10 +58,23 @@ type Warning = {
   reportedWatchSha: string | null;
   requestId: string | null;
 };
+type AdRedirect = {
+  campaign: string;
+  source: string;
+  frameId: string;
+  loaderId: string;
+  destination: string | null;
+  extraInfoCount: number;
+  advertisedDestination: string | null;
+  missingAllowOrigin: boolean;
+  resourceError: string | null;
+};
+type AdCorsMessage = { source: string; destination: string };
 
 const SETUP_MS = 3_000;
 const CLEANUP_MS = 3_000;
 const MAX_REQUESTS = 32;
+const MAX_AD_REQUESTS = 16;
 const MAX_WARNINGS = 16;
 const MAX_COMMITS = 4;
 const MAX_ID = 128;
@@ -94,6 +107,49 @@ function digest(value: string): string {
 function boundedStatus(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599
     ? value
+    : null;
+}
+
+function adRoute(value: unknown) {
+  if (
+    typeof value !== 'string' ||
+    value.length > 2048 ||
+    !(
+      value.startsWith('https://www.youtube.com/measurement/follow_on/') ||
+      value.startsWith('https://www.google.com/pagead/1p-user-list/')
+    ) ||
+    [...value].some((character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127)
+  )
+    return null;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.hash) return null;
+    if (url.origin === 'https://www.youtube.com') {
+      const campaign = /^\/measurement\/follow_on\/(\d{1,24})\/$/u.exec(url.pathname)?.[1];
+      return campaign ? { kind: 'source' as const, campaign, sha: digest(url.href) } : null;
+    }
+    if (url.origin === 'https://www.google.com') {
+      const campaign = /^\/pagead\/1p-user-list\/(\d{1,24})\/$/u.exec(url.pathname)?.[1];
+      return campaign ? { kind: 'destination' as const, campaign, sha: digest(url.href) } : null;
+    }
+  } catch {
+    // Unrecognized URLs are outside this diagnostic.
+  }
+  return null;
+}
+
+function adCorsMessage(text: string): AdCorsMessage | null {
+  const match =
+    /^Access to fetch at '([^']+)' \(redirected from '([^']+)'\) from origin 'https:\/\/www\.youtube\.com\/?' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource\.$/u.exec(
+      text
+    );
+  if (!match) return null;
+  const destination = adRoute(match[1]);
+  const source = adRoute(match[2]);
+  return source?.kind === 'source' &&
+    destination?.kind === 'destination' &&
+    source.campaign === destination.campaign
+    ? { source: source.sha, destination: destination.sha }
     : null;
 }
 
@@ -178,8 +234,12 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const requests = new Map<string, RequestEvidence>();
   const warnings: Warning[] = [];
   const commits: Commit[] = [];
+  const adRedirects = new Map<string, AdRedirect>();
+  const adCorsMessages: AdCorsMessage[] = [];
   let requestOverflow = 0;
   let warningOverflow = 0;
+  let adRedirectOverflow = 0;
+  let adCorsMessageOverflow = 0;
   let active = true;
   let state: 'ready' | 'unavailable' = 'unavailable';
   let session: Session | null = null;
@@ -194,7 +254,49 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     const request = record(event?.request);
     const id = boundedId(event?.requestId);
     const url = request?.url;
-    if (!id || typeof url !== 'string' || url.length > 2048) return;
+    if (!id) return;
+    if (typeof url !== 'string' || url.length > 2048) {
+      adRedirects.delete(id);
+      return;
+    }
+    const ad = adRoute(url);
+    const adEntry = adRedirects.get(id);
+    if (adEntry) {
+      const redirect = record(event?.redirectResponse);
+      if (
+        !adEntry.destination &&
+        ad?.kind === 'destination' &&
+        ad.campaign === adEntry.campaign &&
+        redirect?.status === 302 &&
+        adRoute(redirect.url)?.sha === adEntry.source &&
+        event?.frameId === adEntry.frameId &&
+        event.loaderId === adEntry.loaderId
+      ) {
+        adEntry.destination = ad.sha;
+      } else {
+        adRedirects.delete(id);
+      }
+    } else if (ad?.kind === 'source' && event?.redirectResponse === undefined) {
+      const frameId = boundedId(event?.frameId);
+      const loaderId = boundedId(event?.loaderId);
+      if (frameId && loaderId) {
+        if (adRedirects.size >= MAX_AD_REQUESTS) {
+          adRedirectOverflow = Math.min(65_535, adRedirectOverflow + 1);
+        } else {
+          adRedirects.set(id, {
+            campaign: ad.campaign,
+            source: ad.sha,
+            frameId,
+            loaderId,
+            destination: null,
+            extraInfoCount: 0,
+            advertisedDestination: null,
+            missingAllowOrigin: false,
+            resourceError: null,
+          });
+        }
+      }
+    }
     const identity = options.classifyUrl(url);
     const previous = requests.get(id);
     if (!identity.ownedResourcePath && !identity.watchDocumentSha256) {
@@ -243,6 +345,24 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const onExtraInfo = (payload: unknown) => {
     if (!active) return;
     const event = record(payload);
+    const ad = adRedirects.get(boundedId(event?.requestId) ?? '');
+    if (ad) {
+      ad.extraInfoCount = Math.min(255, ad.extraInfoCount + 1);
+      const headers = record(event?.headers);
+      if (ad.extraInfoCount === 1 && event?.statusCode === 302 && headers) {
+        const names = Object.keys(headers);
+        const locations = names.filter((key) => key.toLowerCase() === 'location');
+        const target = locations.length === 1 ? adRoute(headers[locations[0] ?? '']) : null;
+        if (
+          names.length <= 256 &&
+          !names.some((key) => key.toLowerCase() === 'access-control-allow-origin') &&
+          target?.kind === 'destination' &&
+          target.campaign === ad.campaign
+        ) {
+          ad.advertisedDestination = target.sha;
+        }
+      }
+    }
     const entry = requests.get(boundedId(event?.requestId) ?? '');
     if (!entry || !entry.watchSha) return;
     entry.extraInfoCount = Math.min(255, entry.extraInfoCount + 1);
@@ -263,6 +383,12 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const onFailed = (payload: unknown) => {
     if (!active) return;
     const event = record(payload);
+    const ad = adRedirects.get(boundedId(event?.requestId) ?? '');
+    if (ad) {
+      ad.missingAllowOrigin =
+        record(event?.corsErrorStatus)?.corsError === 'MissingAllowOriginHeader' &&
+        event?.errorText === 'net::ERR_FAILED';
+    }
     const entry = requests.get(boundedId(event?.requestId) ?? '');
     if (!entry) return;
     entry.failed = true;
@@ -288,6 +414,26 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     if (!active) return;
     const entry = record(record(payload)?.entry);
     if (typeof entry?.text !== 'string' || entry.text.length > 4096) return;
+    if (
+      entry.source === 'javascript' &&
+      entry.level === 'error' &&
+      entry.networkRequestId === undefined
+    ) {
+      const message = adCorsMessage(entry.text);
+      if (message) {
+        if (adCorsMessages.length < MAX_AD_REQUESTS) adCorsMessages.push(message);
+        else adCorsMessageOverflow = Math.min(65_535, adCorsMessageOverflow + 1);
+      }
+    }
+    const ad = adRedirects.get(boundedId(entry.networkRequestId) ?? '');
+    if (
+      ad &&
+      entry.source === 'network' &&
+      entry.level === 'error' &&
+      entry.text === 'Failed to load resource: net::ERR_FAILED'
+    ) {
+      ad.resourceError = adRoute(entry.url)?.sha ?? null;
+    }
     const warning = options.classifyWarning(entry.text);
     if (!warning.ownedResourcePath) return;
     if (warnings.length >= MAX_WARNINGS) {
@@ -341,6 +487,8 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     requests.clear();
     warnings.length = 0;
     commits.length = 0;
+    adRedirects.clear();
+    adCorsMessages.length = 0;
   }
   return {
     finish: async () => {
@@ -392,6 +540,43 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         cleanup: detached === null ? 'no-session' : detached.ok ? 'detached' : 'unverified',
         requestOverflow,
         warningOverflow,
+        adRedirectOverflow,
+        adCorsMessageOverflow,
+        adRedirects: [...adRedirects].map(([id, ad]) => {
+          const commit = commits.find(
+            (item) => item.frameId === ad.frameId && item.loaderId === ad.loaderId
+          );
+          const followed = ad.destination !== null;
+          const blockedAt302 =
+            !followed &&
+            ad.extraInfoCount === 1 &&
+            ad.advertisedDestination !== null &&
+            ad.missingAllowOrigin;
+          const sameUrlPair = (candidate: { source: string; destination: string | null }) =>
+            candidate.source === ad.source && candidate.destination === ad.destination;
+          const resourceErrorLinked = ad.resourceError === (ad.destination ?? ad.source);
+          return {
+            requestIdSha256: digest(id),
+            sourceUrlSha256: ad.source,
+            destinationUrlSha256:
+              ad.destination ?? (blockedAt302 ? ad.advertisedDestination : null),
+            watchDocumentSha256: commit?.watchSha ?? null,
+            frameIdSha256: digest(ad.frameId),
+            loaderIdSha256: digest(ad.loaderId),
+            redirect: followed ? 'followed' : blockedAt302 ? 'blocked-at-302' : 'unconfirmed',
+            missingAllowOrigin: ad.missingAllowOrigin,
+            resourceErrorLinked,
+            uniqueCorsConsoleUrlPair:
+              followed &&
+              commit !== undefined &&
+              ad.missingAllowOrigin &&
+              resourceErrorLinked &&
+              adRedirectOverflow === 0 &&
+              adCorsMessageOverflow === 0 &&
+              adCorsMessages.filter(sameUrlPair).length === 1 &&
+              [...adRedirects.values()].filter(sameUrlPair).length === 1,
+          };
+        }),
         committedDocuments,
         requests: [...requests.values()].map((item) => ({
           requestIdSha256: digest(item.id),

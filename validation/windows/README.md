@@ -872,6 +872,16 @@ Chrome/Edge installation uses a persistent context and the experimental CDP
 `Extensions.loadUnpacked` command over Playwright's debugging pipe. The
 `--enable-unsafe-extension-debugging` launch flag applies only to that isolated
 browser. The extension is explicitly uninstalled before browser/profile cleanup.
+Public Chrome/Edge extension runs retain bounded CDP evidence for YouTube's
+`measurement/follow_on` redirect to Google's matching `pagead/1p-user-list`
+route. The trace distinguishes a followed redirect from a CORS block at the
+302 response. It links the request to the committed watch when its frame and
+loader match, and records whether the browser resource error had the same
+request ID and URL. For the separate CORS console message without an ID, the
+trace reports whether its full URL pair is unique in the capture. The
+redirect evidence stores URL fingerprints and omits raw URLs, headers and
+console text. The public console error gate still applies.
+
 Firefox uses the installed system executable and native WebDriver BiDi temporary
 installation; it does not require Playwright's patched Firefox executable.
 
