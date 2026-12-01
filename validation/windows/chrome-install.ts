@@ -1860,6 +1860,9 @@ async function inspectLivePage(
           diagnoseUnsafeOriginConsole(text, '', extensionResources.extensionId),
         extensionId: extensionResources.extensionId,
       });
+      const observeAdRequest = nativeNetworkCapture.observePageAdRequest;
+      page.on('request', (request) => observeAdRequest(request.url(), 'request'));
+      page.on('requestfailed', (request) => observeAdRequest(request.url(), 'failed'));
     }
     observation.phase = 'navigation';
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });

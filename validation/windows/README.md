@@ -880,7 +880,10 @@ loader match, and records whether the browser resource error had the same
 request ID and URL. For the separate CORS console message without an ID, the
 trace reports whether its full URL pair is unique in the capture. The
 redirect evidence stores URL fingerprints and omits raw URLs, headers and
-console text. The public console error gate still applies.
+console text. Fixed-size counters report what Playwright page requests and
+the page CDP session observed, including requests rejected before a chain
+could be recorded. A zero count only describes the observed channel. The
+public console error gate still applies.
 
 Firefox uses the installed system executable and native WebDriver BiDi temporary
 installation; it does not require Playwright's patched Firefox executable.

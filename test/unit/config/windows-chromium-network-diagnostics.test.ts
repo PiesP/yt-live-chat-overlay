@@ -88,6 +88,85 @@ function warning(session: FakeSession, requestId?: string) {
 afterEach(() => vi.useRealTimers());
 
 describe('native Chromium warning and policy diagnostics', () => {
+  it('counts absent and rejected ad chains separately without recording raw values', async () => {
+    const session = new FakeSession();
+    const capture = await beginChromiumNetworkDiagnostics(options(session));
+    const source = 'https://www.youtube.com/measurement/follow_on/123/?query=private';
+    const destination = 'https://www.google.com/pagead/1p-user-list/123/?query=private';
+    capture.observePageAdRequest(source, 'request');
+    capture.observePageAdRequest(destination, 'request');
+    capture.observePageAdRequest(destination, 'failed');
+    capture.observePageAdRequest(watch, 'request');
+    request(session, 'worker', source, '', '');
+    request(session, 'orphan', destination, 'frame', 'loader');
+    request(session, '', source, 'frame', 'loader');
+    request(session, 'malformed', source + 'a'.repeat(2048), 'frame', 'loader');
+    session.emit('Network.requestWillBeSent', {
+      requestId: 'redirected-source',
+      frameId: 'frame',
+      loaderId: 'loader',
+      request: { url: source },
+      redirectResponse: { status: 301, url: watch },
+    });
+    session.emit('Log.entryAdded', {
+      entry: {
+        source: 'network',
+        level: 'error',
+        workerId: 'private-worker',
+        text: 'Failed to load resource: net::ERR_FAILED',
+        url: destination,
+      },
+    });
+    const pad = 'x'.repeat(1930);
+    session.emit('Log.entryAdded', {
+      entry: {
+        source: 'javascript',
+        level: 'error',
+        text: `Access to fetch at '${destination}${pad}' (redirected from '${source}${pad}') from origin 'https://www.youtube.com' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.`,
+      },
+    });
+    const result = await capture.finish();
+    expect(result.adRedirects).toEqual([]);
+    expect(result.pageAdObservation).toEqual({
+      sourceRequests: 1,
+      destinationRequests: 1,
+      sourceFailures: 0,
+      destinationFailures: 1,
+    });
+    expect(result.adObservation).toMatchObject({
+      cdpSourceRequests: 4,
+      cdpDestinationRequests: 1,
+      sourceMissingFrame: 1,
+      sourceMissingLoader: 1,
+      rejectedRequestId: 1,
+      rejectedRequestUrl: 1,
+      sourceAlreadyRedirected: 1,
+      sourceAdmitted: 0,
+      destinationWithoutSource: 1,
+      cdpCorsLogAccepted: 0,
+      cdpCorsOversizeHint: 1,
+      cdpResourceErrorHint: 1,
+      cdpAdLogWithWorkerId: 1,
+    });
+    expect(JSON.stringify(result)).not.toMatch(/query=private|private-worker/);
+  });
+
+  it('keeps independent page counts when the CDP session cannot start', async () => {
+    const capture = await beginChromiumNetworkDiagnostics({
+      ...options(new FakeSession()),
+      createSession: () => Promise.reject(new Error('no CDP session')),
+    });
+    const source = 'https://www.youtube.com/measurement/follow_on/123/';
+    capture.observePageAdRequest(source, 'request');
+    const result = await capture.finish();
+    capture.observePageAdRequest(source, 'request');
+    expect(result).toMatchObject({
+      status: 'unavailable',
+      adObservation: null,
+      pageAdObservation: { sourceRequests: 1 },
+    });
+  });
+
   it('distinguishes an observed ad hop from a CORS block before the hop', async () => {
     const session = new FakeSession();
     const capture = await beginChromiumNetworkDiagnostics(options(session));

@@ -110,14 +110,18 @@ function boundedStatus(value: unknown): number | null {
     : null;
 }
 
+function adRouteHint(value: unknown): 'source' | 'destination' | null {
+  if (typeof value !== 'string') return null;
+  if (value.startsWith('https://www.youtube.com/measurement/follow_on/')) return 'source';
+  if (value.startsWith('https://www.google.com/pagead/1p-user-list/')) return 'destination';
+  return null;
+}
+
 function adRoute(value: unknown) {
   if (
     typeof value !== 'string' ||
     value.length > 2048 ||
-    !(
-      value.startsWith('https://www.youtube.com/measurement/follow_on/') ||
-      value.startsWith('https://www.google.com/pagead/1p-user-list/')
-    ) ||
+    !adRouteHint(value) ||
     [...value].some((character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127)
   )
     return null;
@@ -230,17 +234,46 @@ function within<T>(
 
 export async function beginChromiumNetworkDiagnostics(options: Options): Promise<{
   finish: () => Promise<Record<string, unknown>>;
+  observePageAdRequest: (url: string, event: 'request' | 'failed') => void;
 }> {
   const requests = new Map<string, RequestEvidence>();
   const warnings: Warning[] = [];
   const commits: Commit[] = [];
   const adRedirects = new Map<string, AdRedirect>();
   const adCorsMessages: AdCorsMessage[] = [];
+  const pageAdObservation = {
+    sourceRequests: 0,
+    destinationRequests: 0,
+    sourceFailures: 0,
+    destinationFailures: 0,
+  };
+  const adObservation = {
+    cdpSourceRequests: 0,
+    cdpDestinationRequests: 0,
+    rejectedRequestUrl: 0,
+    rejectedRequestId: 0,
+    sourceMissingFrame: 0,
+    sourceMissingLoader: 0,
+    sourceAlreadyRedirected: 0,
+    sourceAdmitted: 0,
+    destinationWithoutSource: 0,
+    trackedRedirectRejected: 0,
+    trackedRedirectFollowed: 0,
+    cdpCorsLogHint: 0,
+    cdpCorsOversizeHint: 0,
+    cdpCorsLogAccepted: 0,
+    cdpResourceErrorHint: 0,
+    cdpAdLogWithWorkerId: 0,
+  };
+  const bump = (key: keyof typeof adObservation) => {
+    adObservation[key] = Math.min(65_535, adObservation[key] + 1);
+  };
   let requestOverflow = 0;
   let warningOverflow = 0;
   let adRedirectOverflow = 0;
   let adCorsMessageOverflow = 0;
   let active = true;
+  let finished = false;
   let state: 'ready' | 'unavailable' = 'unavailable';
   let session: Session | null = null;
   const listeners: Array<[string, (payload: unknown) => void]> = [];
@@ -254,12 +287,16 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     const request = record(event?.request);
     const id = boundedId(event?.requestId);
     const url = request?.url;
+    const hint = adRouteHint(url);
+    if (hint) bump(hint === 'source' ? 'cdpSourceRequests' : 'cdpDestinationRequests');
+    const ad = hint ? adRoute(url) : null;
+    if (hint && !ad) bump('rejectedRequestUrl');
+    if (hint && !id) bump('rejectedRequestId');
     if (!id) return;
     if (typeof url !== 'string' || url.length > 2048) {
-      adRedirects.delete(id);
+      if (adRedirects.delete(id)) bump('trackedRedirectRejected');
       return;
     }
-    const ad = adRoute(url);
     const adEntry = adRedirects.get(id);
     if (adEntry) {
       const redirect = record(event?.redirectResponse);
@@ -273,16 +310,24 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         event.loaderId === adEntry.loaderId
       ) {
         adEntry.destination = ad.sha;
+        bump('trackedRedirectFollowed');
       } else {
         adRedirects.delete(id);
+        bump('trackedRedirectRejected');
       }
-    } else if (ad?.kind === 'source' && event?.redirectResponse === undefined) {
+    } else if (ad?.kind === 'destination') {
+      bump('destinationWithoutSource');
+    } else if (ad?.kind === 'source') {
       const frameId = boundedId(event?.frameId);
       const loaderId = boundedId(event?.loaderId);
-      if (frameId && loaderId) {
+      if (!frameId) bump('sourceMissingFrame');
+      if (!loaderId) bump('sourceMissingLoader');
+      if (event?.redirectResponse !== undefined) bump('sourceAlreadyRedirected');
+      if (frameId && loaderId && event?.redirectResponse === undefined) {
         if (adRedirects.size >= MAX_AD_REQUESTS) {
           adRedirectOverflow = Math.min(65_535, adRedirectOverflow + 1);
         } else {
+          bump('sourceAdmitted');
           adRedirects.set(id, {
             campaign: ad.campaign,
             source: ad.sha,
@@ -413,7 +458,20 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const onLog = (payload: unknown) => {
     if (!active) return;
     const entry = record(record(payload)?.entry);
-    if (typeof entry?.text !== 'string' || entry.text.length > 4096) return;
+    if (typeof entry?.text !== 'string') return;
+    if (entry.text.length > 4096) {
+      if (
+        entry.level === 'error' &&
+        entry.text.startsWith("Access to fetch at 'https://www.google.com/pagead/1p-user-list/")
+      )
+        bump('cdpCorsOversizeHint');
+      return;
+    }
+    const corsLogHint =
+      entry.level === 'error' &&
+      entry.text.includes('/measurement/follow_on/') &&
+      entry.text.includes('/pagead/1p-user-list/');
+    if (corsLogHint) bump('cdpCorsLogHint');
     if (
       entry.source === 'javascript' &&
       entry.level === 'error' &&
@@ -421,18 +479,19 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     ) {
       const message = adCorsMessage(entry.text);
       if (message) {
+        bump('cdpCorsLogAccepted');
         if (adCorsMessages.length < MAX_AD_REQUESTS) adCorsMessages.push(message);
         else adCorsMessageOverflow = Math.min(65_535, adCorsMessageOverflow + 1);
       }
     }
     const ad = adRedirects.get(boundedId(entry.networkRequestId) ?? '');
-    if (
-      ad &&
-      entry.source === 'network' &&
-      entry.level === 'error' &&
-      entry.text === 'Failed to load resource: net::ERR_FAILED'
-    ) {
-      ad.resourceError = adRoute(entry.url)?.sha ?? null;
+    const resourceError =
+      entry.level === 'error' && entry.text === 'Failed to load resource: net::ERR_FAILED';
+    const resourceHint = resourceError && adRouteHint(entry.url);
+    if (resourceHint) bump('cdpResourceErrorHint');
+    if ((corsLogHint || resourceHint) && boundedId(entry.workerId)) bump('cdpAdLogWithWorkerId');
+    if (resourceError) {
+      if (ad && entry.source === 'network') ad.resourceError = adRoute(entry.url)?.sha ?? null;
     }
     const warning = options.classifyWarning(entry.text);
     if (!warning.ownedResourcePath) return;
@@ -491,8 +550,17 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     adCorsMessages.length = 0;
   }
   return {
+    observePageAdRequest: (url, event) => {
+      if (finished) return;
+      const hint = adRouteHint(url);
+      if (!hint) return;
+      const key: keyof typeof pageAdObservation =
+        event === 'request' ? `${hint}Requests` : `${hint}Failures`;
+      pageAdObservation[key] = Math.min(65_535, pageAdObservation[key] + 1);
+    },
     finish: async () => {
       active = false;
+      finished = true;
       for (const [event, listener] of listeners) {
         try {
           session?.off(event, listener);
@@ -542,6 +610,8 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         warningOverflow,
         adRedirectOverflow,
         adCorsMessageOverflow,
+        adObservation: state === 'ready' ? adObservation : null,
+        pageAdObservation,
         adRedirects: [...adRedirects].map(([id, ad]) => {
           const commit = commits.find(
             (item) => item.frameId === ad.frameId && item.loaderId === ad.loaderId
