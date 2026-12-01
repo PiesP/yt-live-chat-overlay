@@ -23,6 +23,7 @@ type Options = {
     reportedFrameDocumentSha256: string | null;
   };
   extensionId: string;
+  matchReplayHostConsole?: boolean;
 };
 
 type PolicyName =
@@ -66,11 +67,16 @@ type AdRedirect = {
   destination: string | null;
   extraInfoCount: number;
   advertisedDestination: string | null;
+  replayHostCaller: boolean;
   missingAllowOrigin: boolean;
   resourceError: string | null;
 };
 type AdCorsMessage = { source: string; destination: string };
-type ObservedAdCorsMessage = AdCorsMessage & { order: number; commit: Commit | null };
+type ObservedAdCorsMessage = AdCorsMessage & {
+  order: number;
+  commit: Commit | null;
+  replayHostDocumentLog: boolean;
+};
 type DiscardedAdHop = {
   route: 'source' | 'destination' | 'youtube-other' | 'google-other' | 'other' | 'unusable-url';
   redirectResponsePresent: boolean;
@@ -80,6 +86,8 @@ type DiscardedAdHop = {
   loaderMatches: boolean;
   campaignMatches: boolean | null;
   destinationSha256: string | null;
+  requestUrlSha256: string | null;
+  previousUrlSha256: string | null;
 };
 type DiscardedAdTrace = {
   source: AdRedirect;
@@ -90,6 +98,7 @@ type DiscardedAdTrace = {
   terminal: 'finished' | 'missing-allow-origin' | 'other-failure' | 'multiple' | null;
   resourceError: string | null;
   resourceErrors: number;
+  replayHostResourceLog: boolean;
   terminalBeforeLaterHop: boolean;
   lastHopOrder: number;
 };
@@ -166,6 +175,18 @@ function adRoute(value: unknown) {
   return null;
 }
 
+function boundedHttpsUrlSha256(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash
+      ? digest(url.href)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function discardedAdHop(
   event: Record<string, unknown> | null,
   url: unknown,
@@ -196,6 +217,8 @@ function discardedAdHop(
     loaderMatches: event?.loaderId === source.loaderId,
     campaignMatches: ad ? ad.campaign === source.campaign : null,
     destinationSha256: ad?.kind === 'destination' ? ad.sha : null,
+    requestUrlSha256: boundedHttpsUrlSha256(url),
+    previousUrlSha256: boundedHttpsUrlSha256(redirect?.url),
   };
 }
 
@@ -224,6 +247,72 @@ function adCorsMessage(text: string): AdCorsMessage | null {
     source.campaign === destination.campaign
     ? { source: source.sha, destination: destination.sha }
     : null;
+}
+
+// The same committed watch and two caller locations were observed with and without Overlay.
+const replayHostWatchSha = '97eb6e134d82e9723154e7e5f739a6e169a71638d7a9235f33d93623873286e5';
+const replayHostScriptSha = 'd72048e77889067b8badf9ed22c48198536acb5222c0f02973ad322da9f57bbc';
+const replayHostCallerLocations = [
+  [1440, 384],
+  [4714, 354],
+] as const;
+
+type ReplayHostPair = AdCorsMessage & { watch: string };
+type ReplayConsoleIdentity = {
+  destination: string;
+  source?: string;
+};
+export function observeReplayConsoleIdentity(
+  text: string,
+  location: string
+): ReplayConsoleIdentity | null {
+  if (text.length > 4096) return null;
+  const cors = adCorsMessage(text);
+  if (cors) return boundedHttpsUrlSha256(location) === replayHostWatchSha ? cors : null;
+  if (text !== 'Failed to load resource: net::ERR_FAILED') return null;
+  const url = adRoute(location);
+  return url?.kind === 'destination' ? { destination: url.sha } : null;
+}
+
+export function matchReplayHostConsoleRows(
+  entries: ReadonlyArray<{
+    replayIdentity: ReturnType<typeof observeReplayConsoleIdentity>;
+    currentDocumentSha256: string | null;
+    navigation: string;
+    sourcePhase: string | undefined;
+  }>,
+  pair: ReplayHostPair | null,
+  overflow: number
+): number[] {
+  if (!pair || overflow !== 0) return [];
+  const cors: number[] = [];
+  const resource: number[] = [];
+  entries.forEach((entry, index) => {
+    const identity = entry.replayIdentity;
+    if (!identity || identity.destination !== pair.destination) return;
+    if (identity.source === pair.source) cors.push(index);
+    if (identity.source === undefined) resource.push(index);
+  });
+  if (cors.length !== 1 || resource.length !== 1) return [];
+  const indexes = [...cors, ...resource];
+  return indexes.every((index) => {
+    const entry = entries[index];
+    return (
+      entry?.currentDocumentSha256 === pair.watch &&
+      entry.navigation === 'next-watch' &&
+      entry.sourcePhase === 'navigation-transition'
+    );
+  })
+    ? indexes
+    : [];
+}
+
+/** Enable this dated witness only for the prepared public Replay-to-Live pair. */
+export function isObservedReplayHostTransition(initial: string, next: string): boolean {
+  return (
+    initial === 'https://www.youtube.com/watch?v=k0ILMhbWHNQ' &&
+    next === 'https://www.youtube.com/watch?v=4xDzrJKXOOY'
+  );
 }
 
 function unknownHeader(): HeaderEvidence {
@@ -302,7 +391,7 @@ function within<T>(
 }
 
 export async function beginChromiumNetworkDiagnostics(options: Options): Promise<{
-  finish: () => Promise<Record<string, unknown>>;
+  finish: () => Promise<Record<string, unknown> & { replayHostPair: ReplayHostPair | null }>;
   observePageAdRequest: (url: string, event: 'request' | 'failed') => void;
 }> {
   const requests = new Map<string, RequestEvidence>();
@@ -311,6 +400,66 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
   const adRedirects = new Map<string, AdRedirect>();
   const discardedAdTraces = new Map<string, DiscardedAdTrace>();
   const adCorsMessages: ObservedAdCorsMessage[] = [];
+  const replayScripts = new Map<string, { url: string; commit: Commit }>();
+  let replayDebuggerReady = false;
+  let replayScriptOverflow = false;
+  let watchCommitOverflow = false;
+  const replaySourceObservations = new Map<string, number>();
+  let replaySourceOverflow = false;
+  const onReplayScript = (payload: unknown) => {
+    if (!active) return;
+    const event = record(payload);
+    const id = boundedId(event?.scriptId);
+    if (!id) return;
+    replayScripts.delete(id);
+    if (
+      replayScriptOverflow ||
+      !currentWatchCommit ||
+      currentWatchCommit.watchSha !== replayHostWatchSha ||
+      record(event?.executionContextAuxData)?.frameId !== currentWatchCommit.frameId ||
+      event?.hash !== replayHostScriptSha ||
+      event.hasSourceURL !== false ||
+      event.isLiveEdit === true ||
+      typeof event.url !== 'string' ||
+      event.url.length > 2048 ||
+      !/^https:\/\/www\.youtube\.com\/s\/(?:player|desktop)\/[A-Za-z0-9_./-]+\.js$/u.test(event.url)
+    )
+      return;
+    if (replayScripts.size >= 128) {
+      replayScriptOverflow = true;
+      replayScripts.clear();
+      return;
+    }
+    replayScripts.set(id, { url: event.url, commit: currentWatchCommit });
+  };
+  const hasReplayHostCaller = (event: Record<string, unknown> | null) => {
+    if (
+      !replayDebuggerReady ||
+      replayScriptOverflow ||
+      !currentWatchCommit ||
+      event?.frameId !== currentWatchCommit.frameId ||
+      event.loaderId !== currentWatchCommit.loaderId
+    )
+      return false;
+    const initiator = record(event.initiator);
+    const frames = record(initiator?.stack)?.callFrames;
+    if (initiator?.type !== 'script' || !Array.isArray(frames) || frames.length < 2) return false;
+    const first = record(frames[0]);
+    const id = boundedId(first?.scriptId);
+    const script = id ? replayScripts.get(id) : undefined;
+    return (
+      script?.commit === currentWatchCommit &&
+      replayHostCallerLocations.every(([line, column], index) => {
+        const frame = record(frames[index]);
+        return (
+          frame?.scriptId === id &&
+          frame.url === script.url &&
+          frame.lineNumber === line &&
+          frame.columnNumber === column
+        );
+      })
+    );
+  };
   const pageAdObservation = {
     sourceRequests: 0,
     destinationRequests: 0,
@@ -376,6 +525,7 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
       terminal: null,
       resourceError: null,
       resourceErrors: 0,
+      replayHostResourceLog: false,
       terminalBeforeLaterHop: false,
       lastHopOrder: eventOrder,
     });
@@ -399,6 +549,14 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     const ad = hint ? adRoute(url) : null;
     if (hint && !ad) bump('rejectedRequestUrl');
     if (hint && !id) bump('rejectedRequestId');
+    if (options.matchReplayHostConsole && ad?.kind === 'source') {
+      const count = replaySourceObservations.get(ad.sha);
+      if (count === undefined && replaySourceObservations.size >= MAX_AD_REQUESTS) {
+        replaySourceOverflow = true;
+      } else {
+        replaySourceObservations.set(ad.sha, count === undefined ? 1 : 2);
+      }
+    }
     if (!id) return;
     const discarded = discardedAdTraces.get(id);
     if (discarded) {
@@ -450,6 +608,7 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
             destination: null,
             extraInfoCount: 0,
             advertisedDestination: null,
+            replayHostCaller: hasReplayHostCaller(event),
             missingAllowOrigin: false,
             resourceError: null,
           });
@@ -572,7 +731,10 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
     if (!frameId || !loaderId || !identity?.watchDocumentSha256) return;
     currentWatchCommit = { frameId, loaderId, watchSha: identity.watchDocumentSha256 };
     commits.push(currentWatchCommit);
-    if (commits.length > MAX_COMMITS) commits.shift();
+    if (commits.length > MAX_COMMITS) {
+      watchCommitOverflow = true;
+      commits.shift();
+    }
   };
   const onLog = (payload: unknown) => {
     if (!active) return;
@@ -601,7 +763,14 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
       if (message) {
         bump('cdpCorsLogAccepted');
         if (adCorsMessages.length < MAX_AD_REQUESTS) {
-          adCorsMessages.push({ ...message, order: eventOrder, commit: currentWatchCommit });
+          adCorsMessages.push({
+            ...message,
+            order: eventOrder,
+            commit: currentWatchCommit,
+            replayHostDocumentLog:
+              entry.workerId === undefined &&
+              boundedHttpsUrlSha256(entry.url) === replayHostWatchSha,
+          });
         } else adCorsMessageOverflow = Math.min(65_535, adCorsMessageOverflow + 1);
       }
     }
@@ -620,6 +789,10 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         if (discarded) {
           discarded.resourceError = route?.kind === 'destination' ? route.sha : null;
           discarded.resourceErrors = Math.min(65_535, discarded.resourceErrors + 1);
+          discarded.replayHostResourceLog =
+            entry.workerId === undefined &&
+            currentWatchCommit?.frameId === discarded.source.frameId &&
+            currentWatchCommit.loaderId === discarded.source.loaderId;
         }
       }
     }
@@ -662,6 +835,11 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
         SETUP_MS - (Date.now() - started)
       );
       state = enabled.ok ? 'ready' : 'unavailable';
+      const remaining = SETUP_MS - (Date.now() - started);
+      if (state === 'ready' && options.matchReplayHostConsole && remaining > 0) {
+        listen('Debugger.scriptParsed', onReplayScript);
+        replayDebuggerReady = (await within(session.send('Debugger.enable'), remaining)).ok;
+      }
     } catch {
       state = 'unavailable';
     }
@@ -734,7 +912,8 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
             : Object.fromEntries(POLICY_NAMES.map((name) => [name, unknownHeader()])),
         };
       });
-      return {
+      const replayHostPairs: ReplayHostPair[] = [];
+      const diagnostics = {
         status: state,
         cleanup: detached === null ? 'no-session' : detached.ok ? 'detached' : 'unverified',
         requestOverflow,
@@ -756,9 +935,9 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
             destination !== null &&
             trace.resourceErrors === 1 &&
             trace.resourceError === destination;
-          const matchingCorsMessages =
+          const matchedCorsRecords =
             destination === null
-              ? 0
+              ? []
               : adCorsMessages.filter(
                   (message) =>
                     message.source === trace.source.source &&
@@ -766,19 +945,22 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
                     message.order > trace.lastHopOrder &&
                     message.commit?.frameId === trace.source.frameId &&
                     message.commit.loaderId === trace.source.loaderId
-                ).length;
+                );
+          const matchingCorsMessages = matchedCorsRecords.length;
           // A same-source attempt with missing hop evidence may own the unkeyed log.
           const sourceTraceCount =
             [...adRedirects.values()].filter((ad) => ad.source === trace.source.source).length +
             [...discardedAdTraces.values()].filter(
               (candidate) => candidate.source.source === trace.source.source
             ).length;
-          return {
+          const diagnostic = {
             requestIdSha256: digest(id),
             sourceUrlSha256: trace.source.source,
             rejectionReason: trace.rejectionReason,
             watchDocumentSha256,
-            hops: trace.hops,
+            hops: trace.hops.map(
+              ({ requestUrlSha256: _request, previousUrlSha256: _previous, ...hop }) => hop
+            ),
             continuityLost: trace.continuityLost,
             omittedHops: trace.omittedHops,
             terminal: trace.terminal,
@@ -804,6 +986,33 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
                 (hop) => hop.frameMatches && hop.loaderMatches && hop.redirectStatus === 302
               ),
           };
+          const [firstHop, nextHop] = trace.hops;
+          if (
+            diagnostic.uniqueObservedTerminalPair &&
+            trace.source.replayHostCaller &&
+            !replayScriptOverflow &&
+            !watchCommitOverflow &&
+            !replaySourceOverflow &&
+            replaySourceObservations.get(trace.source.source) === 1 &&
+            trace.replayHostResourceLog &&
+            matchedCorsRecords[0]?.replayHostDocumentLog &&
+            watchDocumentSha256 === replayHostWatchSha &&
+            commits.filter((commit) => commit.watchSha === replayHostWatchSha).length === 1 &&
+            trace.hops.length === 2 &&
+            trace.rejectionReason === 'outside-destination-route' &&
+            firstHop?.route === 'other' &&
+            nextHop?.route === 'destination' &&
+            firstHop.requestUrlSha256 !== null &&
+            firstHop.requestUrlSha256 === nextHop.previousUrlSha256 &&
+            destination !== null
+          ) {
+            replayHostPairs.push({
+              source: trace.source.source,
+              destination,
+              watch: watchDocumentSha256,
+            });
+          }
+          return diagnostic;
         }),
         adRedirects: [...adRedirects].map(([id, ad]) => {
           const commit = commits.find(
@@ -886,6 +1095,13 @@ export async function beginChromiumNetworkDiagnostics(options: Options): Promise
             committedMainFrame,
           };
         }),
+      };
+      return {
+        ...diagnostics,
+        replayHostPair:
+          state === 'ready' && detached?.ok && replayHostPairs.length === 1
+            ? (replayHostPairs[0] ?? null)
+            : null,
       };
     },
   };

@@ -11,7 +11,12 @@ import {
   ownedExtensionResourcePath,
   requireLiveSuccess,
 } from '../../../validation/windows/chrome-install.ts';
-import { beginChromiumNetworkDiagnostics } from '../../../validation/windows/chromium-network-diagnostics.ts';
+import {
+  beginChromiumNetworkDiagnostics,
+  isObservedReplayHostTransition,
+  matchReplayHostConsoleRows,
+  observeReplayConsoleIdentity,
+} from '../../../validation/windows/chromium-network-diagnostics.ts';
 
 const id = 'a'.repeat(32);
 const watch = 'https://www.youtube.com/watch?v=private&token=secret';
@@ -637,5 +642,200 @@ describe('native Chromium warning and policy diagnostics', () => {
         },
       ])
     ).toThrow('did not prove installed application rendering');
+  });
+});
+
+describe('observed Replay host console pair', () => {
+  const replay = 'https://www.youtube.com/watch?v=k0ILMhbWHNQ';
+  const live = 'https://www.youtube.com/watch?v=4xDzrJKXOOY';
+  const liveSha = createHash('sha256').update(live).digest('hex');
+  const source = 'https://www.youtube.com/measurement/follow_on/123/?private=source';
+  const relay = 'https://relay.invalid/private-path';
+  const destination = 'https://www.google.com/pagead/1p-user-list/123/?private=destination';
+  const corsText = `Access to fetch at '${destination}' (redirected from '${source}') from origin 'https://www.youtube.com' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.`;
+  const resourceError = 'Failed to load resource: net::ERR_FAILED';
+  const scriptUrl = 'https://www.youtube.com/s/desktop/static/watch.js';
+  const scriptHash = 'd72048e77889067b8badf9ed22c48198536acb5222c0f02973ad322da9f57bbc';
+
+  async function replayCapture(control: string) {
+    const session = new FakeSession();
+    const capture = await beginChromiumNetworkDiagnostics({
+      ...options(session),
+      matchReplayHostConsole: control !== 'disabled',
+      classifyUrl: (url) => ({
+        ownedResourcePath: null,
+        watchDocumentSha256: url === live ? liveSha : null,
+      }),
+    });
+    const frameId = 'live-frame';
+    const loaderId = 'live-loader';
+    const commit = (loader = loaderId) =>
+      session.emit('Page.frameNavigated', {
+        frame: { id: frameId, loaderId: loader, url: live },
+      });
+    commit();
+    session.emit('Debugger.scriptParsed', {
+      scriptId: 'host-script',
+      url: scriptUrl,
+      hash: control === 'wrong-hash' ? '0'.repeat(64) : scriptHash,
+      hasSourceURL: control === 'alias',
+      isLiveEdit: control === 'live-edit',
+      executionContextAuxData: { frameId: control === 'wrong-frame' ? 'foreign' : frameId },
+    });
+    const initialRequest = {
+      requestId: 'tracked',
+      frameId,
+      loaderId: control === 'wrong-loader' ? 'foreign' : loaderId,
+      request: { url: source },
+      initiator: {
+        type: 'script',
+        stack: {
+          callFrames: [
+            { scriptId: 'host-script', url: scriptUrl, lineNumber: 1440, columnNumber: 384 },
+            {
+              scriptId: 'host-script',
+              url: scriptUrl,
+              lineNumber: 4714,
+              columnNumber: control === 'wrong-caller' ? 355 : 354,
+            },
+          ],
+        },
+      },
+    };
+    session.emit('Network.requestWillBeSent', initialRequest);
+    const redirect = (url: string, previous: string) =>
+      session.emit('Network.requestWillBeSent', {
+        requestId: 'tracked',
+        frameId,
+        loaderId,
+        request: { url },
+        redirectResponse: { url: previous, status: 302 },
+      });
+    if (control !== 'one-hop') redirect(relay, source);
+    redirect(destination, control === 'broken-chain' || control === 'one-hop' ? source : relay);
+    if (control === 'extra-hop') redirect(destination, destination);
+    session.emit('Network.loadingFailed', {
+      requestId: 'tracked',
+      errorText: 'net::ERR_FAILED',
+      corsErrorStatus: { corsError: 'MissingAllowOriginHeader' },
+    });
+    const resource = () =>
+      session.emit('Log.entryAdded', {
+        entry: {
+          source: 'network',
+          level: 'error',
+          networkRequestId: 'tracked',
+          url: destination,
+          text: resourceError,
+          ...(control === 'worker-resource' ? { workerId: 'other-worker' } : {}),
+        },
+      });
+    const cors = () =>
+      session.emit('Log.entryAdded', {
+        entry: {
+          source: 'javascript',
+          level: 'error',
+          text: corsText,
+          url: control === 'foreign-native-console' ? scriptUrl : live,
+          ...(control === 'worker-cors' ? { workerId: 'other-worker' } : {}),
+        },
+      });
+    resource();
+    if (control === 'repeated-watch') commit('different-live-loader');
+    cors();
+    if (control === 'duplicate-resource') resource();
+    if (control === 'duplicate-cors') cors();
+    if (control === 'overflow') for (let index = 0; index < 16; index++) cors();
+    if (control === 'competing-source' || control === 'unadmitted-source') {
+      session.emit('Network.requestWillBeSent', {
+        ...initialRequest,
+        requestId: 'competing',
+        ...(control === 'unadmitted-source' ? { loaderId: '' } : {}),
+      });
+    }
+    return capture.finish();
+  }
+
+  it('identifies only the two matching page rows and retains other errors', async () => {
+    expect(isObservedReplayHostTransition(replay, live)).toBe(true);
+    expect(isObservedReplayHostTransition(live, replay)).toBe(false);
+    const result = await replayCapture('exact');
+    expect(result.replayHostPair).not.toBeNull();
+    expect(JSON.stringify(result)).not.toMatch(/relay.invalid|private-path|private=/u);
+    const row = (text: string, location: string) => ({
+      replayIdentity: observeReplayConsoleIdentity(text, location),
+      currentDocumentSha256: liveSha,
+      navigation: 'next-watch',
+      sourcePhase: 'navigation-transition',
+    });
+    const cors = row(corsText, live);
+    const resource = row(resourceError, destination);
+    const unrelated = row('custom application error', 'chrome-extension://aaa/window.js');
+    expect(
+      matchReplayHostConsoleRows(
+        [row(corsText, 'chrome-extension://aaa/window.js'), resource],
+        result.replayHostPair,
+        0
+      )
+    ).toEqual([]);
+    const entries = [cors, unrelated, resource];
+    expect(matchReplayHostConsoleRows(entries, result.replayHostPair, 0)).toEqual([0, 2]);
+    expect(matchReplayHostConsoleRows(entries, result.replayHostPair, 1)).toEqual([]);
+    expect(matchReplayHostConsoleRows([cors], result.replayHostPair, 0)).toEqual([]);
+    expect(matchReplayHostConsoleRows([...entries, resource], result.replayHostPair, 0)).toEqual(
+      []
+    );
+    expect(
+      matchReplayHostConsoleRows(
+        [cors, { ...resource, navigation: 'initial-watch' }],
+        result.replayHostPair,
+        0
+      )
+    ).toEqual([]);
+    expect(
+      matchReplayHostConsoleRows(
+        [cors, { ...resource, currentDocumentSha256: watchSha }],
+        result.replayHostPair,
+        0
+      )
+    ).toEqual([]);
+    expect(
+      matchReplayHostConsoleRows(
+        [cors, row(resourceError, destination + '&wrong=true')],
+        result.replayHostPair,
+        0
+      )
+    ).toEqual([]);
+    expect(
+      matchReplayHostConsoleRows(
+        [cors, { ...resource, sourcePhase: 'chat-diagnostics' }],
+        result.replayHostPair,
+        0
+      )
+    ).toEqual([]);
+  });
+
+  it.each([
+    'disabled',
+    'wrong-hash',
+    'wrong-frame',
+    'wrong-loader',
+    'wrong-caller',
+    'alias',
+    'live-edit',
+    'one-hop',
+    'extra-hop',
+    'broken-chain',
+    'duplicate-resource',
+    'duplicate-cors',
+    'overflow',
+    'repeated-watch',
+    'competing-source',
+    'unadmitted-source',
+    'worker-cors',
+    'worker-resource',
+    'foreign-native-console',
+  ])('keeps console errors unexpected when the native evidence is %s', async (control) => {
+    expect((await replayCapture(control)).replayHostPair).toBeNull();
   });
 });

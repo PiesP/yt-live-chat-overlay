@@ -894,8 +894,15 @@ of that sequence. The diagnostic can associate a terminal network failure
 and resource error with the same CDP request ID. An unkeyed CORS console
 message must match the exact URL fingerprints after the final hop on the
 same observed watch document, with no competing same-source trace.
-Matching evidence is limited to the session. Discarded traces remain separate from
-the strict join, and the public console error gate still applies.
+Matching evidence is limited to the session. Discarded traces remain separate
+from the strict join. The installed Replay-to-Live test can classify the two
+independently reproduced host errors when the current run binds the exact
+committed watch, both caller locations and script hash, two continuous 302
+hops, and the linked terminal and resource errors. Both exact console entries
+must be unique in the retained page log. The raw redacted rows remain in the
+receipt. Missing or ambiguous evidence, a changed caller, or overflow in the
+records used by this match keeps the errors subject to the existing console gate. See [the prepared host
+control](https://github.com/PiesP/yt-live-chat-overlay/pull/509#issuecomment-7327772185).
 
 Firefox uses the installed system executable and native WebDriver BiDi temporary
 installation; it does not require Playwright's patched Firefox executable.
