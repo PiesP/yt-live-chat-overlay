@@ -141,9 +141,9 @@ under effective reduced motion; the border alpha must remain stable. A zero-row
 membership deferred for zero usable rows and a prefetched future replay membership must publish
 neither a positive-alpha draw nor an observed border stroke before eligibility.
 
-A separate JSON-only overload envelope uses the same installed extension and
-source-hashed probes after the 60-second/16-PNG display matrix. Its limit is
-120 seconds and 128 records per backend, with no extra PNGs. It exercises paid
+A separate JSON-only overload envelope runs after the display matrix using the
+same installed extension and source-hashed probes. It allows 120 seconds and
+128 records per backend without additional PNGs. It exercises paid
 arrivals around an ordinary seed and recurring one-second vacancies. The seed is
 classified as waiting, reserved for a future frame, or already visibly served;
 the final snapshot still requires its first visible draw. A distinct later

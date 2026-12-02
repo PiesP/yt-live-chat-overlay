@@ -47,9 +47,7 @@ const WIDTH_CACHE_EVICT_BATCH = Math.floor(WIDTH_CACHE_MAX * 0.1);
  * so caching avoids redundant ctx.measureText("Mg") calls in measureTextHeight
  * and bitmap generation hot paths.
  *
- * NOTE: Intentionally duplicated in renderer-worker.ts (worker variant).
- * The worker uses OffscreenCanvasRenderingContext2D and cannot share the
- * main-thread canvas context.
+ * The Worker measures "Mg" directly on its OffscreenCanvas context.
  */
 const fontMetricsCache = new Map<string, { ascent: number; descent: number }>();
 
