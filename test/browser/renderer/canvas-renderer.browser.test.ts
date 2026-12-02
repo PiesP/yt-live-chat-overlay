@@ -1430,6 +1430,31 @@ describe('CanvasRenderer', () => {
     renderer.destroy();
   });
 
+  it('forwards restored accounting on ordinary and replacement Worker ingress', () => {
+    const renderer = new CanvasRenderer(overlay, makeSettings());
+    const { workerManager } = renderer as unknown as { workerManager: RenderWorkerManager };
+    const send = vi.spyOn(workerManager, 'sendToWorker').mockReturnValue(true);
+    workerManager.setActive(true);
+    const message = makeMessage('restored', 'initial');
+    const replacement: ChatMessage = { ...message, actionType: 'replace' };
+    try {
+      renderer.requeueAdmittedMessage(message, {
+        trackDrops: true,
+        presentationAccounting: 'reported',
+      });
+      renderer.requeueAdmittedMessage(replacement, {
+        trackDrops: false,
+        presentationAccounting: 'unknown',
+      });
+      expect(send.mock.calls).toEqual([
+        [message, message.id, true, 'reported'],
+        [replacement, replacement.id, false, 'unknown'],
+      ]);
+    } finally {
+      renderer.destroy();
+    }
+  });
+
   it('collects auto source-language samples after Worker dispatch', async () => {
     const settings = makeSettings({ translationEnabled: true, translationSource: 'auto' });
     const renderer = new CanvasRenderer(overlay, settings);

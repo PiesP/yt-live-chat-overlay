@@ -965,7 +965,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         return;
       }
       if (this.workerManager.isActive) {
-        this.workerManager.sendToWorker(message, message.id, false);
+        this.workerManager.sendToWorker(message, message.id, false, presentationAccounting);
         this.lastRenderActivity = performance.now();
         return;
       }
@@ -990,7 +990,7 @@ export class CanvasRenderer implements RuntimeRenderer {
       // main-thread animation loop alive solely for Worker coordination.
       this.applyLaneDensityIfChanged();
       const msgId = message.id ?? `${message.timestamp}-${++fallbackMessageIdCounter}`;
-      this.workerManager.sendToWorker(message, msgId, trackDrops);
+      this.workerManager.sendToWorker(message, msgId, trackDrops, presentationAccounting);
       this.lastRenderActivity = performance.now();
 
       return;
@@ -2860,7 +2860,8 @@ export class CanvasRenderer implements RuntimeRenderer {
           message.motion = motion;
           message.trackDrops = saved.trackDrops ?? entry.trackDrops;
           message.fadeStartTime = fadeStartTime;
-          message.wasPresented = saved.wasPresented === true;
+          message.wasPresented =
+            saved.wasPresented === true || entry.presentationAccounting === 'reported';
           message.presentationAccountingUnknown = entry.presentationAccounting === 'unknown';
           message.slotCount = saved.laneSlotCount;
           this.activeMessages.push(message);

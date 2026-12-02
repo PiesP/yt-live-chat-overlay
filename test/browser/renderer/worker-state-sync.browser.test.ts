@@ -190,6 +190,7 @@ function initializedManager(
     onMessagesDropped: vi.fn(),
     onMessagesRendered: vi.fn(),
     onMessagesPresented: vi.fn(),
+    onPresentationAttributionUnknown: vi.fn(),
     updateActiveMessages: vi.fn(),
     updateQueueDepth: vi.fn(),
     updateLaneUtilization: vi.fn(),
@@ -853,6 +854,65 @@ describe('Worker renderer state synchronization', () => {
     });
   });
 
+  it.each([
+    [undefined, 1, 0],
+    ['reported', 0, 0],
+    ['unknown', 0, 1],
+  ] as const)(
+    'draws a transferred %s message with its original accounting',
+    async (accounting, proven, uncertain) => {
+      const settings = { ...DEFAULT_SETTINGS, danmakuMode: 'top' as const };
+      const { manager, worker, observability } = initializedManager(settings);
+      const renderer = initializedRenderer(settings);
+      coupleWorker(worker, renderer);
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+      try {
+        const original: ChatMessage = {
+          id: 'transferred',
+          text: 'original',
+          content: [{ type: 'text', content: 'original' }],
+          timestamp: 1,
+          kind: 'text',
+          authorType: 'normal',
+        };
+        expect(manager.sendToWorker(original, original.id, true, accounting)).toBe(true);
+        await flushMicrotasks();
+        const replacement: ChatMessage = {
+          ...original,
+          actionType: 'replace',
+          text: 'latest',
+          content: [{ type: 'text', content: 'latest' }],
+        };
+        expect(manager.sendToWorker(replacement, original.id, false)).toBe(true);
+        await flushMicrotasks();
+        for (const now of [10_000, 10_500, 10_800]) {
+          clock.mockReturnValue(now);
+          const frame = scheduledAnimationFrames.shift();
+          if (!frame) throw new Error('Expected a scheduled Worker frame');
+          frame(now);
+        }
+        const drawn = (renderer as unknown as { activeMessages: unknown[] }).activeMessages;
+        expect(drawn).toEqual([expect.objectContaining({ _lastDrawnFrame: expect.any(Number) })]);
+        const recovery = await manager.snapshotMessages(1_000);
+        expect(recovery).toEqual([
+          expect.objectContaining({
+            message: replacement,
+            presentationAccounting: 'reported',
+            activeMotion: expect.objectContaining({ wasPresented: true }),
+          }),
+        ]);
+        expect(observability.onMessagesPresented.mock.calls).toEqual(proven ? [[proven]] : []);
+        expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual(
+          uncertain ? [[uncertain]] : []
+        );
+      } finally {
+        clock.mockRestore();
+        manager.destroy();
+        postMessage.mockImplementation(() => undefined);
+      }
+    }
+  );
+
   it('reconciles cumulative stats once and publishes Worker-owned runtime state', () => {
     const { manager, observability, onStats, worker } = initializedManager();
     const first = { ...validStats(), totalPresented: 2 };
@@ -900,10 +960,12 @@ describe('Worker renderer state synchronization', () => {
       processedBatchSequence: 0,
       totalRendered: 2,
       totalPresented: 1,
+      totalPresentationUnknown: 1,
     });
     await expect(recovery).resolves.toEqual([]);
     expect(observability.onMessagesRendered.mock.calls).toEqual([[2]]);
     expect(observability.onMessagesPresented.mock.calls).toEqual([[1]]);
+    expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual([[1]]);
 
     worker.emitMessage({
       ...validStats(),
@@ -913,10 +975,44 @@ describe('Worker renderer state synchronization', () => {
       pendingMessageIds: [],
       totalRendered: 2,
       totalPresented: 1,
+      totalPresentationUnknown: 1,
       totalDrops: 0,
     });
     expect(observability.onMessagesRendered.mock.calls).toEqual([[2]]);
     expect(observability.onMessagesPresented.mock.calls).toEqual([[1]]);
+    expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual([[1]]);
+    manager.destroy();
+    worker.acknowledgeDestroy();
+  });
+
+  it('rejects contradictory draw totals and accepts consistent omitted values', async () => {
+    const { manager, observability, worker } = initializedManager();
+    const baseline = validStats();
+    worker.emitMessage({ ...baseline, totalRendered: 1, totalPresented: 1 });
+    worker.emitMessage({ ...baseline, totalRendered: 1, totalPresentationUnknown: 1 });
+
+    const recovery = manager.snapshotMessages(1_000);
+    const request = worker.postMessage.mock.calls
+      .map(([value]) => value as { type?: string; requestId?: number; epoch?: number })
+      .findLast((value) => value.type === 'snapshotMessages');
+    worker.emitMessage({
+      type: 'messageSnapshot',
+      requestId: request?.requestId,
+      epoch: request?.epoch,
+      activeMessageIds: [],
+      pendingMessageIds: [],
+      processedBatchSequence: 0,
+      totalRendered: 1,
+      totalPresented: 0,
+      totalPresentationUnknown: 1,
+    });
+    await expect(recovery).resolves.toEqual([]);
+    expect(observability.onPresentationAttributionUnknown).not.toHaveBeenCalled();
+
+    worker.emitMessage({ ...baseline, totalRendered: 2, totalPresentationUnknown: 1 });
+    expect(observability.onMessagesRendered.mock.calls).toEqual([[1], [1]]);
+    expect(observability.onMessagesPresented.mock.calls).toEqual([[1]]);
+    expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual([[1]]);
     manager.destroy();
     worker.acknowledgeDestroy();
   });

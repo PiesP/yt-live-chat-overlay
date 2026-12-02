@@ -19,7 +19,7 @@ export interface SessionMetrics {
   totalRendered: number;
   /** Confirmed first eligible frames, distinct from allocation; a recovery timeout can undercount. */
   totalPresented: number;
-  /** Main draws whose first-count ownership could not be proven after Worker recovery. */
+  /** Draws whose first-count ownership could not be proven after recovery. */
   totalPresentationUnknown: number;
   totalDropped: number;
   dropRate: number;
