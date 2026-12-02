@@ -219,6 +219,8 @@ export class CanvasRenderer implements RuntimeRenderer {
   private _destroyed = false;
   /** Prevent concurrent Worker recovery attempts from replacing the canvas twice. */
   private fallbackInProgress = false;
+  private fallbackSnapshot: Promise<WorkerRecoveryMessage[]> | null = null;
+  private retiringForRestart = false;
   /** A transferred canvas could not yet be replaced with a usable main-thread canvas. */
   private fallbackRecoveryFailed = false;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -949,6 +951,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     message: ChatMessage,
     previousAccounting?: RendererPendingAccounting
   ): void {
+    if (this.retiringForRestart) return;
     const resourceViolation = getRenderMessageResourceViolation(message);
     if (resourceViolation) {
       log.debug('renderer.message-skip', {
@@ -1303,6 +1306,37 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.drainResumePriority = undefined;
     this.higherPrioritySuccesses = 0;
     return messages;
+  }
+
+  /** Transfer work that the retiring renderer has not presented. */
+  async takePendingForRestart(): Promise<RendererPendingMessage[]> {
+    if (this._destroyed || this.retiringForRestart) return [];
+    this.retiringForRestart = true;
+    this.pause();
+    this.workerManager.setActive(false);
+
+    const active = new Set(this.activeMessages.map(({ message }) => message));
+    const queued = this.drainPendingQueue().filter(({ message }) => !active.has(message));
+    for (const entry of this.activeMessages) {
+      if (entry.wasPresented) continue;
+      queued.push({
+        message: entry.message,
+        trackDrops: false,
+        ...(entry.presentationAccountingUnknown && { presentationAccounting: 'unknown' }),
+      });
+    }
+
+    const recovered = await (this.fallbackSnapshot ?? this.workerManager.snapshotMessages());
+    if (this._destroyed) return [];
+    const buffered = this.pauseState.takeVideoBuffer().map((message) => ({
+      message,
+      trackDrops: false,
+    }));
+    return this.mergeRecoveredMessages(recovered, [
+      ...queued,
+      ...buffered,
+      ...this.drainFallbackIngress(),
+    ]).filter(({ activeMotion }) => activeMotion?.wasPresented !== true);
   }
 
   /** Clear all active messages (used by overlay refresh). */
@@ -1918,7 +1952,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         // Session may have been destroyed during the yield — abort drain
         // to avoid accessing null canvas/ctx or injecting messages into
         // a disposed renderer.
-        if (this._destroyed) return;
+        if (this._destroyed || this.retiringForRestart) return;
       }
 
       this.finalizeDrainBatch(batch);
@@ -2940,7 +2974,7 @@ export class CanvasRenderer implements RuntimeRenderer {
    * Called when the Worker is unrecoverable (dead or canvas context lost).
    */
   fallbackToMainThread(reason: string): void {
-    if (this._destroyed || this.fallbackInProgress) return;
+    if (this._destroyed || this.fallbackInProgress || this.retiringForRestart) return;
     this.fallbackInProgress = true;
     // Atomically stop routing new ingress to the failed Worker. snapshotMessages
     // still uses the retained Worker reference while new messages enter the
@@ -2948,10 +2982,12 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.workerManager.setActive(false);
     log.info('renderer.fallback.started', { reason });
 
-    void this.workerManager
-      .snapshotMessages()
+    this.workerManager.setPaused(true);
+    const snapshot = this.workerManager.snapshotMessages();
+    this.fallbackSnapshot = snapshot;
+    void snapshot
       .then((messages) => {
-        if (this._destroyed) return;
+        if (this._destroyed || this.retiringForRestart) return;
 
         this.workerManager.destroy();
         this.workerManager.setActive(false);
@@ -3034,6 +3070,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         });
       })
       .finally(() => {
+        if (this.fallbackSnapshot === snapshot) this.fallbackSnapshot = null;
         this.fallbackInProgress = false;
       });
   }
@@ -3389,7 +3426,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   resume(): void {
-    if (!this.isPaused) return;
+    if (this.retiringForRestart || !this.isPaused) return;
     const intervals = this.computePendingQueueIntervals();
     if (intervals.length > 0) this.burstDetector.resumeWithSamples(intervals);
     else this.burstDetector.resume();
@@ -3410,7 +3447,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   resumeForVideo(): void {
-    if (!this.pauseState.endVideoPause()) return;
+    if (this.retiringForRestart || !this.pauseState.endVideoPause()) return;
     if (document.visibilityState === 'visible') {
       if (this.isPaused) this.resume();
       else if (!this.isUserPaused) {

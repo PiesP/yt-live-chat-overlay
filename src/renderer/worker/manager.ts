@@ -1589,6 +1589,13 @@ export class RenderWorkerManager {
     }
   }
 
+  private wasNeverPosted(id: string, retained: RetainedWorkerMessage): boolean {
+    return (
+      retained.batchSequence === this.pendingBatchSequence &&
+      this.pendingBatchPreviousStates.get(id) === null
+    );
+  }
+
   private takeSnapshotMessages(
     activeIds: readonly string[],
     pendingIds: readonly string[],
@@ -1628,7 +1635,7 @@ export class RenderWorkerManager {
         const motion = activeIdSet.has(id) ? activeMotionById.get(id) : undefined;
         const unproven = activeIdSet.has(id)
           ? motion?.wasPresented === undefined
-          : !pendingIdSet.has(id);
+          : !pendingIdSet.has(id) && !this.wasNeverPosted(id, retained);
         const presentationAccounting =
           motion?.wasPresented === true
             ? 'reported'
@@ -1701,7 +1708,11 @@ export class RenderWorkerManager {
         // A timed-out Worker cannot prove a newer batch was placed. Preserve
         // tracking only for last-known pending or unacknowledged work.
         trackDrops: retained.trackDrops && !wasActive && (wasPending || isUnacknowledged),
-        presentationAccounting: retained.presentationAccounting ?? 'unknown',
+        ...(retained.presentationAccounting
+          ? { presentationAccounting: retained.presentationAccounting }
+          : this.wasNeverPosted(id, retained)
+            ? {}
+            : { presentationAccounting: 'unknown' }),
       });
       this.sentMessages.delete(id);
       this.deps.onMessageReleased?.(retained.message, id);

@@ -8,6 +8,7 @@ import { ReplayChatSource } from '@chat/source-replay';
 import * as youtubeApi from '@chat/youtube/api';
 import { CanvasRenderer } from '@renderer/canvas-renderer';
 import { RenderWorkerManager } from '@renderer/worker/manager';
+import { DEFAULT_SETTINGS } from '@settings/defaults';
 import type { BacklogInjectionController, BacklogRestartEntry } from '@util/backlog-controller';
 import { ObservabilityReporter } from '@util/observability';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -1628,7 +1629,7 @@ describe('RuntimeManager', () => {
         backlogController: BacklogInjectionController | null;
         pendingBacklogRestart: { url: string; entries: BacklogRestartEntry[] } | null;
         ensureBacklogController(renderer: CanvasRenderer): void;
-        restartChatSourceSoft(): void;
+        restartChatSourceSoft(): Promise<void>;
       };
       try {
         await rm.start();
@@ -1663,7 +1664,7 @@ describe('RuntimeManager', () => {
           internals.backlogController?.startBacklogInjection([pending]);
         }
 
-        internals.restartChatSourceSoft();
+        await internals.restartChatSourceSoft();
         const expected = [
           { message: owned ? { ...pending, actionType: 'add' } : pending, accounting },
         ];
@@ -1698,6 +1699,160 @@ describe('RuntimeManager', () => {
         expect(internals.renderer).not.toBe(firstRenderer);
         expect(internals.overlay).not.toBe(firstOverlay);
         expect(internals.pendingBacklogRestart).toBeNull();
+      } finally {
+        rm.destroy();
+        player.remove();
+      }
+    }
+  );
+
+  it.each([
+    ['Main', 'manual'],
+    ['Worker', 'manual'],
+    ['Worker same turn', 'manual'],
+    ['Worker fallback', 'manual'],
+    ['Main', 'retryable source'],
+    ['Main', 'throwing source'],
+    ['Main', 'in-flight chat-only'],
+  ] as const)(
+    'hands off pending work owned by %s on %s same-media restart',
+    async (backend, reason) => {
+      if (backend === 'Main') {
+        vi.spyOn(RenderWorkerManager.prototype, 'init').mockReturnValue({
+          started: false,
+          canvasTransferred: false,
+        });
+      }
+      vi.mocked(youtubeApi.bootstrapChatSession)
+        .mockResolvedValueOnce(readyBootstrap(true))
+        .mockResolvedValueOnce(readyBootstrap(true));
+      vi.spyOn(ReplayChatSource.prototype, 'start').mockResolvedValue('started');
+      const player = document.createElement('div');
+      player.id = 'movie_player';
+      player.style.cssText = 'width:640px;height:360px';
+      document.body.append(player);
+      const rm = new RuntimeManager(
+        createOpts({ settings: { ...DEFAULT_SETTINGS, backlogMode: 'none', backlogMaxRate: 0 } })
+      );
+      const internal = rm as unknown as {
+        renderer: CanvasRenderer | null;
+        backlogController: BacklogInjectionController | null;
+        routeMessages(messages: ChatMessage[]): void;
+        handleSessionRestart(reason: 'watchdog'): void;
+        restartChatOnly(reason: 'watchdog'): Promise<'started' | 'retryable'>;
+        startChatSource(signal: AbortSignal): Promise<'started' | 'retryable'>;
+      };
+      const pending: ChatMessage = {
+        id: 'renderer-pending-restart',
+        text: 'Still owned by Main',
+        content: [{ type: 'text', content: 'Still owned by Main' }],
+        kind: 'text',
+        authorType: 'normal',
+        timestamp: Date.now(),
+      };
+      try {
+        await rm.start();
+        const first = internal.renderer;
+        if (!first) throw new Error('Expected a running renderer');
+        const { workerManager } = first as unknown as { workerManager: RenderWorkerManager };
+        const worker = workerManager.workerRef;
+        if (backend !== 'Main') {
+          if (!worker) throw new Error('Expected native Worker');
+          const firstDraw = new Promise<void>((resolve) => {
+            worker.addEventListener('message', function onDraw({ data }: MessageEvent) {
+              if (data.type !== 'liveRegionSnippets') return;
+              worker.removeEventListener('message', onDraw);
+              resolve();
+            });
+          });
+          internal.routeMessages([{ ...pending, id: 'renderer-restart-shown-first' }]);
+          await firstDraw;
+        }
+        first.pause();
+        internal.routeMessages([pending]);
+        if (worker && backend !== 'Worker same turn') {
+          // The scheduled manager batch flush runs before the read-only port request.
+          await Promise.resolve();
+          const ids = new Promise<string[]>((resolve) => {
+            worker.addEventListener('message', function onSnapshot({ data }: MessageEvent) {
+              if (data.type !== 'messageSnapshot' || data.requestId !== 796) return;
+              worker.removeEventListener('message', onSnapshot);
+              resolve(data.pendingMessageIds as string[]);
+            });
+          });
+          worker.postMessage({ type: 'snapshotMessages', requestId: 796 });
+          expect(await ids).toEqual([pending.id]);
+        } else if (!worker) {
+          expect(first.getQueueLength()).toBe(1);
+        }
+        expect(internal.backlogController?.snapshotForRestart() ?? []).toEqual([]);
+        if (backend === 'Worker fallback') {
+          first.fallbackToMainThread('test-in-flight-fallback');
+          internal.routeMessages([
+            {
+              ...pending,
+              id: 'renderer-restart-shown-first',
+              actionType: 'replace',
+              text: 'Replacement of already presented message',
+            },
+          ]);
+        }
+        if (reason === 'manual') {
+          await rm.restartSession();
+        } else if (reason === 'in-flight chat-only') {
+          const pendingSource = Promise.withResolvers<'started'>();
+          const transferReady = Promise.withResolvers<void>();
+          const collect = first.takePendingForRestart.bind(first);
+          vi.spyOn(first, 'takePendingForRestart').mockImplementationOnce(async () => {
+            const entries = await collect();
+            await transferReady.promise;
+            return entries;
+          });
+          const resume = vi.spyOn(first, 'resume');
+          const startSource = vi
+            .spyOn(internal, 'startChatSource')
+            .mockReturnValueOnce(pendingSource.promise);
+          const chatOnly = vi.spyOn(internal, 'restartChatOnly');
+          internal.handleSessionRestart('watchdog');
+          expect(startSource).toHaveBeenCalledOnce();
+          const interruptedSource = chatOnly.mock.results[0]?.value;
+          const fullRestart = rm.restartSession();
+          try {
+            pendingSource.resolve('started');
+            await expect(interruptedSource).rejects.toMatchObject({ name: 'AbortError' });
+            expect(resume).not.toHaveBeenCalled();
+          } finally {
+            transferReady.resolve();
+            await fullRestart;
+          }
+        } else {
+          const restartOnly = vi.spyOn(internal, 'restartChatOnly');
+          if (reason === 'retryable source') restartOnly.mockResolvedValue('retryable');
+          else restartOnly.mockRejectedValue(new Error('Controlled source restart failure'));
+          internal.handleSessionRestart('watchdog');
+          await vi.waitFor(() => {
+            expect(internal.renderer).toBeInstanceOf(CanvasRenderer);
+            expect(internal.renderer).not.toBe(first);
+            expect(restartOnly).toHaveBeenCalledOnce();
+          });
+        }
+        expect(internal.renderer).toBeInstanceOf(CanvasRenderer);
+        expect(internal.renderer).not.toBe(first);
+        const entries = internal.backlogController?.snapshotForRestart();
+        expect(entries).toHaveLength(backend === 'Worker fallback' ? 2 : 1);
+        expect(entries).toContainEqual({
+          message: expect.objectContaining({ id: pending.id }),
+          accounting: { trackDrops: true },
+        });
+        if (backend === 'Worker fallback') {
+          expect(entries).toContainEqual({
+            message: expect.objectContaining({
+              id: 'renderer-restart-shown-first',
+              text: 'Replacement of already presented message',
+            }),
+            accounting: { trackDrops: false, presentationAccounting: 'reported' },
+          });
+        }
       } finally {
         rm.destroy();
         player.remove();

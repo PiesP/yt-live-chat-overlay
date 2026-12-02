@@ -46,6 +46,7 @@ export interface RuntimeRenderer extends StandbyStatusSink {
   resetBurstDetector(): void;
   trimBackgroundQueue(): void;
   drainPendingQueue(): RendererPendingMessage[];
+  takePendingForRestart(): Promise<RendererPendingMessage[]>;
   getBurstEmaRate(): number;
   getLaneUtilization(): number;
   getQueueLength(): number;

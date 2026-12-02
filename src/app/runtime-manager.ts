@@ -243,6 +243,7 @@ export class RuntimeManager {
 
   /** Active lightweight chat-only restart, if one is in flight. */
   private chatRestartPromise: Promise<ChatSourceStartStatus> | null = null;
+  private rendererRestartPromise: Promise<void> | null = null;
 
   /** Timestamp when dimensions were first observed as null (epoch ms).
    *  Reset when dimensions become non-null. Used for overlay-not-renderable grace period. */
@@ -334,7 +335,11 @@ export class RuntimeManager {
   async restartSession(): Promise<void> {
     if (this.state === 'destroyed') return;
     this.clearRecoveryStatus();
-    this.disposeActiveSession();
+    if (this.targetUrl !== null && this.renderer !== null && this.state !== 'starting') {
+      await this.restartChatSourceSoft();
+    } else {
+      this.disposeActiveSession();
+    }
     await this.reconcileNow('session-restart');
   }
 
@@ -417,7 +422,9 @@ export class RuntimeManager {
     if (
       this.state === 'restarting' &&
       this.targetUrl !== null &&
-      (this.restartTimer !== null || this.chatRestartPromise !== null)
+      (this.restartTimer !== null ||
+        this.chatRestartPromise !== null ||
+        this.rendererRestartPromise !== null)
     ) {
       return;
     }
@@ -581,8 +588,13 @@ export class RuntimeManager {
       this.chatRestartPromise = restartPromise;
 
       void restartPromise
-        .then((status) => {
-          if (this.isTerminalState || this.sessionGeneration !== generation) return;
+        .then(async (status) => {
+          if (
+            this.isTerminalState ||
+            this.sessionGeneration !== generation ||
+            this.rendererRestartPromise !== null
+          )
+            return;
           if (status === 'started') {
             this.state = 'active';
             this.consecutiveWatchdogRestarts = 0;
@@ -595,23 +607,24 @@ export class RuntimeManager {
           } else {
             // Chat-only restart failed — escalate to full restart.
             log.warn('runtime.chat.restart-only-failed', { status });
-            this.disposeActiveSession(true);
+            await this.restartChatSourceSoft();
             this.requestReconcile('session-restart');
           }
         })
-        .catch((error: unknown) => {
+        .catch(async (error: unknown) => {
           // Aborting a chat-only restart is expected during destroy/navigation.
           // Handle it explicitly so the fire-and-forget promise never becomes
           // an unhandled rejection when the runtime is torn down mid-restart.
           if (
             this.isTerminalState ||
             this.sessionGeneration !== generation ||
+            this.rendererRestartPromise !== null ||
             isAbortError(error)
           ) {
             return;
           }
           log.warn('runtime.chat.restart-only-error', { error: String(error) });
-          this.disposeActiveSession(true);
+          await this.restartChatSourceSoft();
           this.requestReconcile('session-restart');
         })
         .finally(() => {
@@ -621,9 +634,10 @@ export class RuntimeManager {
         });
     } else {
       // Full restart: renderer/overlay need recreation.
-      this.restartChatSourceSoft();
-      this.resetStartFailures();
-      this.requestReconcile('session-restart');
+      void this.restartChatSourceSoft().then(() => {
+        this.resetStartFailures();
+        this.requestReconcile('session-restart');
+      });
     }
   }
 
@@ -747,22 +761,44 @@ export class RuntimeManager {
     return 'disconnected';
   }
 
-  /**
-   * Retire the current session before reconciliation starts a replacement.
-   * Drain backlog first so a continuing restart can re-inject it later.
-   */
-  private restartChatSourceSoft(): void {
+  /** Freeze the current owners before transferring same-media pending work. */
+  private restartChatSourceSoft(): Promise<void> {
+    if (this.rendererRestartPromise) return this.rendererRestartPromise;
     const url = this.targetUrl;
-    const pendingBacklog = this.backlogController?.snapshotForRestart() ?? [];
-    this.sessionGeneration += 1;
-    // Clear identity before disposal so re-entrant notifications cannot
-    // match a retiring session.
-    this.targetUrl = null;
-    this.settings = null;
-    this.disposeSession();
-    this.abortController = new AbortController();
-    this.pendingBacklogRestart =
-      url && pendingBacklog.length ? { url, entries: pendingBacklog } : null;
+    const renderer = this.renderer;
+    const generation = this.sessionGeneration;
+    this.state = 'restarting';
+    this.clearRestartTimer();
+    this.stopForegroundListeners();
+    this.stopVideoPauseListeners();
+    this.stopChatWatchdog();
+    this.abortController.abort();
+    if (renderer) {
+      this.ensureBacklogController(renderer);
+      renderer.onBacklogPauseChange = null;
+    }
+    this.backlogController?.setPaused(true);
+
+    const collect = async () => {
+      const pending = await renderer?.takePendingForRestart();
+      if (this.sessionGeneration !== generation || this.isTerminalState) return;
+
+      const desired = this.getDesiredState();
+      if (url && url === desired.url && desired.shouldRun && !this.forceNewSession) {
+        if (pending?.length) this.backlogController?.takeRendererPending(pending);
+        const entries = this.backlogController?.snapshotForRestart() ?? [];
+        this.disposeActiveSession(true);
+        if (entries.length > 0) this.pendingBacklogRestart = { url, entries };
+      } else {
+        this.disposeActiveSession();
+        this.forceNewSession = false;
+      }
+    };
+    const restart = collect().finally(() => {
+      if (this.rendererRestartPromise === restart) this.rendererRestartPromise = null;
+    });
+    this.rendererRestartPromise = restart;
+    return restart;
   }
 
   private matchesSessionUrl(url: string): boolean {
@@ -825,11 +861,6 @@ export class RuntimeManager {
       const chatSource = this.chatSource;
       if (!chatSource) throw new Error('Chat source missing after start');
 
-      if (chatStarted === 'started' || chatStarted === 'waiting') {
-        this.restoringBacklog = false;
-        this.backlogController?.resumeRendererPending();
-      }
-
       if (chatStarted === 'waiting') {
         // Start foreground listeners so the render loop pauses when the
         // tab is hidden — avoids wasted GPU/CPU during long standby waits.
@@ -837,6 +868,8 @@ export class RuntimeManager {
         this.startChatPanelMonitor(chatSource);
         this.standbyController.enter();
         this.applyCurrentVisibilityState();
+        this.restoringBacklog = false;
+        this.backlogController?.resumeRendererPending();
         log.info('runtime.standby.entered');
         return 'started';
       }
@@ -853,6 +886,8 @@ export class RuntimeManager {
       this.startChatWatchdog();
       this.startChatPanelMonitor(chatSource);
       this.applyCurrentVisibilityState();
+      this.restoringBacklog = false;
+      this.backlogController?.resumeRendererPending();
 
       log.info('runtime.session.started');
       return 'started';
