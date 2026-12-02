@@ -1895,6 +1895,7 @@ export function canvasProbePrelude({
     `const observePaidPlan = ${observePaidPlan.toString()};\n` +
     `const cardPlanFunctionName = ${cardPlanFunctionName.toString()};\n` +
     `const wrappedContentFunctionName = ${wrappedContentFunctionName.toString()};\n` +
+    `const regularPainterBody = ${regularPainterBody.toString()};\n` +
     `const regularMessageFunctionName = ${regularMessageFunctionName.toString()};\n` +
     `const authorSectionFunctionName = ${authorSectionFunctionName.toString()};\n` +
     `const instrumentCardPlanCalls = ${instrumentCardPlanCalls.toString()};\n` +
@@ -2050,13 +2051,35 @@ function wrappedContentFunctionName(source: string): string | null {
   return matches.length === 1 ? (matches[0] ?? null) : null;
 }
 
+// Recognize only the emitted painter syntax. Ambiguous slash tokens and template interpolation
+// fail closed instead of scanning outside the owning function.
+function regularPainterBody(source: string, start: number): string | null {
+  const emitted = source.slice(start, start + 1800);
+  const open = emitted.indexOf('{');
+  if (open < 0) return null;
+  const tokens =
+    /[{}]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\$]|\$(?!\{))*`|[^{}"'`/]+/gy;
+  tokens.lastIndex = open + 1;
+  let depth = 1;
+  let body = '';
+  for (let match = tokens.exec(emitted); match; match = tokens.exec(emitted)) {
+    const token = match[0];
+    if (token === '{') depth++;
+    if (token === '}' && --depth === 0) return body;
+    body += ['"', "'", '`'].includes(token[0] ?? '') ? ' ' : token;
+  }
+  return null;
+}
+
 /** The shared regular painter is the source owner for both wrapped and inline text. */
 function regularMessageFunctionName(source: string): string | null {
   if (source.includes('function renderRegularMessage(')) return 'renderRegularMessage';
   const matches = [
-    ...source.matchAll(/function ([A-Za-z_$][\w$]*)\(e,t,n,r,i,a,o,s,c,l,u,d,f,p=`0px`\)\{/gu),
+    ...source.matchAll(
+      /function ([A-Za-z_$][\w$]*)\(e,t,n,r,i,a,o,s,c,l,u,d,f,p=`0px`(?:,[A-Za-z_$][\w$]*)?\)\{/gu
+    ),
   ]
-    .filter((match) => source.slice(match.index, match.index + 1800).includes('t.content.length>0'))
+    .filter((match) => regularPainterBody(source, match.index)?.includes('t.content.length>0'))
     .map((match) => match[1]);
   return matches.length === 1 ? (matches[0] ?? null) : null;
 }
@@ -2065,8 +2088,19 @@ function authorSectionFunctionName(source: string, regularName: string): string 
   if (source.includes('function drawAuthorSection(')) return 'drawAuthorSection';
   const start = source.indexOf(`function ${regularName}(`);
   if (start < 0) return null;
-  const name = /D=([A-Za-z_$][\w$]*)\(e,t,E,D,v,w\?/u.exec(source.slice(start, start + 1600))?.[1];
-  return name && source.includes(`function ${name}(`) ? name : null;
+  const regular = regularPainterBody(source, start);
+  if (regular === null) return null;
+  const legacy = [...regular.matchAll(/D=([A-Za-z_$][\w$]*)\(e,t,E,D,v,w\?/gu)].map(
+    (match) => match[1]
+  );
+  // The minifier can rename the author branch locals when the regular painter gains a memo.
+  const current = [
+    ...regular.matchAll(
+      /if\([A-Za-z_$][\w$]*&&t\.author\)\{let [A-Za-z_$][\w$]*=Math\.round\([^)]{1,160}\);([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(e,t,[A-Za-z_$][\w$]*,\1,[A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\?/gu
+    ),
+  ].map((match) => match[2]);
+  const [name, ...otherNames] = new Set([...legacy, ...current]);
+  return name && otherNames.length === 0 && source.includes(`function ${name}(`) ? name : null;
 }
 
 export function instrumentCardPlanCalls(source: string): string | null {
