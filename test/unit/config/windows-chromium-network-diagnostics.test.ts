@@ -762,8 +762,8 @@ describe('observed Replay host console pair', () => {
     const result = await replayCapture('exact');
     expect(result.replayHostPair).not.toBeNull();
     expect(JSON.stringify(result)).not.toMatch(/relay.invalid|private-path|private=/u);
-    const row = (text: string, location: string) => ({
-      replayIdentity: observeReplayConsoleIdentity(text, location),
+    const row = (text: string, location: string, fromWorker = false) => ({
+      replayIdentity: observeReplayConsoleIdentity(text, location, fromWorker),
       currentDocumentSha256: liveSha,
       navigation: 'next-watch',
       sourcePhase: 'navigation-transition',
@@ -778,6 +778,13 @@ describe('observed Replay host console pair', () => {
         0
       )
     ).toEqual([]);
+    const workerResource = row(resourceError, destination, true);
+    expect(matchReplayHostConsoleRows([cors, workerResource], result.replayHostPair, 0)).toEqual(
+      []
+    );
+    expect(
+      matchReplayHostConsoleRows([cors, workerResource, resource], result.replayHostPair, 0)
+    ).toEqual([0, 2]);
     const entries = [cors, unrelated, resource];
     expect(matchReplayHostConsoleRows(entries, result.replayHostPair, 0)).toEqual([0, 2]);
     expect(matchReplayHostConsoleRows(entries, result.replayHostPair, 1)).toEqual([]);

@@ -1860,7 +1860,7 @@ async function inspectLivePage(
           text: text.slice(0, 1000),
           redactedText: redactChromeDiagnosticText(text),
           replayIdentity: matchReplayHostConsole
-            ? observeReplayConsoleIdentity(text, message.location().url)
+            ? observeReplayConsoleIdentity(text, message.location().url, message.worker() !== null)
             : null,
           url: message.location().url,
           observedAtMs: observedAtMs(),

@@ -264,9 +264,10 @@ type ReplayConsoleIdentity = {
 };
 export function observeReplayConsoleIdentity(
   text: string,
-  location: string
+  location: string,
+  fromWorker: boolean
 ): ReplayConsoleIdentity | null {
-  if (text.length > 4096) return null;
+  if (fromWorker || text.length > 4096) return null;
   const cors = adCorsMessage(text);
   if (cors) return boundedHttpsUrlSha256(location) === replayHostWatchSha ? cors : null;
   if (text !== 'Failed to load resource: net::ERR_FAILED') return null;
