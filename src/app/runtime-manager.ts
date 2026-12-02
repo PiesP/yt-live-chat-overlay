@@ -36,7 +36,7 @@ import { CanvasRenderer } from '@renderer/canvas-renderer';
 import type { ConnectionStatus, RuntimeRenderer } from '@renderer/renderer-contracts';
 import { shouldResetRendererForSettingsChange } from '@settings/schema';
 import type { TranslationRuntimeStatus } from '@translation/service';
-import { BacklogInjectionController } from '@util/backlog-controller';
+import { type BacklogRestartEntry, BacklogInjectionController } from '@util/backlog-controller';
 import { findElementMatch, VIDEO_SELECTORS } from '@util/dom';
 import { createLogger } from '@util/logging';
 import { BatchMessageBus } from '@util/message-bus';
@@ -204,7 +204,7 @@ export class RuntimeManager {
   private chatWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   private state: RuntimeState = 'init';
   private hiddenSince: number | null = null;
-  /** Session-scoped registry of message IDs already rendered once. Persists across renderer resets. */
+  /** Session-scoped registry of admitted message IDs. Persists across renderer resets. */
   private readonly sessionDedup = createMessageIdRegistry(5000);
   /** Unsubscribe handle for the fetch interceptor. */
   private fetchInterceptorUnsubscribe: InterceptorUnsubscribe | null = null;
@@ -215,7 +215,8 @@ export class RuntimeManager {
   /** Element identity used by the current DOM fallback watcher. */
   private domWatcherPanelElement: HTMLElement | null = null;
   /** Backlog messages preserved across soft restarts for re-injection. */
-  private _pendingBacklogMessages: ChatMessage[] = [];
+  private pendingBacklogRestart: { url: string; entries: BacklogRestartEntry[] } | null = null;
+  private restoringBacklog = false;
 
   /**
    * Set when the chat source was in error on the last watchdog check.
@@ -303,7 +304,7 @@ export class RuntimeManager {
     if (reason === 'page-change') {
       this.clearRecoveryStatus();
       this.stopChatPreflightRecovery();
-      this._pendingBacklogMessages = [];
+      this.pendingBacklogRestart = null;
       this.lastPageChangeAt = Date.now();
       this.chatPreflight.reset();
       this.resetStartFailures();
@@ -386,6 +387,7 @@ export class RuntimeManager {
 
   private async reconcileOnce(): Promise<void> {
     const desired = this.getDesiredState();
+    if (this.pendingBacklogRestart?.url !== desired.url) this.pendingBacklogRestart = null;
     const hasActiveSession = this.targetUrl !== null && !this.isDisposedState;
 
     if (!desired.shouldRun) {
@@ -398,7 +400,7 @@ export class RuntimeManager {
         this.chatSource !== null ||
         this.messageBus !== null ||
         this.backlogController !== null ||
-        this._pendingBacklogMessages.length > 0
+        this.pendingBacklogRestart !== null
       ) {
         this.disposeActiveSession();
       }
@@ -519,7 +521,16 @@ export class RuntimeManager {
     }
 
     if (startStatus !== 'started') {
+      const retryBacklog =
+        startStatus === 'retryable'
+          ? this.restoringBacklog
+            ? this.backlogController?.snapshotForRestart()
+            : this.pendingBacklogRestart?.entries
+          : undefined;
       this.disposeActiveSession(true);
+      if (retryBacklog?.length) {
+        this.pendingBacklogRestart = { url: desired.url, entries: retryBacklog };
+      }
       this.handleStartFailure(desired.url, startStatus);
       return;
     }
@@ -741,7 +752,8 @@ export class RuntimeManager {
    * Drain backlog first so a continuing restart can re-inject it later.
    */
   private restartChatSourceSoft(): void {
-    const pendingBacklog = this.backlogController?.drainPending(true) ?? [];
+    const url = this.targetUrl;
+    const pendingBacklog = this.backlogController?.snapshotForRestart() ?? [];
     this.sessionGeneration += 1;
     // Clear identity before disposal so re-entrant notifications cannot
     // match a retiring session.
@@ -749,7 +761,8 @@ export class RuntimeManager {
     this.settings = null;
     this.disposeSession();
     this.abortController = new AbortController();
-    this._pendingBacklogMessages = pendingBacklog;
+    this.pendingBacklogRestart =
+      url && pendingBacklog.length ? { url, entries: pendingBacklog } : null;
   }
 
   private matchesSessionUrl(url: string): boolean {
@@ -800,16 +813,22 @@ export class RuntimeManager {
       this.standbyController.setRenderer(this.renderer);
 
       // Re-inject any backlog messages preserved across a soft restart.
-      if (this._pendingBacklogMessages.length > 0) {
+      if (this.pendingBacklogRestart && this.pendingBacklogRestart.url === this.targetUrl) {
         this.ensureBacklogController(this.renderer);
-        this.backlogController?.startBacklogInjection(this._pendingBacklogMessages);
-        this._pendingBacklogMessages = [];
+        this.restoringBacklog = true;
+        this.backlogController?.restoreAfterRestart(this.pendingBacklogRestart.entries);
+        this.pendingBacklogRestart = null;
       }
 
       const chatStarted = await this.startChatSource(signal);
       throwIfAborted(signal);
       const chatSource = this.chatSource;
       if (!chatSource) throw new Error('Chat source missing after start');
+
+      if (chatStarted === 'started' || chatStarted === 'waiting') {
+        this.restoringBacklog = false;
+        this.backlogController?.resumeRendererPending();
+      }
 
       if (chatStarted === 'waiting') {
         // Start foreground listeners so the render loop pauses when the
@@ -1332,7 +1351,8 @@ export class RuntimeManager {
     );
 
     this.backlogController.isKnownMessageId = (id) => this.sessionDedup.has(id);
-    this.backlogController.canDeliverRendererPending = () => !renderer.isVideoPaused;
+    this.backlogController.canDeliverRendererPending = () =>
+      !this.restoringBacklog && !renderer.isVideoPaused;
     this.backlogController.onBacklogMessage = (msg, accounting) => {
       if (accounting) {
         if (msg.id) this.sessionDedup.mark(msg.id);
@@ -2078,7 +2098,8 @@ export class RuntimeManager {
     this.sessionGeneration += 1;
     this.targetUrl = null;
     this.settings = null;
-    this._pendingBacklogMessages = [];
+    this.pendingBacklogRestart = null;
+    this.restoringBacklog = false;
     this.disposeSession();
     this.abortController = new AbortController();
   }

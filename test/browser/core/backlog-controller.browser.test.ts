@@ -135,6 +135,33 @@ describe('BacklogInjectionController', () => {
   // ═══════════════════════════════════════════════════════
 
   describe('startBacklogInjection', () => {
+    it.each(['none', 'recent', 'full'] as const)(
+      'preserves each renderer-owned message under %s history policy',
+      (mode) => {
+        controller.updateConfig({ backlogMode: mode, backlogMaxRate: 0 });
+        const delivered = vi.fn();
+        controller.canDeliverRendererPending = () => false;
+        controller.onBacklogMessage = delivered;
+        const entries = Array.from({ length: 200 }, (_, index) => ({
+          message: makeMsg({ id: `admitted-${index}` }),
+          trackDrops: true,
+        }));
+        controller.takeRendererPending(entries);
+        expect(controller.drainPending().map((message) => message.id)).toEqual(
+          entries.map(({ message }) => message.id)
+        );
+        expect(delivered).not.toHaveBeenCalled();
+
+        controller.canDeliverRendererPending = () => true;
+        controller.updateConfig({ backlogMaxRate: 24 });
+        vi.advanceTimersByTime(180_000);
+        expect(delivered.mock.calls.map(([message, ownership]) => [message.id, ownership])).toEqual(
+          entries.map(({ message }) => [message.id, { trackDrops: true }])
+        );
+        expect(controller.drainPending()).toEqual([]);
+      }
+    );
+
     it('keeps ownership on the original slot through compaction and bounded admission', () => {
       controller.setPaused(true);
       controller.isKnownMessageId = () => true;
@@ -158,6 +185,31 @@ describe('BacklogInjectionController', () => {
       ).toBe(true);
       expect(pendingState(controller).trackingRebuildCount).toBeGreaterThan(0);
       expect(controller.consumeRendererPendingUpdate(makeMsg({ id: 'owned-0' }))).toBe(false);
+    });
+
+    it('keeps unrelated history disabled while transferred work waits', () => {
+      controller.updateConfig({ backlogMode: 'none', backlogMaxRate: 0 });
+      const owned = makeMsg({ id: 'owned' });
+      const latest = makeMsg({ id: 'owned', actionType: 'replace', text: 'latest' });
+      controller.takeRendererPending([{ message: owned, trackDrops: true }]);
+      controller.startBacklogInjection([makeMsg({ id: 'history' }), latest]);
+      expect(controller.drainPending()).toEqual([latest]);
+    });
+
+    it('preserves same-priority order when restoring mixed pending work', () => {
+      controller.updateConfig({ backlogMaxRate: 0 });
+      const first = makeMsg({ id: 'first-history' });
+      const owned = makeMsg({ id: 'owned' });
+      const last = makeMsg({ id: 'last-history' });
+      controller.startBacklogInjection([first]);
+      controller.takeRendererPending([{ message: owned, trackDrops: true }]);
+      controller.startBacklogInjection([last]);
+      const snapshot = controller.snapshotForRestart();
+      controller.destroy();
+      controller = new BacklogInjectionController({ ...defaultConfig, backlogMaxRate: 0 }, 24);
+      controller.restoreAfterRestart(snapshot);
+      expect(controller.drainPending()).toEqual([first, owned, last]);
+      expect(controller.snapshotForRestart()).toEqual(snapshot);
     });
 
     it('discards pending renderer ownership when the backlog is cancelled', () => {
@@ -190,7 +242,12 @@ describe('BacklogInjectionController', () => {
       expect(deliver).not.toHaveBeenCalled();
       expect(controller.consumeRendererPendingUpdate(replacement)).toBe(true);
       expect(controller.drainPending()).toEqual([replacement]);
-      expect(controller.drainPending(true)).toEqual([{ ...replacement, actionType: 'add' }]);
+      expect(controller.snapshotForRestart()).toEqual([
+        {
+          message: { ...replacement, actionType: 'add' },
+          accounting: { trackDrops: false, presentationAccounting: 'unknown' },
+        },
+      ]);
       vi.advanceTimersByTime(10_000);
       expect(deliver).not.toHaveBeenCalled();
       playing = true;

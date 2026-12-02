@@ -8,6 +8,7 @@ import { ReplayChatSource } from '@chat/source-replay';
 import * as youtubeApi from '@chat/youtube/api';
 import { CanvasRenderer } from '@renderer/canvas-renderer';
 import { RenderWorkerManager } from '@renderer/worker/manager';
+import type { BacklogInjectionController, BacklogRestartEntry } from '@util/backlog-controller';
 import { ObservabilityReporter } from '@util/observability';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -1572,9 +1573,14 @@ describe('RuntimeManager', () => {
     }
   );
 
-  it.each(['continue', 'page-change'] as const)(
+  it.each([
+    ['continue', false],
+    ['page-change', false],
+    ['continue-owned', true],
+    ['retry-owned', true],
+  ] as const)(
     'retire and %s after a soft restart with pending backlog',
-    async (nextStep) => {
+    async (nextStep, owned) => {
       const bootstrap = {
         status: 'ready' as const,
         data: {
@@ -1590,7 +1596,11 @@ describe('RuntimeManager', () => {
       vi.mocked(youtubeApi.bootstrapChatSession)
         .mockResolvedValueOnce(bootstrap)
         .mockResolvedValueOnce(bootstrap);
-      vi.spyOn(ReplayChatSource.prototype, 'start').mockResolvedValue('started');
+      const start = vi.spyOn(ReplayChatSource.prototype, 'start').mockResolvedValue('started');
+      if (nextStep === 'retry-owned') {
+        vi.mocked(youtubeApi.bootstrapChatSession).mockResolvedValueOnce(bootstrap);
+        start.mockResolvedValueOnce('started').mockResolvedValueOnce('retryable');
+      }
       vi.spyOn(RenderWorkerManager.prototype, 'init').mockReturnValue({
         started: false,
         canvasTransferred: false,
@@ -1602,7 +1612,10 @@ describe('RuntimeManager', () => {
       Object.defineProperty(player, 'offsetWidth', { configurable: true, value: 640 });
       Object.defineProperty(player, 'offsetHeight', { configurable: true, value: 360 });
       document.body.append(player);
-      const settings = makeDefaults({ backlogMode: 'full', backlogMaxRate: 0 });
+      const settings = makeDefaults({
+        backlogMode: owned ? 'none' : 'full',
+        backlogMaxRate: nextStep === 'retry-owned' ? 24 : 0,
+      });
       let url = 'https://www.youtube.com/watch?v=video';
       const rm = new RuntimeManager({
         getCurrentUrl: () => url,
@@ -1612,11 +1625,8 @@ describe('RuntimeManager', () => {
       const internals = rm as unknown as {
         overlay: Overlay | null;
         renderer: CanvasRenderer | null;
-        backlogController: {
-          startBacklogInjection(messages: ChatMessage[]): void;
-          drainPending(): ChatMessage[];
-        } | null;
-        _pendingBacklogMessages: ChatMessage[];
+        backlogController: BacklogInjectionController | null;
+        pendingBacklogRestart: { url: string; entries: BacklogRestartEntry[] } | null;
         ensureBacklogController(renderer: CanvasRenderer): void;
         restartChatSourceSoft(): void;
       };
@@ -1629,6 +1639,7 @@ describe('RuntimeManager', () => {
         if (!firstOverlay || !firstRenderer) throw new Error('Expected started runtime');
         const firstContainer = firstOverlay.getContainer();
         internals.ensureBacklogController(firstRenderer);
+        if (nextStep === 'retry-owned') internals.backlogController?.setPaused(true);
         const pending: ChatMessage = {
           id: 'pending-restart',
           text: 'pending',
@@ -1637,29 +1648,56 @@ describe('RuntimeManager', () => {
           timestamp: Date.now(),
           authorType: 'normal',
         };
-        internals.backlogController?.startBacklogInjection([pending]);
-        expect(internals.backlogController?.drainPending()).toEqual([pending]);
+        const accounting = owned
+          ? { trackDrops: false, presentationAccounting: 'unknown' as const }
+          : undefined;
+        if (accounting) {
+          internals.backlogController?.takeRendererPending([{ message: pending, ...accounting }]);
+          expect(
+            internals.backlogController?.consumeRendererPendingUpdate({
+              ...pending,
+              actionType: 'replace',
+            })
+          ).toBe(true);
+        } else {
+          internals.backlogController?.startBacklogInjection([pending]);
+        }
 
         internals.restartChatSourceSoft();
+        const expected = [
+          { message: owned ? { ...pending, actionType: 'add' } : pending, accounting },
+        ];
         expect(firstContainer?.isConnected).toBe(false);
         expect(internals.renderer).toBeNull();
-        expect(internals._pendingBacklogMessages).toEqual([pending]);
+        expect(internals.pendingBacklogRestart).toEqual({ url, entries: expected });
         if (nextStep === 'page-change') {
           url = 'https://www.youtube.com/watch?v=other';
           await rm.reconcileNow('page-change');
           expect(internals.renderer).toBeNull();
           expect(internals.overlay).toBeNull();
-          expect(internals._pendingBacklogMessages).toEqual([]);
+          expect(internals.pendingBacklogRestart).toBeNull();
           expect(youtubeApi.bootstrapChatSession).toHaveBeenCalledTimes(bootstrapCountAfterStart);
           return;
         }
+        const requeue = vi.spyOn(CanvasRenderer.prototype, 'requeueAdmittedMessage');
         await rm.reconcileNow('session-restart');
+        if (nextStep === 'retry-owned') {
+          expect(internals.renderer).toBeNull();
+          expect(internals.pendingBacklogRestart).toEqual({ url, entries: expected });
+          expect(requeue).not.toHaveBeenCalled();
+          await rm.reconcileNow('session-restart');
+          expect(requeue).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ id: pending.id, actionType: 'add' }),
+            accounting
+          );
+        } else {
+          expect(internals.backlogController?.snapshotForRestart()).toEqual(expected);
+        }
 
         expect(internals.renderer).toBeInstanceOf(CanvasRenderer);
         expect(internals.renderer).not.toBe(firstRenderer);
         expect(internals.overlay).not.toBe(firstOverlay);
-        expect(internals.backlogController?.drainPending()).toEqual([pending]);
-        expect(internals._pendingBacklogMessages).toEqual([]);
+        expect(internals.pendingBacklogRestart).toBeNull();
       } finally {
         rm.destroy();
         player.remove();

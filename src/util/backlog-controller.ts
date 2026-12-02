@@ -47,6 +47,11 @@ type BacklogCapacityDropReason =
   | 'capacity-reduction-ordinary'
   | 'capacity-reduction-protected';
 
+export interface BacklogRestartEntry {
+  message: ChatMessage;
+  accounting: RendererPendingAccounting | undefined;
+}
+
 export interface BacklogControllerConfig {
   /** How to handle past chat messages */
   backlogMode: BacklogMode;
@@ -462,8 +467,14 @@ export class BacklogInjectionController implements Pauseable {
   ): ChatMessage[] {
     this.clearPendingState();
     for (const message of messages) {
-      if (!this.isInitialMessageInMode(message, now)) continue;
-      this.appendMessage(message, ownership?.get(message));
+      const accounting = ownership?.get(message);
+      if (
+        accounting === undefined &&
+        (this.config.backlogMode === 'none' || !this.isInitialMessageInMode(message, now))
+      ) {
+        continue;
+      }
+      this.appendMessage(message, accounting);
     }
 
     const candidates = this.drainPending();
@@ -486,6 +497,17 @@ export class BacklogInjectionController implements Pauseable {
     );
   }
 
+  restoreAfterRestart(entries: BacklogRestartEntry[]): void {
+    const ownership = new Map<ChatMessage, RendererPendingAccounting>();
+    for (const { message, accounting } of entries) {
+      if (accounting !== undefined) ownership.set(message, accounting);
+    }
+    this.startInjectionWithMessages(
+      entries.map(({ message }) => message),
+      ownership.size > 0 ? ownership : undefined
+    );
+  }
+
   /** Keep replacements in their transferred slot and block duplicate adds. */
   consumeRendererPendingUpdate(message: ChatMessage): boolean {
     if (!message.id || this.rendererOwned.size === 0) return false;
@@ -501,6 +523,12 @@ export class BacklogInjectionController implements Pauseable {
     ownership?: ReadonlyMap<ChatMessage, RendererPendingAccounting>
   ): void {
     if (messages.length === 0) return;
+
+    if (ownership === undefined && this.config.backlogMode === 'none') {
+      for (const message of messages) this.consumeRendererPendingUpdate(message);
+      log.debug('backlog.mode-none');
+      return;
+    }
 
     // If already injecting, queue additional messages into the existing
     // injection rather than resetting state and losing progress.
@@ -525,15 +553,9 @@ export class BacklogInjectionController implements Pauseable {
       return;
     }
 
-    // Mode-based filtering (handles 'none' by returning early)
-    if (this.config.backlogMode === 'none') {
-      log.debug('backlog.mode-none');
-      return;
-    }
-
     const now = Date.now();
     const candidates = this.collectInitialCandidates(messages, now, ownership);
-    if (this.config.backlogMode === 'recent') {
+    if (ownership === undefined && this.config.backlogMode === 'recent') {
       log.debug('backlog.recent-filtered', {
         total: messages.length,
         admitted: candidates.length,
@@ -542,7 +564,15 @@ export class BacklogInjectionController implements Pauseable {
     }
 
     // Sampling and partitioning operate only on the bounded candidate set.
-    const sampled = this.sampler.sampleMessages(candidates);
+    let sampled = this.sampler.sampleMessages(
+      ownership ? candidates.filter((message) => !ownership.has(message)) : candidates
+    );
+    if (ownership) {
+      const sampledHistory = new Set(sampled);
+      sampled = candidates.filter(
+        (message) => ownership.has(message) || sampledHistory.has(message)
+      );
+    }
     const { priority: priorityMessages, regular: normalMessages } =
       this.sampler.extractPriorityMessages(sampled);
 
@@ -606,26 +636,30 @@ export class BacklogInjectionController implements Pauseable {
     }
   }
 
-  /**
-   * Drain undelivered backlog messages for preservation across restarts.
-   * Returns all unconsumed messages from the current offset to the end
-   * of the queue, without modifying the controller's internal state
-   * (caller should destroy() afterward).
-   */
-  drainPending(forNewRenderer = false): ChatMessage[] {
-    if (!this.isActive && this.backlogQueueLength === 0) return [];
+  drainPending(): ChatMessage[] {
     const messages: ChatMessage[] = [];
-    for (let i = this.backlogQueueOffset; i < this.backlogQueue.length; i++) {
-      const msg = this.backlogQueue[i];
-      if (msg === undefined) continue;
-      // A new renderer has no old replacement target. Re-admit the latest undelivered content.
-      messages.push(
-        forNewRenderer && this.rendererOwned.has(i) && msg.actionType === 'replace'
-          ? { ...msg, actionType: 'add' }
-          : msg
-      );
+    for (let index = this.backlogQueueOffset; index < this.backlogQueue.length; index++) {
+      const message = this.backlogQueue[index];
+      if (message !== undefined) messages.push(message);
     }
     return messages;
+  }
+
+  /** Capture pending work and its accounting before disposing this controller. */
+  snapshotForRestart(): BacklogRestartEntry[] {
+    const entries: BacklogRestartEntry[] = [];
+    for (let index = this.backlogQueueOffset; index < this.backlogQueue.length; index++) {
+      const msg = this.backlogQueue[index];
+      if (msg === undefined) continue;
+      const accounting = this.rendererOwned.get(index);
+      // A new renderer has no old replacement target. Re-admit the latest undelivered content.
+      const message: ChatMessage =
+        accounting !== undefined && msg.actionType === 'replace'
+          ? { ...msg, actionType: 'add' }
+          : msg;
+      entries.push({ message, accounting });
+    }
+    return entries;
   }
 
   resumeRendererPending(): void {
@@ -662,6 +696,7 @@ export class BacklogInjectionController implements Pauseable {
 
   /** Start the throttled injection loop */
   private startInjection(): void {
+    if (this.paused) return;
     if (this.isInjecting || !this.isActive || this.backlogQueueLength === 0) {
       if (this.backlogQueueLength === 0) this.finishBacklogInjection();
       return;
