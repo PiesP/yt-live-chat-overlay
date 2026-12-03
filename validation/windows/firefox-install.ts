@@ -5,7 +5,11 @@ import assert from 'node:assert/strict';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, win32 } from 'node:path';
 
-import { FirefoxBidiCommandTimeout, launchFirefoxBidi } from './firefox-bidi.ts';
+import {
+  FirefoxBidiCommandTimeout,
+  launchFirefoxBidi,
+  WindowsFirefoxProcessQueryError,
+} from './firefox-bidi.ts';
 import type { FirefoxBidiTimeoutProbe, FirefoxLog } from './firefox-bidi.ts';
 import { beginFirefoxConsoleObservation } from './firefox-console.ts';
 import {
@@ -79,6 +83,7 @@ type PlayerObservation = {
 type FailureDescription = {
   name: string;
   message: string;
+  windowsProcessQuery?: WindowsFirefoxProcessQueryError['query'];
   cause?: FailureDescription;
   errors?: FailureDescription[];
 };
@@ -338,6 +343,9 @@ function describeFailure(error: unknown, depth = 0): FailureDescription {
   return {
     name: typeof detail.name === 'string' ? detail.name : 'Error',
     message: String(detail.message ?? error).slice(0, 2000),
+    ...(error instanceof WindowsFirefoxProcessQueryError
+      ? { windowsProcessQuery: error.query }
+      : {}),
     ...(depth < 3 && detail.cause ? { cause: describeFailure(detail.cause, depth + 1) } : {}),
     ...(depth < 3 && Array.isArray(detail.errors)
       ? { errors: detail.errors.slice(0, 10).map((entry) => describeFailure(entry, depth + 1)) }

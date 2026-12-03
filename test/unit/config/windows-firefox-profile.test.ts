@@ -966,6 +966,84 @@ describe('Windows Firefox installation profile', () => {
     expect(ownership).toMatchObject({ browserPid: 21, expectedProcesses: [browser] });
   });
 
+  it.each([
+    [0, 12_000],
+    [29_250, 750],
+    [30_000, 0],
+  ])(
+    'bounds a listener query when metadata arrives after %d ms',
+    async (metadataDelay, expectedBudget) => {
+      vi.useFakeTimers();
+      try {
+        const child = Object.assign(new EventEmitter(), { pid: 10, exitCode: 0, signalCode: null });
+        const ownership = {
+          executablePath: 'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
+          profileDir: 'C:\\task\\.firefox-install-profile-test',
+          spawnedAt: Date.now(),
+        };
+        const inspect = vi.fn(async () => ({ processes: [], listenerPids: [] }));
+        const pending = waitForWindowsEndpoint(child, ownership, {
+          readEndpoint: vi
+            .fn()
+            .mockResolvedValue(null)
+            .mockImplementationOnce(async () => {
+              await new Promise<void>((resolve) => setTimeout(resolve, metadataDelay));
+              return { host: '127.0.0.1', port: 50947 };
+            }),
+          inspect,
+        });
+        const rejected = expect(pending).rejects.toThrow(
+          'Timed out waiting for a verified task-owned Firefox BiDi endpoint'
+        );
+        await vi.advanceTimersByTimeAsync(30_100);
+        await rejected;
+        if (expectedBudget > 0) {
+          expect(inspect).toHaveBeenCalledOnce();
+          expect(inspect).toHaveBeenCalledWith(50947, '127.0.0.1', expectedBudget);
+        } else {
+          expect(inspect).not.toHaveBeenCalled();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('rejects a matching listener returned after the startup deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const child = Object.assign(new EventEmitter(), { pid: 10, exitCode: 0, signalCode: null });
+      const ownership = {
+        executablePath: 'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
+        profileDir: 'C:\\task\\.firefox-install-profile-test',
+        spawnedAt: Date.now(),
+      };
+      const browser = {
+        pid: 21,
+        parentPid: 10,
+        createdUtc: new Date(ownership.spawnedAt + 10).toISOString(),
+        startTicks: '133000000000000000',
+        executablePath: ownership.executablePath,
+        commandLine: `"${ownership.executablePath}" --profile "${ownership.profileDir}"`,
+      };
+      const pending = waitForWindowsEndpoint(child, ownership, {
+        readEndpoint: async () => ({ host: '127.0.0.1', port: 50947 }),
+        inspect: async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 30_001));
+          return { processes: [browser], listenerPids: [browser.pid] };
+        },
+      });
+      const rejected = expect(pending).rejects.toThrow(
+        'Timed out waiting for a verified task-owned Firefox BiDi endpoint'
+      );
+      await vi.advanceTimersByTimeAsync(30_001);
+      await rejected;
+      expect(ownership).not.toHaveProperty('browserPid');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])(
     'distinguishes missing metadata from an empty listener observation: metadata=%s',
     async (hasMetadata) => {
@@ -1677,6 +1755,101 @@ describe('Windows Firefox installation profile', () => {
           },
         },
       },
+    ]);
+  });
+
+  it('retains bounded Windows process query diagnostics in the installation receipt', async () => {
+    const { output, root } = await createBundle();
+    const stdout = 'private process inventory';
+    const stderr =
+      'private staging path\nFullyQualifiedErrorId : CimJob_Broken,Get-NetTCPConnection';
+    const subprocessFailure = Object.assign(new Error('private command text'), {
+      code: 1,
+      signal: null,
+      killed: false,
+      stdout,
+      stderr,
+    });
+    const queryFailure = new firefoxBidiModule.WindowsFirefoxProcessQueryError(
+      subprocessFailure,
+      1240.5,
+      true,
+      12000
+    );
+    await expect(
+      runFirefoxInstallation(
+        { executablePath: '/test/firefox.exe', output, root },
+        {
+          launch: async () => {
+            throw new Error('Firefox startup failed', { cause: queryFailure });
+          },
+        }
+      )
+    ).rejects.toThrow('Firefox startup failed');
+
+    const result = await readFile(join(output, 'firefox-installation-result.json'), 'utf8');
+    expect(JSON.parse(result)).toMatchObject({
+      status: 'failed',
+      errors: [
+        {
+          cause: {
+            name: 'WindowsFirefoxProcessQueryError',
+            windowsProcessQuery: {
+              scope: 'processes-and-listener',
+              timeoutMs: 12000,
+              elapsedMs: 1241,
+              code: 1,
+              signal: null,
+              killed: false,
+              stdoutChars: stdout.length,
+              stderrChars: stderr.length,
+              powershellErrorId: 'CimJob_Broken',
+            },
+          },
+        },
+      ],
+    });
+    expect(result).not.toContain('private');
+  });
+
+  it('preserves a killed ownership query alongside a separate cleanup failure', async () => {
+    const { output, root } = await createBundle();
+    const queryFailure = new firefoxBidiModule.WindowsFirefoxProcessQueryError(
+      Object.assign(new Error('private command text'), { killed: true, signal: 'SIGTERM' }),
+      5030,
+      false,
+      5000
+    );
+    const failure = new AggregateError(
+      [queryFailure, new Error('Firefox cleanup failed')],
+      'Firefox startup and cleanup failed'
+    );
+    await expect(
+      runFirefoxInstallation(
+        { executablePath: '/test/firefox.exe', output, root },
+        { launch: () => Promise.reject(failure) }
+      )
+    ).rejects.toBe(failure);
+    const receipt = JSON.parse(
+      await readFile(join(output, 'firefox-installation-result.json'), 'utf8')
+    );
+    expect(receipt.errors[0].errors).toEqual([
+      {
+        name: 'WindowsFirefoxProcessQueryError',
+        message: 'Windows Firefox process ownership query failed',
+        windowsProcessQuery: {
+          scope: 'processes',
+          timeoutMs: 5000,
+          elapsedMs: 5030,
+          code: null,
+          signal: 'SIGTERM',
+          killed: true,
+          stdoutChars: 0,
+          stderrChars: 0,
+          powershellErrorId: null,
+        },
+      },
+      { name: 'Error', message: 'Firefox cleanup failed' },
     ]);
   });
 
