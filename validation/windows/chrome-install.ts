@@ -29,7 +29,12 @@ import {
 import type { ChromeProcessIdentity } from './chrome-process.ts';
 import { captureOwnedChromeProcess, terminateOwnedChromeProcess } from './chrome-process.ts';
 import { runChromiumBootstrapBoundaries } from './chromium-bootstrap-boundaries.ts';
-import { beginChromiumNetworkDiagnostics } from './chromium-network-diagnostics.ts';
+import {
+  beginChromiumNetworkDiagnostics,
+  isObservedReplayHostTransition,
+  matchReplayHostConsoleRows,
+  observeReplayConsoleIdentity,
+} from './chromium-network-diagnostics.ts';
 import { readManagerIngressFifoSelector, runManagerIngressFifo } from './comment-display-matrix.ts';
 import { readFarColorSelector, runFarColorFixture } from './far-color.ts';
 import { restoreFixtureSettings } from './fixture-settings.ts';
@@ -189,6 +194,7 @@ type ConsoleErrorEntry = {
   type: string;
   text: string;
   redactedText: string;
+  replayIdentity: ReturnType<typeof observeReplayConsoleIdentity>;
   url: string;
   observedAtMs: number;
   sourcePhase: string | undefined;
@@ -279,6 +285,56 @@ export async function preparePublicVideoPlayback(page: Page): Promise<WorkflowSt
       };
     });
 }
+
+type PublicOpacitySettings = ReturnType<NonNullable<Window['__ytChatOverlay']>['getSettings']>;
+type PublicOpacitySnapshot =
+  | { status: 'captured'; settings: PublicOpacitySettings; timeOrigin: number }
+  | {
+      status: 'unverified';
+      reason: 'page-budget-exhausted' | 'handle-unavailable' | 'evaluation-failed' | 'read-failed';
+    };
+
+/** Wait for the installed overlay to publish its handle before reading preferences. */
+export async function capturePublicOpacitySettings(
+  page: Page,
+  remainingMs: number
+): Promise<PublicOpacitySnapshot> {
+  if (remainingMs <= 0) return { status: 'unverified', reason: 'page-budget-exhausted' };
+  try {
+    const result = await page.waitForFunction(
+      (): PublicOpacitySnapshot | false => {
+        const app = window.__ytChatOverlay;
+        if (!app) return false;
+        try {
+          const settings = app.getSettings();
+          if (settings) return { status: 'captured', settings, timeOrigin: performance.timeOrigin };
+        } catch {
+          // Keep page-provided error details out of the evidence.
+        }
+        return { status: 'unverified', reason: 'read-failed' };
+      },
+      undefined,
+      { timeout: Math.min(10_000, remainingMs) }
+    );
+    try {
+      const snapshot = await result.jsonValue();
+      return snapshot || { status: 'unverified', reason: 'handle-unavailable' };
+    } catch {
+      return { status: 'unverified', reason: 'evaluation-failed' };
+    } finally {
+      await result.dispose().catch(() => {});
+    }
+  } catch (error) {
+    return {
+      status: 'unverified',
+      reason:
+        error instanceof Error && error.name === 'TimeoutError'
+          ? 'handle-unavailable'
+          : 'evaluation-failed',
+    };
+  }
+}
+
 type LiveObservation = {
   url: string;
   status: string;
@@ -288,6 +344,9 @@ type LiveObservation = {
   finalUrl?: string;
   title?: string;
   video?: WorkflowStep;
+  opacitySettingsSnapshot?:
+    | { status: 'captured' }
+    | Extract<PublicOpacitySnapshot, { status: 'unverified' }>;
   fontSize?: number;
   renderedMessages?: number;
   canvasAttached?: boolean;
@@ -303,6 +362,7 @@ type LiveObservation = {
   pageErrorTypes?: string[];
   unexpectedConsoleErrors?: number;
   hostConsoleErrors?: number;
+  matchedReplayHostConsoleErrors?: number;
   consoleErrors?: unknown[];
   policyReports?: {
     status: 'observed' | 'supported-no-records' | 'unsupported' | 'unverified';
@@ -1760,9 +1820,7 @@ async function inspectLivePage(
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
   let originalShowDebugOverlay: boolean | undefined;
-  let originalOpacitySettings:
-    | ReturnType<NonNullable<Window['__ytChatOverlay']>['getSettings']>
-    | undefined;
+  let originalOpacitySettings: PublicOpacitySettings | undefined;
   let opacityTimeOrigin: number | undefined;
   let opacityReopened: string | undefined;
   const observationStartedAt = performance.now();
@@ -1784,6 +1842,8 @@ async function inspectLivePage(
   const pageErrors: string[] = [];
   const workerDiagnostics: { type: string; text: string; url: string }[] = [];
   const consoleErrors: ConsoleErrorEntry[] = [];
+  const matchReplayHostConsole =
+    !!extensionResources && isObservedReplayHostTransition(url, nextUrl);
   let consoleErrorOverflow = 0;
   page.on('pageerror', (error) => pageErrors.push(error.name));
   page.on('console', (message) => {
@@ -1799,6 +1859,9 @@ async function inspectLivePage(
           type: 'error',
           text: text.slice(0, 1000),
           redactedText: redactChromeDiagnosticText(text),
+          replayIdentity: matchReplayHostConsole
+            ? observeReplayConsoleIdentity(text, message.location().url, message.worker() !== null)
+            : null,
           url: message.location().url,
           observedAtMs: observedAtMs(),
           sourcePhase: observation.phase,
@@ -1834,6 +1897,8 @@ async function inspectLivePage(
   let deadlineReached = false;
   let deadlineCleanup: Promise<unknown> | undefined;
   const screenshot = `live-${index}.png`;
+  const deadlineMs = 120_000;
+  const deadlineAt = performance.now() + deadlineMs;
   const deadline = setTimeout(() => {
     deadlineReached = true;
     deadlineCleanup = page
@@ -1845,7 +1910,7 @@ async function inspectLivePage(
         () => {}
       )
       .finally(() => page.close().catch(() => {}));
-  }, 120_000);
+  }, deadlineMs);
   let nativeNetworkCapture: Awaited<ReturnType<typeof beginChromiumNetworkDiagnostics>> | null =
     null;
   try {
@@ -1859,7 +1924,11 @@ async function inspectLivePage(
         classifyWarning: (text) =>
           diagnoseUnsafeOriginConsole(text, '', extensionResources.extensionId),
         extensionId: extensionResources.extensionId,
+        matchReplayHostConsole,
       });
+      const observeAdRequest = nativeNetworkCapture.observePageAdRequest;
+      page.on('request', (request) => observeAdRequest(request.url(), 'request'));
+      page.on('requestfailed', (request) => observeAdRequest(request.url(), 'failed'));
     }
     observation.phase = 'navigation';
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
@@ -1877,12 +1946,17 @@ async function inspectLivePage(
     }
     observation.phase = 'settings';
     if (opacitySelected) {
-      originalOpacitySettings = await page.evaluate(() => {
-        const app = window.__ytChatOverlay;
-        if (!app) throw new Error('Public opacity settings owner is unavailable');
-        return app.getSettings();
-      });
-      opacityTimeOrigin = await page.evaluate(() => performance.timeOrigin);
+      const snapshot = await capturePublicOpacitySettings(
+        page,
+        Math.floor(deadlineAt - performance.now())
+      );
+      if (snapshot.status === 'unverified') {
+        observation.opacitySettingsSnapshot = snapshot;
+        throw new Error('Public opacity settings snapshot unavailable');
+      }
+      observation.opacitySettingsSnapshot = { status: 'captured' };
+      originalOpacitySettings = snapshot.settings;
+      opacityTimeOrigin = snapshot.timeOrigin;
     }
     const modal = await openPublicSettingsDialog(page);
     const fontSize = modal.locator('input[name="fontSize"]');
@@ -2215,15 +2289,16 @@ async function inspectLivePage(
             ? 'provider-playability-unavailable'
             : !observation.provider.chatRendererFound && observation.phase?.startsWith('chat')
               ? 'provider-chat-renderer-unavailable'
-              : error instanceof Error && error.name === 'TimeoutError'
-                ? `${observation.phase}-timeout`
-                : `${observation.phase}-error`;
+              : observation.opacitySettingsSnapshot?.status === 'unverified'
+                ? `settings-snapshot-${observation.opacitySettingsSnapshot.reason}`
+                : error instanceof Error && error.name === 'TimeoutError'
+                  ? `${observation.phase}-timeout`
+                  : `${observation.phase}-error`;
   } finally {
     clearTimeout(deadline);
     if (deadlineCleanup) await deadlineCleanup;
-    if (nativeNetworkCapture) {
-      observation.nativeNetworkDiagnostics = await nativeNetworkCapture.finish();
-    }
+    const nativeDiagnostics = await nativeNetworkCapture?.finish();
+    if (nativeDiagnostics) observation.nativeNetworkDiagnostics = nativeDiagnostics;
     policyNavigation?.stop();
     if (policyReportCapture) {
       await policyReportCapture.drain(policyNavigation?.current() ?? 'initial-watch');
@@ -2300,12 +2375,20 @@ async function inspectLivePage(
     }
     await page.close();
     observation.pageErrorTypes = [...new Set(pageErrors)];
+    const replayHostRows = matchReplayHostConsoleRows(
+      consoleErrors,
+      observation.chatMode === 'replay' ? (nativeDiagnostics?.replayHostPair ?? null) : null,
+      consoleErrorOverflow
+    );
+    const otherConsoleErrors = consoleErrors.filter((_, index) => !replayHostRows.includes(index));
+    if (matchReplayHostConsole) observation.matchedReplayHostConsoleErrors = replayHostRows.length;
     observation.unexpectedConsoleErrors =
       consoleErrorOverflow +
-      countUnexpectedLiveErrors(consoleErrors, observation.workerPolicyFallback ?? false);
-    observation.hostConsoleErrors = consoleErrors.filter(isYouTubeHostError).length;
+      countUnexpectedLiveErrors(otherConsoleErrors, observation.workerPolicyFallback ?? false);
+    observation.hostConsoleErrors =
+      otherConsoleErrors.filter(isYouTubeHostError).length + replayHostRows.length;
     observation.consoleErrors = consoleErrors.map(
-      ({ type, redactedText, url, text: _text, ...link }) => ({
+      ({ type, redactedText, url, text: _text, replayIdentity: _replayIdentity, ...link }) => ({
         type,
         text: redactedText,
         url: redactChromeDiagnosticText(url),

@@ -370,7 +370,10 @@ For the focused root/outline opacity regression, create the ignored
 and once with the installed extension for Worker configuration and real
 extension storage. The selector admits no duration or upgrade campaign and
 skips unrelated installed fixture suites. Normal explicitly supplied public
-URLs still use the existing live smoke owner.
+URLs still use the existing live smoke owner. The smoke waits for the
+installed overlay handle within the existing page deadline before taking
+the initial opacity settings snapshot. Its receipt reports whether the
+snapshot was captured or why the read stopped.
 
 The bounded fixture checks both input domains, outline 20% through preview,
 disable/re-enable, close and fresh-document reload, then root input 20% clamping
@@ -872,6 +875,35 @@ Chrome/Edge installation uses a persistent context and the experimental CDP
 `Extensions.loadUnpacked` command over Playwright's debugging pipe. The
 `--enable-unsafe-extension-debugging` launch flag applies only to that isolated
 browser. The extension is explicitly uninstalled before browser/profile cleanup.
+Public Chrome/Edge extension runs retain bounded CDP evidence for YouTube's
+`measurement/follow_on` redirect to Google's matching `pagead/1p-user-list`
+route. The trace distinguishes a followed redirect from a CORS block at the
+302 response. It links the request to the committed watch when its frame and
+loader match, and records whether the browser resource error had the same
+request ID and URL. For the separate CORS console message without an ID, the
+trace reports whether its full URL pair is unique in the capture. The
+redirect evidence stores URL fingerprints and omits raw URLs, headers and
+console text. Fixed-size counters report what Playwright page requests and
+the page CDP session observed, including requests rejected before a chain
+could be recorded. A zero count only describes the observed channel. The
+collector also records the first reason a tracked chain was discarded and
+up to four observed hops on the same request ID, including the rejecting hop.
+It records only a coarse route category for URLs outside the two diagnostic
+routes. Later same-ID events with missing redirect evidence end observation
+of that sequence. The diagnostic can associate a terminal network failure
+and resource error with the same CDP request ID. An unkeyed CORS console
+message must match the exact URL fingerprints after the final hop on the
+same observed watch document, with no competing same-source trace.
+Matching evidence is limited to the session. Discarded traces remain separate
+from the strict join. The installed Replay-to-Live test can classify the two
+independently reproduced host errors when the current run binds the exact
+committed watch, both caller locations and script hash, two continuous 302
+hops, and the linked terminal and resource errors. Both exact console entries
+must be unique in the retained page log. The raw redacted rows remain in the
+receipt. Missing or ambiguous evidence, a changed caller, or overflow in the
+records used by this match keeps the errors subject to the existing console gate. See [the prepared host
+control](https://github.com/PiesP/yt-live-chat-overlay/pull/509#issuecomment-7327772185).
+
 Firefox uses the installed system executable and native WebDriver BiDi temporary
 installation; it does not require Playwright's patched Firefox executable.
 
