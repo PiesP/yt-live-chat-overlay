@@ -861,6 +861,27 @@ evidence of native tab occlusion, browser freezing, pixel equivalence between th
 renderers, or sustained live-site performance; the duration profile remains the native
 visible-hidden-visible observation.
 
+## Installed Edge replay rewind and retry
+
+Place exactly `{"scenario":"replay-rewind-retry"}` in the ignored
+`validation/windows/inputs/replay-rewind-retry.json` before running
+`--browser msedge --mode desktop --installation extension`. Use a fresh
+installation without other selectors, an extension-upgrade input, or public URLs.
+
+The fixture serves both advanced and terminal sequential continuations in
+separate pages. It holds the first rewind request for 1,100 ms, then sends an
+empty response. The retry must use the initial token, preserve one pending
+request at a time, and deliver the same message ID to the actual extension
+Worker in the new epoch. Matching Worker receipts and the updated accessible
+row are required. The overlay must stop and the Worker must acknowledge
+teardown before termination. The test uses a controlled mock clock and
+responses. Live YouTube and multi-failure backoff are separate.
+
+On the isolated original-behavior comparison checkout, add
+`"comparisonOnly":true` to request a regression reproduction. This arm requires
+the obsolete token on the advanced chain and no retry within five seconds on
+the terminal chain. Successful comparison execution reports `reproduced`.
+
 ## Installed application profiles
 
 The common Windows controller also supports opt-in `--installation extension`

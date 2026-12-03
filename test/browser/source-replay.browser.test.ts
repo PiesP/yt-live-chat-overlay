@@ -1035,6 +1035,72 @@ describe('ReplayChatSource', () => {
     expect(internals.replayContinuation).toEqual({ continuation: 'after-five-minutes' });
   });
 
+  it.each([
+    { case: 'an advanced chain', oldContinuation: { continuation: 'advanced' } },
+    { case: 'a terminal chain', oldContinuation: null },
+    { case: 'a throwing seek callback', oldContinuation: null, throws: true },
+  ])(
+    'retries the initial continuation after a failed rewind with $case',
+    async ({ oldContinuation, throws }) => {
+      vi.useFakeTimers();
+      const internals = (source as unknown as { driver: unknown }).driver as {
+        replayMode: 'continuation';
+        replayContinuation: InnertubeContinuationData | null;
+        replayFallbackLastOffsetMs: number;
+        cooperativeLoopGeneration: number;
+        handleSeeked: (offsetMs: number) => void;
+        runNetworkCycle: (generation: number) => Promise<void>;
+      };
+      preseedReplay(source);
+      sessionOf(source).callback = vi.fn();
+      vi.spyOn(sessionOf(source), 'getPlaybackSnapshot').mockReturnValue({
+        offsetMs: 300_000,
+        paused: false,
+      });
+      internals.replayMode = 'continuation';
+      internals.replayContinuation = oldContinuation;
+      internals.replayFallbackLastOffsetMs = 1_800_000;
+      if (throws) {
+        source.onSeek = () => {
+          throw new Error('Seek observer failure');
+        };
+      }
+
+      const firstRewind = Promise.withResolvers<LiveChatPayload | null>();
+      let initialAttempts = 0;
+      const request = vi
+        .spyOn(sessionOf(source), 'requestPayload')
+        .mockImplementation(async (_fetch, continuation) => {
+          if (continuation.continuation !== 'initial') return null;
+          if (++initialAttempts === 1) return firstRewind.promise;
+          return {
+            actions: [makeReplayAction('rewound-message', 300_000)],
+            continuations: [{ liveChatReplayContinuationData: { continuation: 'rewound-next' } }],
+          };
+        });
+
+      expect(() => internals.handleSeeked(300_000)).not.toThrow();
+      await vi.advanceTimersByTimeAsync(0);
+      const overlappingCycle = internals.runNetworkCycle(internals.cooperativeLoopGeneration);
+      await vi.advanceTimersByTimeAsync(0);
+      const requestsWhileRewinding = request.mock.calls.length;
+      firstRewind.reject(new Error('Transient rewind request failure'));
+      await overlappingCycle;
+      await vi.advanceTimersByTimeAsync(0);
+      await internals.runNetworkCycle(internals.cooperativeLoopGeneration);
+
+      expect(request.mock.calls.map(([, token]) => token.continuation)).toEqual([
+        'initial',
+        'initial',
+      ]);
+      expect(requestsWhileRewinding).toBe(1);
+      expect(internals.replayContinuation).toEqual({ continuation: 'rewound-next' });
+      expect(source.drainPendingMessages().map((message) => message.id)).toEqual([
+        'rewound-message',
+      ]);
+    }
+  );
+
   it('discards an initialization response invalidated by a newer session', async () => {
     const pendingResolvers: Array<(payload: LiveChatPayload) => void> = [];
     const internals = (source as unknown as { driver: unknown }).driver as {
