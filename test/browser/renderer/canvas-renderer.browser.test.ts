@@ -167,6 +167,35 @@ describe('Backlog control across visual resets', () => {
 
   afterEach(() => vi.restoreAllMocks());
 
+  it('restores admitted pending work without recounting ingress', () => {
+    const overlay = new Overlay();
+    vi.spyOn(overlay, 'getDimensions').mockReturnValue({ width: 640, height: 360 });
+    const renderer = new CanvasRenderer(overlay, makeSettings());
+    const message = makeMessage('admitted', 'pending');
+    const historical = makeMessage('historical', 'history');
+    try {
+      renderer.addMessage(message);
+      renderer.replayMessage(historical);
+      const recovery = renderer as unknown as {
+        recoveredPresentationAccounting: WeakMap<ChatMessage, 'unknown'>;
+      };
+      recovery.recoveredPresentationAccounting.set(historical, 'unknown');
+      const work = renderer.drainPendingQueue();
+      expect(work).toEqual([
+        { message, trackDrops: true },
+        { message: historical, trackDrops: false, presentationAccounting: 'unknown' },
+      ]);
+      for (const entry of work) renderer.requeueAdmittedMessage(entry.message, entry);
+      expect(renderer.drainPendingQueue()).toEqual(work);
+      expect(renderer.observability.getMetrics()).toMatchObject({
+        totalReceived: 1,
+        totalDropped: 0,
+      });
+    } finally {
+      renderer.destroy();
+    }
+  });
+
   it('keeps empty frames alive until a paused queue passes its toggle cooldown', async () => {
     const settings = makeSettings({
       queueMaxSize: 10,
@@ -1025,7 +1054,8 @@ describe('CanvasRenderer', () => {
     expect(enqueueMessage).toHaveBeenCalledOnce();
     expect(enqueueMessage).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'exact-resource-limit' }),
-      true
+      true,
+      undefined
     );
     renderer.destroy();
   });
@@ -1398,6 +1428,31 @@ describe('CanvasRenderer', () => {
 
     expect(internals.dimensionCache.size).toBe(0);
     renderer.destroy();
+  });
+
+  it('forwards restored accounting on ordinary and replacement Worker ingress', () => {
+    const renderer = new CanvasRenderer(overlay, makeSettings());
+    const { workerManager } = renderer as unknown as { workerManager: RenderWorkerManager };
+    const send = vi.spyOn(workerManager, 'sendToWorker').mockReturnValue(true);
+    workerManager.setActive(true);
+    const message = makeMessage('restored', 'initial');
+    const replacement: ChatMessage = { ...message, actionType: 'replace' };
+    try {
+      renderer.requeueAdmittedMessage(message, {
+        trackDrops: true,
+        presentationAccounting: 'reported',
+      });
+      renderer.requeueAdmittedMessage(replacement, {
+        trackDrops: false,
+        presentationAccounting: 'unknown',
+      });
+      expect(send.mock.calls).toEqual([
+        [message, message.id, true, 'reported'],
+        [replacement, replacement.id, false, 'unknown'],
+      ]);
+    } finally {
+      renderer.destroy();
+    }
   });
 
   it('collects auto source-language samples after Worker dispatch', async () => {

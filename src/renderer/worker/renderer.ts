@@ -587,6 +587,7 @@ export class WorkerRenderer {
   /** Cumulative messages placed into the active render set for this Worker instance. */
   private totalRendered = 0;
   private totalPresented = 0;
+  private totalPresentationUnknown = 0;
   private totalDrops = 0;
   private readonly dropReasons: WorkerDropReasonCounts = {
     queue_priority: 0,
@@ -1083,6 +1084,7 @@ export class WorkerRenderer {
               processedBatchSequence: this.processedBatchSequence,
               totalRendered: this.totalRendered,
               totalPresented: this.totalPresented,
+              totalPresentationUnknown: this.totalPresentationUnknown,
               motionSnapshot,
             });
             break;
@@ -1348,8 +1350,13 @@ export class WorkerRenderer {
     if (!('laneArrayIndices' in existing)) {
       const pendingIndex = this.pendingQueue.indexOf(existing);
       if (pendingIndex < 0) return false;
-      this.pendingQueue[pendingIndex] = msg;
-      this.messageById.set(msg.id, msg);
+      const accounting =
+        existing.presentationAccounting === 'reported'
+          ? 'reported'
+          : (msg.presentationAccounting ?? existing.presentationAccounting);
+      const replacement = accounting ? { ...msg, presentationAccounting: accounting } : msg;
+      this.pendingQueue[pendingIndex] = replacement;
+      this.messageById.set(msg.id, replacement);
       this.pendingQueueSortNeeded = true;
       if (this.animFrameId === null && !this.isDestroyed) this.startRenderLoop();
       return true;
@@ -1359,6 +1366,10 @@ export class WorkerRenderer {
       releasePaidCardPlan(existing);
     }
     this.activeBidiPlans.delete(msg.id);
+    if (msg.presentationAccounting === 'reported') existing.wasPresented = true;
+    if (!existing.wasPresented && msg.presentationAccounting === 'unknown') {
+      existing.presentationAccountingUnknown = true;
+    }
     existing.text = msg.text;
     if (msg.canonicalText !== undefined) existing.canonicalText = msg.canonicalText;
     else delete existing.canonicalText;
@@ -1506,6 +1517,7 @@ export class WorkerRenderer {
       pendingQueueDepth: this.pendingQueue.length,
       totalRendered: this.totalRendered,
       totalPresented: this.totalPresented,
+      totalPresentationUnknown: this.totalPresentationUnknown,
       totalDrops: this.totalDrops,
       dropReasons: { ...this.dropReasons },
       processedBatchSequence: this.processedBatchSequence,
@@ -1960,6 +1972,8 @@ export class WorkerRenderer {
     am.isBacklog = msg.isBacklog;
     if (msg.burstSpeedMultiplier !== undefined) am.burstSpeedMultiplier = msg.burstSpeedMultiplier;
     if (msg.trackDrops !== undefined) am.trackDrops = msg.trackDrops;
+    if (msg.presentationAccounting === 'reported') am.wasPresented = true;
+    if (msg.presentationAccounting === 'unknown') am.presentationAccountingUnknown = true;
     if (msg.authorType !== undefined) am.authorType = msg.authorType;
     if (msg.kind !== undefined) am.kind = msg.kind;
     if (msg.userColor !== undefined) am.userColor = msg.userColor;
@@ -2402,7 +2416,15 @@ export class WorkerRenderer {
             msg._lastDrawnFrame = frameId;
             if (!msg.wasPresented) {
               msg.wasPresented = true;
-              this.totalPresented = Math.min(Number.MAX_SAFE_INTEGER, this.totalPresented + 1);
+              if (msg.presentationAccountingUnknown) {
+                this.totalPresentationUnknown = Math.min(
+                  Number.MAX_SAFE_INTEGER,
+                  this.totalPresentationUnknown + 1
+                );
+                delete msg.presentationAccountingUnknown;
+              } else {
+                this.totalPresented = Math.min(Number.MAX_SAFE_INTEGER, this.totalPresented + 1);
+              }
             }
           }
         } finally {

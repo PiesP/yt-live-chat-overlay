@@ -644,6 +644,7 @@ describe('RuntimeManager (extended)', () => {
         resetBurstDetector: vi.fn(),
       };
       const backlogController = {
+        consumeRendererPendingUpdate: vi.fn(() => false),
         destroy: vi.fn(),
         drainPending: vi.fn(() => []),
       };
@@ -670,6 +671,7 @@ describe('RuntimeManager (extended)', () => {
         resetBurstDetector: vi.fn(),
       };
       const backlogController = {
+        consumeRendererPendingUpdate: vi.fn(() => false),
         destroy: vi.fn(),
         drainPending: vi.fn(() => []),
       };
