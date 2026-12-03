@@ -1680,6 +1680,99 @@ describe('Windows Firefox installation profile', () => {
     ]);
   });
 
+  it('retains bounded Windows process query diagnostics in the installation receipt', async () => {
+    const { output, root } = await createBundle();
+    const stdout = 'private process inventory';
+    const stderr =
+      'private staging path\nFullyQualifiedErrorId : CimJob_Broken,Get-NetTCPConnection';
+    const subprocessFailure = Object.assign(new Error('private command text'), {
+      code: 1,
+      signal: null,
+      killed: false,
+      stdout,
+      stderr,
+    });
+    const queryFailure = new firefoxBidiModule.WindowsFirefoxProcessQueryError(
+      subprocessFailure,
+      1240.5,
+      true
+    );
+    await expect(
+      runFirefoxInstallation(
+        { executablePath: '/test/firefox.exe', output, root },
+        {
+          launch: async () => {
+            throw new Error('Firefox startup failed', { cause: queryFailure });
+          },
+        }
+      )
+    ).rejects.toThrow('Firefox startup failed');
+
+    const result = await readFile(join(output, 'firefox-installation-result.json'), 'utf8');
+    expect(JSON.parse(result)).toMatchObject({
+      status: 'failed',
+      errors: [
+        {
+          cause: {
+            name: 'WindowsFirefoxProcessQueryError',
+            windowsProcessQuery: {
+              scope: 'processes-and-listener',
+              timeoutMs: 5000,
+              elapsedMs: 1241,
+              code: 1,
+              signal: null,
+              killed: false,
+              stdoutChars: stdout.length,
+              stderrChars: stderr.length,
+              powershellErrorId: 'CimJob_Broken',
+            },
+          },
+        },
+      ],
+    });
+    expect(result).not.toContain('private');
+  });
+
+  it('preserves a killed ownership query alongside a separate cleanup failure', async () => {
+    const { output, root } = await createBundle();
+    const queryFailure = new firefoxBidiModule.WindowsFirefoxProcessQueryError(
+      Object.assign(new Error('private command text'), { killed: true, signal: 'SIGTERM' }),
+      5030,
+      false
+    );
+    const failure = new AggregateError(
+      [queryFailure, new Error('Firefox cleanup failed')],
+      'Firefox startup and cleanup failed'
+    );
+    await expect(
+      runFirefoxInstallation(
+        { executablePath: '/test/firefox.exe', output, root },
+        { launch: () => Promise.reject(failure) }
+      )
+    ).rejects.toBe(failure);
+    const receipt = JSON.parse(
+      await readFile(join(output, 'firefox-installation-result.json'), 'utf8')
+    );
+    expect(receipt.errors[0].errors).toEqual([
+      {
+        name: 'WindowsFirefoxProcessQueryError',
+        message: 'Windows Firefox process ownership query failed',
+        windowsProcessQuery: {
+          scope: 'processes',
+          timeoutMs: 5000,
+          elapsedMs: 5030,
+          code: null,
+          signal: 'SIGTERM',
+          killed: true,
+          stdoutChars: 0,
+          stderrChars: 0,
+          powershellErrorId: null,
+        },
+      },
+      { name: 'Error', message: 'Firefox cleanup failed' },
+    ]);
+  });
+
   it('records and rethrows a falsy Firefox startup rejection', async () => {
     const { output, root } = await createBundle();
     let fulfilled = false;

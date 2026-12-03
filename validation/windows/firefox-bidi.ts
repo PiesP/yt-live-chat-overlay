@@ -121,6 +121,44 @@ export class FirefoxBidiCommandTimeout extends Error {
   }
 }
 
+export class WindowsFirefoxProcessQueryError extends Error {
+  readonly query;
+
+  constructor(error: unknown, elapsedMs: number, includeListener: boolean) {
+    super('Windows Firefox process ownership query failed');
+    this.name = 'WindowsFirefoxProcessQueryError';
+    const detail = (error instanceof Error ? error : {}) as {
+      code?: unknown;
+      signal?: unknown;
+      killed?: unknown;
+      stdout?: unknown;
+      stderr?: unknown;
+    };
+    const stdout = typeof detail.stdout === 'string' ? detail.stdout : '';
+    const stderr = typeof detail.stderr === 'string' ? detail.stderr : '';
+    this.query = {
+      scope: includeListener ? 'processes-and-listener' : 'processes',
+      timeoutMs: WINDOWS_PROCESS_QUERY_TIMEOUT_MS,
+      elapsedMs: Math.round(elapsedMs),
+      code:
+        typeof detail.code === 'number' ||
+        (typeof detail.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(detail.code))
+          ? detail.code
+          : null,
+      signal:
+        typeof detail.signal === 'string' && /^SIG[A-Z0-9]{1,16}$/.test(detail.signal)
+          ? detail.signal
+          : null,
+      killed: typeof detail.killed === 'boolean' ? detail.killed : null,
+      stdoutChars: stdout.length,
+      stderrChars: stderr.length,
+      powershellErrorId:
+        /FullyQualifiedErrorId\s*:\s*([A-Za-z][A-Za-z0-9_.-]{0,95})(?=[,\s]|$)/.exec(stderr)?.[1] ??
+        null,
+    };
+  }
+}
+
 class FirefoxBidiProtocolError extends Error {
   constructor(message: string) {
     super(message);
@@ -274,11 +312,14 @@ if (${port} -gt 0) {
   })
 }
 ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ processes = $processes; connections = $connections })`;
+  const started = performance.now();
   const { stdout } = await execFileAsync(
     windowsPowerShellPath(),
     ['-NoProfile', '-NonInteractive', '-Command', script],
     { timeout: WINDOWS_PROCESS_QUERY_TIMEOUT_MS, maxBuffer: 65_536, windowsHide: true }
-  );
+  ).catch((error: unknown) => {
+    throw new WindowsFirefoxProcessQueryError(error, performance.now() - started, port > 0);
+  });
   const result: unknown = JSON.parse(stdout);
   if (!result || typeof result !== 'object') {
     throw new Error('Firefox process inspection returned invalid data');
@@ -1433,19 +1474,32 @@ export async function launchFirefoxBidi({
     });
     return session;
   } catch (error) {
-    if (session) {
-      await session.close();
-    } else {
-      await cleanupFirefoxResources({ child, ownership, profileDir, root: taskRoot, socket: null });
-    }
-    if (output.trim()) {
-      throw new Error(
-        `${errorMessage(error)}\nFirefox startup output:\n${output.trim().slice(-8192)}`,
-        {
-          cause: error,
-        }
+    const startupFailure = output.trim()
+      ? new Error(
+          `${errorMessage(error)}\nFirefox startup output:\n${output.trim().slice(-8192)}`,
+          {
+            cause: error,
+          }
+        )
+      : error;
+    try {
+      if (session) {
+        await session.close();
+      } else {
+        await cleanupFirefoxResources({
+          child,
+          ownership,
+          profileDir,
+          root: taskRoot,
+          socket: null,
+        });
+      }
+    } catch (cleanupFailure) {
+      throw new AggregateError(
+        [startupFailure, cleanupFailure],
+        'Firefox startup and cleanup failed'
       );
     }
-    throw error;
+    throw startupFailure;
   }
 }
