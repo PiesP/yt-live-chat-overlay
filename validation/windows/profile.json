@@ -23,6 +23,7 @@
     "entry": "validation/windows/install-profile.ts",
     "assets": [
       "validation/windows/chrome-install.ts",
+      "validation/windows/clone-reader-retirement.ts",
       "validation/windows/chat-request-deadline.ts",
       "validation/windows/installed-viewing-tasks.ts",
       "validation/windows/translator-native-cancellation.ts",

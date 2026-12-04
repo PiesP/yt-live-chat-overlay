@@ -30,6 +30,7 @@ import type { ChromeProcessIdentity } from './chrome-process.ts';
 import { captureOwnedChromeProcess, terminateOwnedChromeProcess } from './chrome-process.ts';
 import { runChromiumBootstrapBoundaries } from './chromium-bootstrap-boundaries.ts';
 import { beginChromiumNetworkDiagnostics } from './chromium-network-diagnostics.ts';
+import { readCloneReaderSelector, runCloneReaderRetirement } from './clone-reader-retirement.ts';
 import { readManagerIngressFifoSelector, runManagerIngressFifo } from './comment-display-matrix.ts';
 import { readFarColorSelector, runFarColorFixture } from './far-color.ts';
 import { restoreFixtureSettings } from './fixture-settings.ts';
@@ -328,6 +329,7 @@ type ChromeResult<Live = LiveObservation> = {
   nativeWorkerRetirement?: Awaited<ReturnType<typeof runNativeWorkerRetirementFixture>> | null;
   canvasRecovery?: Awaited<ReturnType<typeof runCanvasRecoveryFixture>> | null;
   nativePlayerBoundaries?: Awaited<ReturnType<typeof runNativePlayerBoundaries>> | null;
+  cloneReaderRetirement?: Awaited<ReturnType<typeof runCloneReaderRetirement>>;
   acquisitionBoundaries?: Awaited<ReturnType<typeof runAcquisitionBoundaries>> | null;
   chatRequestDeadline?: Awaited<ReturnType<typeof runChatRequestDeadline>> | null;
   recoveryContinuity?: Awaited<ReturnType<typeof runRecoveryContinuityFixture>> | null;
@@ -2544,6 +2546,7 @@ export async function runChromeInstallation({
   const farColorSelected = await readFarColorSelector(root);
   const compositionRuntimeSelected = await readCompositionRuntimeSelector(root);
   const nativeBrowserApisSelected = await readNativeBrowserApisSelector(root);
+  const cloneReaderSelected = await readCloneReaderSelector(root);
   assert(
     Number(opacitySelected) +
       Number(requestDeadlineSelected) +
@@ -2554,7 +2557,8 @@ export async function runChromeInstallation({
       Number(backlogResetSelected) +
       Number(farColorSelected) +
       Number(compositionRuntimeSelected) +
-      Number(nativeBrowserApisSelected) <=
+      Number(nativeBrowserApisSelected) +
+      Number(Boolean(cloneReaderSelected)) <=
       1,
     'Focused installation selectors cannot be combined'
   );
@@ -2709,7 +2713,8 @@ export async function runChromeInstallation({
       managerFifoSelected ||
       farColorSelected ||
       compositionRuntimeSelected ||
-      nativeBrowserApisSelected
+      nativeBrowserApisSelected ||
+      cloneReaderSelected
     ) {
       assert.equal(
         extensionUpgradeInput,
@@ -2837,6 +2842,17 @@ export async function runChromeInstallation({
         result.userscriptManager = await installUserscript(context, extensionId, root, output);
         result.installationMethod = 'real-manager-ui-import';
       }
+    }
+    if (cloneReaderSelected) {
+      assert(extensionId, 'Clone-reader retirement requires an installed extension ID');
+      result.cloneReaderRetirement = await runCloneReaderRetirement(
+        context,
+        root,
+        output,
+        extensionId,
+        cloneReaderSelected
+      );
+      return result;
     }
     if (nativeBrowserApisSelected) {
       assert(extensionId, 'Native browser APIs require an installed extension ID');
