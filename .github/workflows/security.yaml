@@ -53,7 +53,7 @@ jobs:
       - name: 📥 Checkout reviewed pin source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 428ab89cf4467fdfd74c52118fb7de1ca8d9546c
+          ref: 65d88aa1d7ea98ede122845343549e3b5a9d8d43
           persist-credentials: false
           submodules: false
 
@@ -154,7 +154,7 @@ jobs:
         if: ${{ needs.changes.result != 'success' || needs.changes.outputs.pinned_tools == 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 428ab89cf4467fdfd74c52118fb7de1ca8d9546c
+          ref: 65d88aa1d7ea98ede122845343549e3b5a9d8d43
           persist-credentials: false
           submodules: false
 

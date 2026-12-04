@@ -14,7 +14,7 @@ const centralWorkflowJobs = {
 const releaseJobs = ['quality', 'unit', 'e2e', 'build'];
 const releaseAction = './.github/actions/setup-release';
 const releasePrepare = readFileSync(resolve(root, 'scripts/release/prepare.ts'), 'utf8');
-const reviewedScannerSource = '428ab89cf4467fdfd74c52118fb7de1ca8d9546c';
+const reviewedScannerSource = '65d88aa1d7ea98ede122845343549e3b5a9d8d43';
 
 function topLevelBlock(workflow: string, key: string): string {
   const marker = `${key}:\n`;
