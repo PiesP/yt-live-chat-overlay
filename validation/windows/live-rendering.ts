@@ -13,6 +13,42 @@ export interface LiveDiagnosticEntry {
   source?: { realm: string; context?: string };
 }
 
+/** Read only bounded UI state from the current public document. */
+export function readPublicSettingsState() {
+  const opener = document.querySelector('#yt-chat-overlay-settings-button');
+  const modal = document.querySelector('#yt-chat-overlay-settings-backdrop');
+  const notice = document.querySelector('.yt-chat-overlay-settings-persistence-notice');
+  const retry = notice?.querySelector('button');
+  const debug = document.querySelector('#yt-chat-overlay-debug')?.textContent ?? '';
+  return {
+    timeOrigin: performance.timeOrigin,
+    visibility: document.visibilityState,
+    readyState: document.readyState,
+    opener: {
+      present: opener !== null,
+      visible:
+        opener?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ?? false,
+    },
+    modalOpen: modal instanceof HTMLDialogElement && modal.open,
+    focus:
+      opener !== null && document.activeElement === opener
+        ? 'opener'
+        : modal?.contains(document.activeElement)
+          ? 'modal'
+          : 'other',
+    fontSize: window.__ytChatOverlay?.getSettings()?.fontSize ?? null,
+    persistenceNotice: notice?.getAttribute('aria-live') ?? null,
+    retryAvailable:
+      retry instanceof HTMLButtonElement && !retry.disabled && retry.textContent === 'Retry save',
+    renderer: debug.includes('Render: n/a')
+      ? 'worker'
+      : /Render:\s*\d/.test(debug)
+        ? 'main'
+        : 'unknown',
+    renderedMessages: document.querySelectorAll('.yt-live-chat-overlay-live-region > p').length,
+  };
+}
+
 export type PublicCanvasFrame = {
   width: number;
   height: number;
