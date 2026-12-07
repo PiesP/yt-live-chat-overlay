@@ -8,10 +8,17 @@ import { ReplayChatSource } from '@chat/source-replay';
 import * as youtubeApi from '@chat/youtube/api';
 import { CanvasRenderer } from '@renderer/canvas-renderer';
 import { RenderWorkerManager } from '@renderer/worker/manager';
+import {
+  isValidWorkerBatchReceipt,
+  isValidWorkerMessageSnapshot,
+} from '@renderer/worker/protocol-guards';
+import type { WorkerBatchReceipt, WorkerMessageSnapshot } from '@renderer/worker/types';
 import { DEFAULT_SETTINGS } from '@settings/defaults';
 import type { BacklogInjectionController, BacklogRestartEntry } from '@util/backlog-controller';
 import { ObservabilityReporter } from '@util/observability';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import { MessageAccounting, type PendingOwner } from '../helpers/message-accounting';
 
 vi.mock('@chat/youtube/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@chat/youtube/api')>();
@@ -244,6 +251,187 @@ describe('RuntimeManager', () => {
       player.remove();
     }
   });
+
+  it('follows each admitted ID through Worker fallback, same-media restart and fresh Worker draw', async () => {
+    const player = document.createElement('div');
+    player.id = 'movie_player';
+    player.style.cssText = 'width:640px;height:360px';
+    const video = document.createElement('video');
+    let paused = false;
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => paused });
+    player.append(video);
+    document.body.append(player);
+    vi.mocked(youtubeApi.bootstrapChatSession)
+      .mockResolvedValueOnce(readyBootstrap(true))
+      .mockResolvedValueOnce(readyBootstrap(true));
+    vi.spyOn(ReplayChatSource.prototype, 'start').mockResolvedValue('started');
+    const settings: OverlaySettings = {
+      ...DEFAULT_SETTINGS,
+      danmakuMode: 'top',
+      topBottomDurationMs: 10_000,
+      backlogMode: 'none',
+      backlogMaxRate: 0,
+      staggerMaxDelayMs: 0,
+      staggerMediumDelayMs: 0,
+      fadeDurationMs: 0,
+    };
+    const rm = new RuntimeManager(createOpts({ settings }));
+    const internal = rm as unknown as {
+      renderer: CanvasRenderer | null;
+      backlogController: BacklogInjectionController | null;
+      routeMessages(messages: ChatMessage[]): void;
+      restartChatSourceSoft(): Promise<void>;
+    };
+    const readRenderer = () => {
+      const renderer = internal.renderer;
+      if (!renderer) throw new Error('Expected a running renderer');
+      const state = renderer as unknown as {
+        workerManager: { worker: Worker | null; isActive: boolean };
+        fallbackInProgress: boolean;
+        pendingQueue: { toArray(): ChatMessage[] };
+        activeMessages: { message: ChatMessage }[];
+      };
+      const worker = state.workerManager.worker;
+      if (!(worker instanceof Worker) || !state.workerManager.isActive) {
+        throw new Error('Expected a native OffscreenCanvas Worker');
+      }
+      return { renderer, state, worker };
+    };
+    const create = (id: string, text: string): ChatMessage & { id: string } => ({
+      id,
+      text,
+      content: [{ type: 'text', content: text }],
+      kind: 'text',
+      authorType: 'normal',
+      timestamp: Date.now(),
+    });
+    const displayed = create('before-restart', 'Shown in the first Worker');
+    const pendingA = create('pending-A', 'First payload A');
+    const pendingB = create('pending-B', 'Unchanged payload B');
+    const pending = [pendingA, pendingB];
+    const latest = { ...create('pending-A', 'Latest payload A'), actionType: 'replace' as const };
+    const rows = (messages: readonly { id?: string | undefined; text: string }[]) =>
+      messages.map(({ id, text }) => [id, text]);
+    const pendingIds = pending.map(({ id }) => id);
+    const expected = rows([latest, pendingB]);
+    const ledger = new MessageAccounting(32);
+    const owner = (epoch: number, stage: PendingOwner['stage']): PendingOwner => ({ epoch, stage });
+    const idsAt = (messages: readonly ChatMessage[], at: PendingOwner) =>
+      messages.map(({ id }) => {
+        if (!id) throw new Error('Pending message has no ID');
+        return { id, at };
+      });
+    const listeners = new AbortController();
+    const observe = (worker: Worker) => {
+      const observed = {
+        sequence: 0,
+        snapshot: null as WorkerMessageSnapshot | null,
+        visible: [] as (string | undefined)[][],
+      };
+      type WorkerObservation =
+        | WorkerBatchReceipt
+        | WorkerMessageSnapshot
+        | { type: 'liveRegionSnippets'; messages: Pick<ChatMessage, 'id' | 'text'>[] };
+      worker.addEventListener(
+        'message',
+        ({ data }: MessageEvent<WorkerObservation>) => {
+          if (isValidWorkerBatchReceipt(data)) observed.sequence = data.batchSequence;
+          if (isValidWorkerMessageSnapshot(data)) observed.snapshot = data;
+          if (data.type === 'liveRegionSnippets') {
+            observed.visible = rows(data.messages);
+          }
+        },
+        { signal: listeners.signal }
+      );
+      return observed;
+    };
+    const wait = { timeout: 5_000 };
+    try {
+      await rm.start();
+      const first = readRenderer();
+      const original = observe(first.worker);
+      internal.routeMessages([displayed]);
+      await vi.waitFor(() => expect(original.visible).toEqual(rows([displayed])), wait);
+      first.renderer.pause();
+      const priorSequence = original.sequence;
+      internal.routeMessages(pending);
+      await vi.waitFor(() => expect(original.sequence).toBeGreaterThan(priorSequence), wait);
+      // This read-only protocol snapshot leaves the manager's recovery ownership intact.
+      first.worker.postMessage({ type: 'snapshotMessages', requestId: 791 });
+      await vi.waitFor(() => expect(original.snapshot?.requestId).toBe(791), wait);
+      expect(original.snapshot?.activeMessageIds).toEqual([displayed.id]);
+      expect(original.snapshot?.pendingMessageIds).toEqual(pendingIds);
+      expect(original.snapshot?.totalPresented).toBe(1);
+      ledger.admit(displayed.id, owner(0, 'renderer'));
+      ledger.present(displayed.id, owner(0, 'renderer'));
+      const workerPending = original.snapshot?.pendingMessageIds ?? [];
+      for (const { id } of pending) ledger.admit(id, owner(0, 'renderer'));
+      ledger.verifyPending(workerPending.map((id) => ({ id, at: owner(0, 'renderer') })));
+
+      paused = true;
+      video.dispatchEvent(new Event('pause'));
+      first.renderer.fallbackToMainThread('controlled-worker-failure');
+      await vi.waitFor(() => expect(first.state.fallbackInProgress).toBe(false), wait);
+      expect(first.state.workerManager.worker).toBeNull();
+      expect(first.state.activeMessages.map(({ message }) => message.id)).toEqual([displayed.id]);
+      const fallbackPending = first.state.pendingQueue.toArray();
+      expect(rows(fallbackPending)).toEqual(rows(pending));
+      const fallbackOwners = idsAt(fallbackPending, owner(0, 'fallback'));
+      for (const { id, at } of fallbackOwners) ledger.move(id, owner(0, 'renderer'), at);
+      ledger.verifyPending(fallbackOwners);
+      paused = false;
+      video.dispatchEvent(new Event('play'));
+      expect(first.state.pendingQueue.toArray()).toEqual([]);
+      const backlog = internal.backlogController?.drainPending() ?? [];
+      expect(rows(backlog)).toEqual(rows(pending));
+      const backlogOwners = idsAt(backlog, owner(0, 'backlog'));
+      for (const { id, at } of backlogOwners) ledger.move(id, owner(0, 'fallback'), at);
+      ledger.verifyPending(backlogOwners);
+      internal.routeMessages([latest, pendingA]);
+      expect(rows(internal.backlogController?.drainPending() ?? [])).toEqual(expected);
+
+      await internal.restartChatSourceSoft();
+      expect(internal.renderer).toBeNull();
+      await rm.reconcileNow('session-restart');
+      const fresh = readRenderer();
+      expect(fresh.renderer).not.toBe(first.renderer);
+      expect(fresh.worker).not.toBe(first.worker);
+      const restartedBacklog = internal.backlogController?.drainPending() ?? [];
+      expect(rows(restartedBacklog)).toEqual(expected);
+      ledger.restart(0, 1);
+      const restartedOwners = idsAt(restartedBacklog, owner(1, 'backlog'));
+      for (const { id, at } of restartedOwners) ledger.move(id, owner(0, 'backlog'), at);
+      ledger.verifyPending(restartedOwners);
+      const restored = observe(fresh.worker);
+      internal.backlogController?.updateConfig({ backlogMaxRate: 24 });
+      await vi.waitFor(
+        () => expect(restored.visible.toSorted()).toEqual(expected.toSorted()),
+        wait
+      );
+      fresh.worker.postMessage({ type: 'snapshotMessages', requestId: 792 });
+      await vi.waitFor(() => expect(restored.snapshot?.requestId).toBe(792), wait);
+      expect(restored.snapshot?.activeMessageIds.toSorted()).toEqual(pendingIds.toSorted());
+      expect(restored.snapshot?.pendingMessageIds).toEqual([]);
+      expect(
+        restored.snapshot?.motionSnapshot?.activeMotions
+          .map(({ id, wasPresented }) => [id, wasPresented])
+          .toSorted()
+      ).toEqual(pendingIds.map((id) => [id, true]).toSorted());
+      expect(restored.snapshot?.totalPresented).toBe(2);
+      expect(restored.snapshot?.totalPresentationUnknown).toBe(0);
+      for (const [id] of restored.visible) {
+        if (!id) throw new Error('Visible message has no ID');
+        ledger.move(id, owner(1, 'backlog'), owner(1, 'renderer'));
+        ledger.present(id, owner(1, 'renderer'));
+      }
+      ledger.verifyPending([]);
+      expect(internal.backlogController?.drainPending()).toEqual([]);
+    } finally {
+      listeners.abort();
+      rm.destroy();
+      player.remove();
+    }
+  }, 20_000);
 
   it('constructs without throwing', () => {
     expect(() => new RuntimeManager(createOpts())).not.toThrow();
