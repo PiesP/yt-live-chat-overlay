@@ -398,6 +398,7 @@ function createSession(
     seekRangeUnavailable?: boolean;
     secondChatMode?: 'live' | 'replay' | 'unknown';
     settingsPersisted?: boolean;
+    failPublicSettingsRead?: boolean;
     translatorSupported?: boolean;
     misleadingTranslatorState?: boolean;
     originalCommentLost?: boolean;
@@ -419,6 +420,7 @@ function createSession(
   let evaluateIndex = 0;
   let publicPage = -1;
   let contentReads = 0;
+  let settingsRetried = false;
   const appendPublicPolicy = () => {
     if (!options.publicPolicyFallback || publicPage < 0) return;
     pageLogs.push({
@@ -476,6 +478,21 @@ function createSession(
     evaluateJson: vi.fn(async (expression: string) => {
       if (publicPage >= 0) calls.push('evaluate-public');
       new Script(expression);
+      if (expression.includes('function installPublicSettingsRelayTrace')) return true;
+      if (expression === 'window.__ytAcceptanceSettingsRelayTrace?.() ?? null') {
+        return {
+          timeOrigin: 12_000 + publicPage,
+          events: [{ requestId: 730002, method: 'get', kind: 'request', atMs: 10 }],
+          omitted: 0,
+        };
+      }
+      if (expression.includes('function readPublicSettingsState')) {
+        return { timeOrigin: 12_000 + publicPage, retryAvailable: !settingsRetried };
+      }
+      if (expression.includes("return 'retry-unavailable';")) {
+        settingsRetried = true;
+        return 'clicked';
+      }
       if (expression.includes('const responseIdentityMatched =')) {
         if (options.adAdmissionTimeout) {
           throw new FirefoxBidiCommandTimeout('script.evaluate', 99, 20_000);
@@ -539,6 +556,7 @@ function createSession(
             settingsButtonCount: 1,
             workerBridgeReady: true,
             workerReady: true,
+            timeOrigin: 12_000 + publicPage,
           }
         );
       if (expression.includes('const before = input.value;'))
@@ -661,9 +679,19 @@ function createSession(
     uninstallExtension: vi.fn(async () => {
       calls.push('uninstall');
     }),
-    waitFor: vi.fn(async (expression: string, description?: string) => {
+    waitFor: vi.fn(async (expression: string, description?: string, _timeoutMs?: number) => {
       new Script(expression);
       calls.push('wait');
+      if (
+        options.failPublicSettingsRead &&
+        publicPage === 1 &&
+        !settingsRetried &&
+        description === 'the public UI font size to persist in extension storage'
+      ) {
+        throw new Error(
+          'Timed out waiting for the public UI font size to persist in extension storage'
+        );
+      }
       if (
         options.postReloadPlaybackUnavailable &&
         description === 'public video playback after settings reload'
@@ -1577,7 +1605,8 @@ describe('Windows Firefox installation profile', () => {
     expect(partialRangeSeek).toMatchObject({ status: 'passed', target: 33, afterTime: 33 });
     expect(session.waitFor).toHaveBeenCalledWith(
       expect.stringContaining('730002'),
-      'the public UI font size to persist in extension storage'
+      'the public UI font size to persist in extension storage',
+      undefined
     );
     expect(session.command).toHaveBeenCalledWith('input.performActions', {
       context: 'owned-context',
@@ -2072,6 +2101,52 @@ describe('Windows Firefox installation profile', () => {
     expect(result.checks.liveRenderingPassed).toBeNull();
     expect(result.checks.liveWorkflowCoverage).toBeNull();
     expect(result.observations.live).toEqual([]);
+  });
+
+  it('preserves the settings timeout before a separate successful retry readback', async () => {
+    const { output, root } = await createBundle();
+    const { session } = createSession({ failPublicSettingsRead: true });
+    await expect(
+      runFirefoxInstallation(
+        {
+          executablePath: '/test/firefox.exe',
+          liveUrls: [
+            'https://www.youtube.com/watch?v=public-live',
+            'https://www.youtube.com/watch?v=public-replay',
+          ],
+          output,
+          root,
+        },
+        { launch: async () => session }
+      )
+    ).rejects.toThrow('public YouTube page did not prove installed rendering');
+    const originalFailure = 'firefox-live-02-before-settings-retry.json';
+    const original = JSON.parse(await readFile(join(output, originalFailure), 'utf8'));
+    expect(original).toMatchObject({
+      status: 'unverified',
+      failureCategory: 'settings-timeout',
+      workflow: {
+        settings: {
+          failedStep: 'read-settings-relay',
+          sameDocument: true,
+          storageRelay: { events: [{ requestId: 730002, kind: 'request' }] },
+        },
+      },
+    });
+    expect(original.settingsRetry).toBeUndefined();
+    const receipt = JSON.parse(
+      await readFile(join(output, 'firefox-installation-result.json'), 'utf8')
+    );
+    expect(receipt.checks.liveRenderingPassed).toBe(false);
+    expect(receipt.observations.live[1]).toMatchObject({
+      status: 'unverified',
+      settingsRetry: {
+        status: 'observed',
+        originalFailure,
+        sameDocument: true,
+        readback: 'matched',
+      },
+    });
   });
 
   it('does not wait for post-reload chat when public video playback remains unobserved', async () => {

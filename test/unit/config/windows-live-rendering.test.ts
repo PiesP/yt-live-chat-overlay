@@ -236,8 +236,18 @@ describe('installed public rendering observations', () => {
         selector === '#yt-chat-overlay-settings-button' ? button : modal,
       keyboard: { press: async (key: string) => actions.push(`keyboard:${key}`) },
     };
-    expect(await openPublicSettingsDialog(page as never)).toBe(modal);
-    expect(actions).toEqual(['button:visible', 'button:focus', 'keyboard:Enter', 'modal:visible']);
+    const mark = (step: string) => actions.push(step);
+    expect(await openPublicSettingsDialog(page as never, mark)).toBe(modal);
+    expect(actions).toEqual([
+      'wait-for-opener',
+      'button:visible',
+      'focus-opener',
+      'button:focus',
+      'activate-opener',
+      'keyboard:Enter',
+      'wait-for-modal',
+      'modal:visible',
+    ]);
   });
 
   const before = {
