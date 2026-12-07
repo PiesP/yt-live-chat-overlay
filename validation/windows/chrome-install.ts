@@ -29,7 +29,12 @@ import {
 import type { ChromeProcessIdentity } from './chrome-process.ts';
 import { captureOwnedChromeProcess, terminateOwnedChromeProcess } from './chrome-process.ts';
 import { runChromiumBootstrapBoundaries } from './chromium-bootstrap-boundaries.ts';
-import { beginChromiumNetworkDiagnostics } from './chromium-network-diagnostics.ts';
+import {
+  beginChromiumNetworkDiagnostics,
+  isObservedReplayHostTransition,
+  matchReplayHostConsoleRows,
+  observeReplayConsoleIdentity,
+} from './chromium-network-diagnostics.ts';
 import { readManagerIngressFifoSelector, runManagerIngressFifo } from './comment-display-matrix.ts';
 import { readFarColorSelector, runFarColorFixture } from './far-color.ts';
 import { restoreFixtureSettings } from './fixture-settings.ts';
@@ -190,6 +195,7 @@ type ConsoleErrorEntry = {
   type: string;
   text: string;
   redactedText: string;
+  replayIdentity: ReturnType<typeof observeReplayConsoleIdentity>;
   url: string;
   observedAtMs: number;
   sourcePhase: string | undefined;
@@ -305,6 +311,7 @@ type LiveObservation = {
   pageErrorTypes?: string[];
   unexpectedConsoleErrors?: number;
   hostConsoleErrors?: number;
+  matchedReplayHostConsoleErrors?: number;
   consoleErrors?: unknown[];
   policyReports?: {
     status: 'observed' | 'supported-no-records' | 'unsupported' | 'unverified';
@@ -1799,6 +1806,8 @@ async function inspectLivePage(
   const pageErrors: string[] = [];
   const workerDiagnostics: { type: string; text: string; url: string }[] = [];
   const consoleErrors: ConsoleErrorEntry[] = [];
+  const matchReplayHostConsole =
+    !!extensionResources && isObservedReplayHostTransition(url, nextUrl);
   let consoleErrorOverflow = 0;
   page.on('pageerror', (error) => pageErrors.push(error.name));
   page.on('console', (message) => {
@@ -1814,6 +1823,9 @@ async function inspectLivePage(
           type: 'error',
           text: text.slice(0, 1000),
           redactedText: redactChromeDiagnosticText(text),
+          replayIdentity: matchReplayHostConsole
+            ? observeReplayConsoleIdentity(text, message.location().url, message.worker() !== null)
+            : null,
           url: message.location().url,
           observedAtMs: observedAtMs(),
           sourcePhase: observation.phase,
@@ -1879,7 +1891,11 @@ async function inspectLivePage(
         classifyWarning: (text) =>
           diagnoseUnsafeOriginConsole(text, '', extensionResources.extensionId),
         extensionId: extensionResources.extensionId,
+        matchReplayHostConsole,
       });
+      const observeAdRequest = nativeNetworkCapture.observePageAdRequest;
+      page.on('request', (request) => observeAdRequest(request.url(), 'request'));
+      page.on('requestfailed', (request) => observeAdRequest(request.url(), 'failed'));
     }
     observation.phase = 'navigation';
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
@@ -2271,9 +2287,8 @@ async function inspectLivePage(
   } finally {
     clearTimeout(deadline);
     if (deadlineCleanup) await deadlineCleanup;
-    if (nativeNetworkCapture) {
-      observation.nativeNetworkDiagnostics = await nativeNetworkCapture.finish();
-    }
+    const nativeDiagnostics = await nativeNetworkCapture?.finish();
+    if (nativeDiagnostics) observation.nativeNetworkDiagnostics = nativeDiagnostics;
     policyNavigation?.stop();
     if (policyReportCapture) {
       await policyReportCapture.drain(policyNavigation?.current() ?? 'initial-watch');
@@ -2354,8 +2369,15 @@ async function inspectLivePage(
       consoleErrorOverflow +
       countUnexpectedLiveErrors(consoleErrors, observation.workerPolicyFallback ?? false);
     observation.hostConsoleErrors = consoleErrors.filter(isYouTubeHostError).length;
+    if (matchReplayHostConsole) {
+      observation.matchedReplayHostConsoleErrors = matchReplayHostConsoleRows(
+        consoleErrors,
+        observation.chatMode === 'replay' ? (nativeDiagnostics?.replayHostPair ?? null) : null,
+        consoleErrorOverflow
+      ).length;
+    }
     observation.consoleErrors = consoleErrors.map(
-      ({ type, redactedText, url, text: _text, ...link }) => ({
+      ({ type, redactedText, url, text: _text, replayIdentity: _replayIdentity, ...link }) => ({
         type,
         text: redactedText,
         url: redactChromeDiagnosticText(url),
