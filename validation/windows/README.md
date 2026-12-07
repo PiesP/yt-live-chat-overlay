@@ -781,6 +781,21 @@ navigation; blocked chat, login/consent, unavailable playback, missing seek
 range, and unknown chat mode remain `unverified` rather than a pass. Without
 public URLs, this real-site tier is untested even if the synthetic fixture passes.
 
+The Chromium userscript-manager Replay image step adds a document-start probe and
+a passive CDP capture. The receipt requires an unambiguous native image load
+generation and a same-frame and same-loader response with complete redirect and
+cache evidence. It joins any bounded bitmap or single-source canvas derivative
+to its original load and checks the current watch, video, and overlay canvas
+owners before and after composition. A composed pixel must agree with the
+surviving draw and its opacity over the background, differ when the canvas is
+omitted by screenshot-scoped CSS, and return after the capture restores the
+canvas. Pixel inspection uses an isolated browser world. Collection starts
+before navigation because the first image can load before the site's chat
+mode becomes observable. It is stopped as soon as the installed workflow
+identifies a non-Replay watch. Image and console verdicts remain separate. Missing, ambiguous, stale, dropped, or overflowed image evidence
+leaves the image step unverified. URLs and browser protocol identifiers in this
+image receipt are hashed.
+
 For the separate #332 installed viewing task, create the ignored
 `validation/windows/inputs/installed-viewing-tasks.json` containing exactly
 `{"scenario":"installed-viewing-tasks"}` before bundling. Use one headed Chrome

@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PiesP
+
+import { describe, expect, it } from 'vite-plus/test';
+
+import {
+  matchReplayCompositor,
+  matchReplayImageRequest,
+} from '../../../validation/windows/replay-image-observer.ts';
+import type { ReplayImageSnapshot } from '../../../validation/windows/replay-image-page.ts';
+
+const source = 'https://yt3.ggpht.com/owned-image';
+const scope = { frame: 'frame-1', loader: 'loader-1' };
+const image = {
+  id: 1,
+  generation: 1,
+  watch: 'watch1',
+  epoch: 1,
+  requested: source,
+  final: source,
+  start: 15,
+  loaded: 40,
+};
+
+function page(): ReplayImageSnapshot {
+  return {
+    document: 1000,
+    watch: 'watch1',
+    epoch: 1,
+    canvasId: 10,
+    videoId: 11,
+    generations: [{ ...image }],
+    draws: 1,
+    dropped: 0,
+    overflow: 0,
+    draw: {
+      id: 1,
+      image: { ...image },
+      lineage: 'image',
+      derivedId: null,
+      canvasId: 10,
+      videoId: 11,
+      watch: 'watch1',
+      epoch: 1,
+      backing: { x: 30, y: 60 },
+      viewport: { x: 30, y: 60 },
+      rgba: [30, 40, 50, 255],
+    },
+  };
+}
+
+type Request = Parameters<typeof matchReplayImageRequest>[2][number];
+
+function request(overrides: Partial<Request> = {}): Request {
+  return {
+    ...scope,
+    id: 'request-1',
+    started: 1016,
+    ended: 1038,
+    offset: 0,
+    initial: source,
+    final: source,
+    hops: [],
+    statuses: [],
+    response: { mime: 'image/png', status: 200, extra: false },
+    ...overrides,
+  };
+}
+
+describe('Replay image generation and request ownership', () => {
+  it('selects the sole complete request in the observed generation interval', () => {
+    const unrelated = request({ id: 'old', started: 900, ended: 920 });
+    const current = request();
+    expect(matchReplayImageRequest(page(), scope, [unrelated, current], 0)).toMatchObject({
+      request: current,
+      status: 200,
+    });
+  });
+
+  it('requires a complete redirect chain and accounts for cached revalidation', () => {
+    const final = source + '-redirected';
+    const current = request({
+      final,
+      hops: [{ from: source, to: final, status: 302, extra: true }],
+      response: { mime: 'image/webp', status: 200, extra: true },
+      statuses: [302, 304],
+    });
+    expect(matchReplayImageRequest(page(), scope, [current], 0)).toMatchObject({ status: 304 });
+    expect(matchReplayImageRequest(page(), scope, [{ ...current, statuses: [304] }], 0)).toEqual({
+      reason: 'public-image-redirect-provenance-unverified',
+    });
+  });
+
+  it('rejects a superficially matching URL in a previous loader and a different frame', () => {
+    expect(
+      matchReplayImageRequest(
+        page(),
+        scope,
+        [request({ loader: 'old-loader' }), request({ frame: 'foreign-frame' })],
+        0
+      )
+    ).toEqual({ reason: 'public-image-missing-or-ambiguous-request' });
+  });
+
+  it('rejects two overlapping generations and an overlapping network peer', () => {
+    const snapshot = page();
+    snapshot.generations.push({ ...image, id: 2, start: 18 });
+    expect(matchReplayImageRequest(snapshot, scope, [request()], 0)).toEqual({
+      reason: 'public-image-ambiguous-generation',
+    });
+    expect(
+      matchReplayImageRequest(
+        page(),
+        scope,
+        [
+          request(),
+          request({
+            id: 'other',
+            invalid: true,
+          }),
+        ],
+        0
+      )
+    ).toEqual({ reason: 'public-image-missing-or-ambiguous-request' });
+  });
+
+  it('counts a request that starts before the generation but finishes inside it', () => {
+    const earlier = request({ id: 'coalesced', started: 1000, ended: 1020 });
+    expect(matchReplayImageRequest(page(), scope, [earlier, request()], 0)).toEqual({
+      reason: 'public-image-missing-or-ambiguous-request',
+    });
+    expect(matchReplayImageRequest(page(), scope, [earlier], 0)).toEqual({
+      reason: 'public-image-response-provenance-unverified',
+    });
+  });
+
+  it('rejects a fresh canvas, media owner, or same-document watch generation', () => {
+    const receipt = page();
+    for (const overrides of [{ canvasId: 12 }, { videoId: 14 }, { epoch: 2 }]) {
+      expect(matchReplayImageRequest({ ...receipt, ...overrides }, scope, [request()], 0)).toEqual({
+        reason: 'public-image-stale-owner',
+      });
+    }
+  });
+
+  it('rejects a response without a surviving draw, dropped evidence or either overflow', () => {
+    const receipt = page();
+    expect(
+      matchReplayImageRequest({ ...receipt, draw: null }, scope, [request()], 0)
+    ).toMatchObject({
+      reason: 'public-image-no-surviving-draw',
+    });
+    expect(
+      matchReplayImageRequest({ ...receipt, dropped: 1 }, scope, [request()], 0)
+    ).toMatchObject({
+      reason: 'public-image-evidence-dropped',
+    });
+    expect(
+      matchReplayImageRequest({ ...receipt, overflow: 1 }, scope, [request()], 0)
+    ).toMatchObject({
+      reason: 'public-image-capture-overflow',
+    });
+    expect(matchReplayImageRequest(receipt, scope, [request()], 1)).toMatchObject({
+      reason: 'public-image-capture-overflow',
+    });
+  });
+});
+
+describe('Replay image compositor', () => {
+  const imagePixel = [224, 48, 72, 192];
+  const background = [0, 128, 128, 255];
+  const composed = [169, 68, 86, 255];
+
+  it('accepts a translucent draw that changes and then restores the composed frame', () => {
+    expect(matchReplayCompositor(imagePixel, composed, background, composed)).toEqual({
+      matches: true,
+      expected: [169, 68, 86],
+    });
+  });
+
+  it('rejects an identically colored cover, changed replay pixels, and an unreadable sample', () => {
+    const opaque = [224, 48, 72, 255];
+    expect(matchReplayCompositor(opaque, opaque, opaque, opaque).matches).toBe(false);
+    expect(matchReplayCompositor(imagePixel, composed, background, background).matches).toBe(false);
+    expect(matchReplayCompositor(imagePixel, [], background, composed).matches).toBe(false);
+  });
+});
