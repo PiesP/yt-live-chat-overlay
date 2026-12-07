@@ -140,7 +140,7 @@ describe('BacklogInjectionController', () => {
       (mode) => {
         controller.updateConfig({ backlogMode: mode, backlogMaxRate: 0 });
         const delivered = vi.fn();
-        controller.canDeliverRendererPending = () => false;
+        controller.canDeliverPending = () => false;
         controller.onBacklogMessage = delivered;
         const entries = Array.from({ length: 200 }, (_, index) => ({
           message: makeMsg({ id: `admitted-${index}` }),
@@ -152,7 +152,7 @@ describe('BacklogInjectionController', () => {
         );
         expect(delivered).not.toHaveBeenCalled();
 
-        controller.canDeliverRendererPending = () => true;
+        controller.canDeliverPending = () => true;
         controller.updateConfig({ backlogMaxRate: 24 });
         vi.advanceTimersByTime(180_000);
         expect(delivered.mock.calls.map(([message, ownership]) => [message.id, ownership])).toEqual(
@@ -234,7 +234,7 @@ describe('BacklogInjectionController', () => {
       const deliver = vi.fn();
       let playing = false;
       controller.isKnownMessageId = () => true;
-      controller.canDeliverRendererPending = () => playing;
+      controller.canDeliverPending = () => playing;
       controller.onBacklogMessage = deliver;
       controller.takeRendererPending([
         { message, trackDrops: false, presentationAccounting: 'unknown' },
@@ -251,7 +251,7 @@ describe('BacklogInjectionController', () => {
       vi.advanceTimersByTime(10_000);
       expect(deliver).not.toHaveBeenCalled();
       playing = true;
-      controller.resumeRendererPending();
+      controller.resumePendingDelivery();
       expect(deliver).toHaveBeenCalledExactlyOnceWith(replacement, {
         trackDrops: false,
         presentationAccounting: 'unknown',

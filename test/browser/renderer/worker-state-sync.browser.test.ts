@@ -1824,6 +1824,79 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
+  it('preserves presentation credit for a deferred same-ID replacement', async () => {
+    const { manager, worker } = initializedManager({ ...DEFAULT_SETTINGS, queueMaxSize: 1 });
+    const id = 'already-presented';
+    const message: ChatMessage = {
+      id,
+      text: 'Original text',
+      content: [{ type: 'text', content: 'Original text' }],
+      timestamp: 1,
+      kind: 'text',
+      authorType: 'normal',
+    };
+    const replacement = { ...message, text: 'Latest text', actionType: 'replace' as const };
+    expect(manager.sendToWorker(message, id)).toBe(true);
+    await flushMicrotasks();
+    worker.emitMessage({
+      type: 'batchReceipt',
+      epoch: 0,
+      batchSequence: 1,
+      pendingQueueDepth: 1,
+      admittedMessages: 1,
+      minimumPendingPriority: 0,
+    });
+    expect(manager.sendToWorker({ ...message, id: 'saturation-probe' })).toBe(true);
+    expect(manager.sendToWorker(replacement, id, false)).toBe(true);
+    const snapshot = manager.snapshotMessages(1_000);
+    const request = worker.postMessage.mock.calls
+      .map(([value]) => value as { type?: string; requestId?: number })
+      .findLast((value) => value.type === 'snapshotMessages');
+    try {
+      worker.emitMessage({
+        type: 'messageSnapshot',
+        requestId: request?.requestId,
+        epoch: 0,
+        activeMessageIds: [id],
+        pendingMessageIds: [],
+        processedBatchSequence: 1,
+        motionSnapshot: {
+          capturedAtEpochMs: 10_600,
+          effectiveNowEpochMs: 10_000,
+          isPaused: true,
+          viewportWidthPx: 640,
+          exitPaddingPx: 100,
+          activeMotions: [
+            {
+              id,
+              mode: 'scroll',
+              startX: 640,
+              width: 100,
+              height: 20,
+              y: 20,
+              laneIndex: 1,
+              laneSlotCount: 1,
+              durationMs: 5_000,
+              startEpochMs: 11_000,
+              fadeStartEpochMs: 10_900,
+              speedTier: 1,
+              wasPresented: true,
+            },
+          ],
+        },
+      });
+      const entries = await snapshot;
+      expect(entries.find((entry) => entry.message.id === id)).toEqual({
+        message: replacement,
+        trackDrops: false,
+        presentationAccounting: 'reported',
+      });
+    } finally {
+      manager.destroy();
+      worker.acknowledgeDestroy();
+    }
+  });
+
   it('uses explicit ID-only requeue when the Worker snapshot epoch is stale', async () => {
     const { manager, worker } = initializedManager();
     const message: ChatMessage = {

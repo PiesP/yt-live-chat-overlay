@@ -1605,6 +1605,16 @@ export class RenderWorkerManager {
       motionSnapshot?.activeMotions.map((motion) => [motion.id, motion])
     );
     for (const [id, retained] of knownMessages) {
+      const wasActive = activeIdSet.has(id);
+      const wasPending = pendingIdSet.has(id);
+      const motion = wasActive ? activeMotionById.get(id) : undefined;
+      const unproven = wasActive
+        ? motion?.wasPresented === undefined
+        : !wasPending && !retained.locallyDeferred && !this.wasNeverPosted(id, retained);
+      const presentationAccounting =
+        motion?.wasPresented === true
+          ? 'reported'
+          : (retained.presentationAccounting ?? (unproven ? 'unknown' : undefined));
       if (retained.locallyDeferred) {
         const deferredIndex = this.deferredIngress.findIndex(
           (entry) => entry.id === id && entry.message === retained.message
@@ -1613,35 +1623,21 @@ export class RenderWorkerManager {
           messages.push({
             message: retained.message,
             trackDrops: retained.trackDrops,
-            ...(retained.presentationAccounting
-              ? { presentationAccounting: retained.presentationAccounting }
-              : {}),
+            ...(presentationAccounting ? { presentationAccounting } : {}),
           });
           this.deferredIngress.splice(deferredIndex, 1);
         }
         continue;
       }
-      if (
-        activeIdSet.has(id) ||
-        pendingIdSet.has(id) ||
-        retained.batchSequence > processedBatchSequence
-      ) {
-        const motion = activeIdSet.has(id) ? activeMotionById.get(id) : undefined;
-        const unproven = activeIdSet.has(id)
-          ? motion?.wasPresented === undefined
-          : !pendingIdSet.has(id) && !this.wasNeverPosted(id, retained);
-        const presentationAccounting =
-          motion?.wasPresented === true
-            ? 'reported'
-            : (retained.presentationAccounting ?? (unproven ? 'unknown' : undefined));
+      const newerThanSnapshot = retained.batchSequence > processedBatchSequence;
+      if (wasActive || wasPending || newerThanSnapshot) {
         messages.push({
           message: retained.message,
-          trackDrops:
-            retained.trackDrops &&
-            !activeIdSet.has(id) &&
-            (pendingIdSet.has(id) || retained.batchSequence > processedBatchSequence),
+          trackDrops: retained.trackDrops && !wasActive && (wasPending || newerThanSnapshot),
           ...(presentationAccounting ? { presentationAccounting } : {}),
-          ...(motion && motionSnapshot
+          // Earlier motion can carry credit for the ID. Only a processed payload
+          // can inherit the corresponding placement and 'already shown' state.
+          ...(motion && motionSnapshot && !newerThanSnapshot
             ? {
                 activeMotion: {
                   ...motion,
@@ -1674,12 +1670,15 @@ export class RenderWorkerManager {
           (entry) => entry.id === id && entry.message === retained.message
         );
         if (deferredIndex >= 0) {
+          const wasActive =
+            retained.epoch === this.lastWorkerClearAckEpoch &&
+            this.lastWorkerActiveMessageIds.has(id);
+          const presentationAccounting =
+            retained.presentationAccounting ?? (wasActive ? 'unknown' : undefined);
           messages.push({
             message: retained.message,
-            trackDrops: retained.trackDrops,
-            ...(retained.presentationAccounting
-              ? { presentationAccounting: retained.presentationAccounting }
-              : {}),
+            trackDrops: retained.trackDrops && !wasActive,
+            ...(presentationAccounting ? { presentationAccounting } : {}),
           });
           this.deferredIngress.splice(deferredIndex, 1);
         }

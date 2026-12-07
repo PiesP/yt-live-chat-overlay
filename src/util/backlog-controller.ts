@@ -87,7 +87,7 @@ export class BacklogInjectionController implements Pauseable {
   private trackingRebuildCount = 0;
   private backlogSeenIds = new Set<string>();
   private rendererOwned = new Map<number, RendererPendingAccounting>();
-  private waitingForRenderer = false;
+  private waitingForDelivery = false;
   private backlogPendingIndices = new Map<string, number>();
   private isActive = false;
   private isInjecting = false;
@@ -122,8 +122,8 @@ export class BacklogInjectionController implements Pauseable {
   public onUtilizationQuery: (() => number) | null = null;
   /** Callback for replacement targets already accepted outside this backlog. */
   public isKnownMessageId: ((id: string) => boolean) | null = null;
-  /** Callback to be set by RuntimeManager */
-  public canDeliverRendererPending: (() => boolean) | null = null;
+  /** Check whether the current renderer can accept the next pending entry. */
+  public canDeliverPending: ((rendererOwned: boolean) => boolean) | null = null;
   public onBacklogMessage:
     | ((message: ChatMessage, accounting?: RendererPendingAccounting) => void)
     | null = null;
@@ -156,8 +156,8 @@ export class BacklogInjectionController implements Pauseable {
       const dequeuedIndex = this.backlogQueueOffset;
       const message = this.backlogQueue[dequeuedIndex];
       const accounting = this.rendererOwned.get(dequeuedIndex);
-      if (message && accounting !== undefined && this.canDeliverRendererPending?.() === false) {
-        this.waitingForRenderer = true;
+      if (message && this.canDeliverPending?.(accounting !== undefined) === false) {
+        this.waitingForDelivery = true;
         return null;
       }
       this.backlogQueueOffset++;
@@ -219,7 +219,7 @@ export class BacklogInjectionController implements Pauseable {
     this.backlogSeenIds.clear();
     this.backlogPendingIndices.clear();
     this.rendererOwned.clear();
-    this.waitingForRenderer = false;
+    this.waitingForDelivery = false;
   }
 
   private removePendingIdentity(message: ChatMessage, index: number): void {
@@ -662,8 +662,8 @@ export class BacklogInjectionController implements Pauseable {
     return entries;
   }
 
-  resumeRendererPending(): void {
-    if (this.waitingForRenderer && !this.paused) this.startInjection();
+  resumePendingDelivery(): void {
+    if (this.waitingForDelivery && !this.paused) this.startInjection();
   }
 
   /** Pause/resume injection when the render queue is overloaded */
@@ -689,7 +689,7 @@ export class BacklogInjectionController implements Pauseable {
     this.processedBacklog = 0;
     this.isKnownMessageId = null;
     this.onBacklogMessage = null;
-    this.canDeliverRendererPending = null;
+    this.canDeliverPending = null;
   }
 
   // ── Injection lifecycle ──────────────────────────────────
@@ -729,10 +729,10 @@ export class BacklogInjectionController implements Pauseable {
       return;
     }
 
-    this.waitingForRenderer = false;
+    this.waitingForDelivery = false;
     const next = this.dequeueBacklog();
     if (!next) {
-      if (this.waitingForRenderer) {
+      if (this.waitingForDelivery) {
         this.isInjecting = false;
         this.injectionTimer = clearSafeTimeout(this.injectionTimer);
       } else {

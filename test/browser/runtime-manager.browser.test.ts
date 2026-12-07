@@ -1767,9 +1767,11 @@ describe('RuntimeManager', () => {
     ['page-change', false],
     ['continue-owned', true],
     ['retry-owned', true],
+    ['retry-ordinary', false],
   ] as const)(
     'retire and %s after a soft restart with pending backlog',
     async (nextStep, owned) => {
+      const retries = nextStep === 'retry-owned' || nextStep === 'retry-ordinary';
       const bootstrap = {
         status: 'ready' as const,
         data: {
@@ -1786,7 +1788,7 @@ describe('RuntimeManager', () => {
         .mockResolvedValueOnce(bootstrap)
         .mockResolvedValueOnce(bootstrap);
       const start = vi.spyOn(ReplayChatSource.prototype, 'start').mockResolvedValue('started');
-      if (nextStep === 'retry-owned') {
+      if (retries) {
         vi.mocked(youtubeApi.bootstrapChatSession).mockResolvedValueOnce(bootstrap);
         start.mockResolvedValueOnce('started').mockResolvedValueOnce('retryable');
       }
@@ -1803,7 +1805,7 @@ describe('RuntimeManager', () => {
       document.body.append(player);
       const settings = makeDefaults({
         backlogMode: owned ? 'none' : 'full',
-        backlogMaxRate: nextStep === 'retry-owned' ? 24 : 0,
+        backlogMaxRate: retries ? 24 : 0,
       });
       let url = 'https://www.youtube.com/watch?v=video';
       const rm = new RuntimeManager({
@@ -1828,7 +1830,7 @@ describe('RuntimeManager', () => {
         if (!firstOverlay || !firstRenderer) throw new Error('Expected started runtime');
         const firstContainer = firstOverlay.getContainer();
         internals.ensureBacklogController(firstRenderer);
-        if (nextStep === 'retry-owned') internals.backlogController?.setPaused(true);
+        if (retries) internals.backlogController?.setPaused(true);
         const pending: ChatMessage = {
           id: 'pending-restart',
           text: 'pending',
@@ -1869,16 +1871,26 @@ describe('RuntimeManager', () => {
           return;
         }
         const requeue = vi.spyOn(CanvasRenderer.prototype, 'requeueAdmittedMessage');
+        const admit = vi.spyOn(CanvasRenderer.prototype, 'addMessage');
         await rm.reconcileNow('session-restart');
-        if (nextStep === 'retry-owned') {
+        if (retries) {
           expect(internals.renderer).toBeNull();
           expect(internals.pendingBacklogRestart).toEqual({ url, entries: expected });
           expect(requeue).not.toHaveBeenCalled();
+          expect(admit).not.toHaveBeenCalled();
           await rm.reconcileNow('session-restart');
-          expect(requeue).toHaveBeenCalledExactlyOnceWith(
-            expect.objectContaining({ id: pending.id, actionType: 'add' }),
-            accounting
-          );
+          if (owned) {
+            expect(requeue).toHaveBeenCalledExactlyOnceWith(
+              expect.objectContaining({ id: pending.id, actionType: 'add' }),
+              accounting
+            );
+            expect(admit).not.toHaveBeenCalled();
+          } else {
+            expect(admit).toHaveBeenCalledExactlyOnceWith(
+              expect.objectContaining({ id: pending.id })
+            );
+            expect(requeue).not.toHaveBeenCalled();
+          }
         } else {
           expect(internals.backlogController?.snapshotForRestart()).toEqual(expected);
         }
@@ -1974,14 +1986,16 @@ describe('RuntimeManager', () => {
           expect(first.getQueueLength()).toBe(1);
         }
         expect(internal.backlogController?.snapshotForRestart() ?? []).toEqual([]);
-        if (backend === 'Worker fallback') {
-          first.fallbackToMainThread('test-in-flight-fallback');
+        if (backend === 'Worker fallback') first.fallbackToMainThread('test-in-flight-fallback');
+        if (backend === 'Worker fallback' || backend === 'Worker same turn') {
+          const text = 'Replacement of already presented message';
           internal.routeMessages([
             {
               ...pending,
               id: 'renderer-restart-shown-first',
               actionType: 'replace',
-              text: 'Replacement of already presented message',
+              text,
+              content: [{ type: 'text', content: text }],
             },
           ]);
         }
@@ -2027,12 +2041,13 @@ describe('RuntimeManager', () => {
         expect(internal.renderer).toBeInstanceOf(CanvasRenderer);
         expect(internal.renderer).not.toBe(first);
         const entries = internal.backlogController?.snapshotForRestart();
-        expect(entries).toHaveLength(backend === 'Worker fallback' ? 2 : 1);
+        const replacesPresented = backend === 'Worker fallback' || backend === 'Worker same turn';
+        expect(entries).toHaveLength(replacesPresented ? 2 : 1);
         expect(entries).toContainEqual({
           message: expect.objectContaining({ id: pending.id }),
           accounting: { trackDrops: true },
         });
-        if (backend === 'Worker fallback') {
+        if (replacesPresented) {
           expect(entries).toContainEqual({
             message: expect.objectContaining({
               id: 'renderer-restart-shown-first',

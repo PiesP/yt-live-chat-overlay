@@ -869,7 +869,7 @@ export class RuntimeManager {
         this.standbyController.enter();
         this.applyCurrentVisibilityState();
         this.restoringBacklog = false;
-        this.backlogController?.resumeRendererPending();
+        this.backlogController?.resumePendingDelivery();
         log.info('runtime.standby.entered');
         return 'started';
       }
@@ -887,7 +887,7 @@ export class RuntimeManager {
       this.startChatPanelMonitor(chatSource);
       this.applyCurrentVisibilityState();
       this.restoringBacklog = false;
-      this.backlogController?.resumeRendererPending();
+      this.backlogController?.resumePendingDelivery();
 
       log.info('runtime.session.started');
       return 'started';
@@ -1386,8 +1386,8 @@ export class RuntimeManager {
     );
 
     this.backlogController.isKnownMessageId = (id) => this.sessionDedup.has(id);
-    this.backlogController.canDeliverRendererPending = () =>
-      !this.restoringBacklog && !renderer.isVideoPaused;
+    this.backlogController.canDeliverPending = (rendererOwned) =>
+      !this.restoringBacklog && (!rendererOwned || !renderer.isVideoPaused);
     this.backlogController.onBacklogMessage = (msg, accounting) => {
       if (accounting) {
         if (msg.id) this.sessionDedup.mark(msg.id);
@@ -1839,7 +1839,7 @@ export class RuntimeManager {
             this.renderer?.trimBackgroundQueue();
           }
           this.renderer?.resumeForVideo();
-          this.backlogController?.resumeRendererPending();
+          this.backlogController?.resumePendingDelivery();
           this.chatSource?.setPauseReason('video', false);
         }
       },
