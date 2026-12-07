@@ -79,11 +79,11 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@playwright/test": "^1.65.1",
+    "@playwright/test": "^1.65.2",
     "@types/node": "^26.6.11",
     "@vitest/browser-playwright": "catalog:",
     "@vitest/coverage-v8": "catalog:",
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "puppeteer-core": "25.19.0",
     "vite": "catalog:",
     "vite-plugin-monkey": "^8.1.1",
