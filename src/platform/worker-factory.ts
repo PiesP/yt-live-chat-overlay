@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-/**
- * Worker URL factory — single function.
- *
- * Resolves worker bundle URLs based on the environment:
- * - Extension: chrome.runtime.getURL (workers must be in web_accessible_resources)
- * - Userscript: Vite IIFE builds replace import.meta.url with {}.url (empty object),
- *   making relative URL construction impossible. Use workerSupported() to check
- *   before attempting Worker creation.
- */
-
-/** Check whether Web Workers can be spawned in this environment. */
+/** Check whether the current context has a candidate URL for its render worker. */
 export function workerSupported(): boolean {
-  // Extension bridge: ISOLATED content script injects a bridge object
-  // before the MAIN-world page script loads, indicating extension context.
+  // The MAIN-world extension bridge reports whether it prepared a worker URL.
   if (window.__ytExtensionBridge?.workerSupported) return true;
 
   // Extension context has chrome.runtime.getURL for worker bundles.
@@ -37,16 +26,9 @@ export function workerSupported(): boolean {
   return true;
 }
 
-/**
- * Create a URL for a render worker bundle.
- *
- * In extension context, resolves via chrome.runtime.getURL with worker bundles
- * from web_accessible_resources. Falls back to new URL(..., import.meta.url)
- * for bundled/Vite environments.
- */
+/** Resolve the bridge URL, the extension resource, or the bundled module URL. */
 export function createWorkerUrl(): string | URL {
-  // Extension bridge provides a pre-resolved worker URL from the ISOLATED
-  // content script, where chrome.runtime.getURL is actually available.
+  // Chromium and Firefox prepare the extension bridge URL in the page world.
   if (window.__ytExtensionBridge?.workerUrl) {
     return window.__ytExtensionBridge.workerUrl;
   }
