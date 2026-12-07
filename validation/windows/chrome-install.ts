@@ -1318,6 +1318,65 @@ export class PublicPageImageProbe {
   }
 }
 
+/** Read the original preferences only from the owner witnessed on this watch. */
+export async function readPublicOpacitySettings(
+  page: Pick<Page, 'waitForFunction' | 'evaluate'>,
+  watch: string,
+  timeOrigin: number,
+  mark?: (step: string) => void
+) {
+  const expected = new URL(watch);
+  const identity = {
+    timeOrigin,
+    origin: expected.origin,
+    path: expected.pathname,
+    videoId: expected.searchParams.get('v'),
+  };
+  mark?.('wait-for-original-opacity-owner');
+  const owner = await page.waitForFunction(
+    ({ timeOrigin, origin, path, videoId }) => {
+      if (
+        performance.timeOrigin !== timeOrigin ||
+        location.origin !== origin ||
+        location.pathname !== path ||
+        new URLSearchParams(location.search).get('v') !== videoId
+      ) {
+        throw new Error('Public opacity settings watch changed');
+      }
+      const current = window.__ytChatOverlay;
+      return (
+        typeof current?.getSettings === 'function' &&
+        document.querySelector('#yt-chat-overlay-settings-button')?.isConnected &&
+        current
+      );
+    },
+    identity,
+    { timeout: 20_000 }
+  );
+  try {
+    mark?.('read-original-opacity-settings');
+    return await page.evaluate(
+      ({ owner, identity: { timeOrigin, origin, path, videoId } }) => {
+        if (
+          performance.timeOrigin !== timeOrigin ||
+          location.origin !== origin ||
+          location.pathname !== path ||
+          new URLSearchParams(location.search).get('v') !== videoId ||
+          typeof owner !== 'object' ||
+          window.__ytChatOverlay !== owner ||
+          !document.querySelector('#yt-chat-overlay-settings-button')?.isConnected
+        ) {
+          throw new Error('Public opacity settings owner or watch changed');
+        }
+        return { settings: owner.getSettings(), timeOrigin };
+      },
+      { owner, identity }
+    );
+  } finally {
+    await owner.dispose();
+  }
+}
+
 /** Open the player-hover settings control through its keyboard-accessible path. */
 export async function openPublicSettingsDialog(
   page: Page,
@@ -1919,13 +1978,9 @@ async function inspectLivePage(
       steps: settingsSteps,
     };
     if (opacitySelected) {
-      markSettings('read-original-opacity-settings');
-      originalOpacitySettings = await page.evaluate(() => {
-        const app = window.__ytChatOverlay;
-        if (!app) throw new Error('Public opacity settings owner is unavailable');
-        return app.getSettings();
-      });
-      opacityTimeOrigin = await page.evaluate(() => performance.timeOrigin);
+      const original = await readPublicOpacitySettings(page, url, settingsTimeOrigin, markSettings);
+      originalOpacitySettings = original.settings;
+      opacityTimeOrigin = original.timeOrigin;
     }
     const modal = await openPublicSettingsDialog(page, markSettings);
     markSettings('read-font-size');
