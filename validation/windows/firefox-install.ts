@@ -17,6 +17,7 @@ import {
   countYouTubeHostErrors,
   isYouTubeReportOnlyImagePolicy,
   readPublicPageBrowserState,
+  readPublicSettingsState,
   redactDiagnosticText,
   selectPublicSeekTarget,
   validateLiveRenderer,
@@ -533,7 +534,11 @@ async function verifyStoredSettings(session: FirefoxSession) {
   );
 }
 
-async function waitForStoredPublicFontSize(session: FirefoxSession, target: number) {
+async function waitForStoredPublicFontSize(
+  session: FirefoxSession,
+  target: number,
+  timeoutMs?: number
+) {
   await session.waitFor(
     `new Promise((resolve) => {
       const nonce = window.__ytExtensionBridge?.nonce;
@@ -558,8 +563,116 @@ async function waitForStoredPublicFontSize(session: FirefoxSession, target: numb
         source: 'yt-storage-relay', nonce, requestId, method: 'get', key: '${SETTINGS_KEY}'
       }, location.origin);
     })`,
-    'the public UI font size to persist in extension storage'
+    'the public UI font size to persist in extension storage',
+    timeoutMs
   );
+}
+
+type SettingsRelayEvent = {
+  requestId: number;
+  method: 'get' | 'set';
+  kind: 'request' | 'value' | 'empty' | 'error' | 'invalid';
+  atMs: number;
+};
+
+/** Observe the ordinary relay without issuing requests or retaining settings records. */
+export function installPublicSettingsRelayTrace(): boolean {
+  const traceWindow = window as Window & {
+    __ytAcceptanceSettingsRelayTrace?: () => {
+      timeOrigin: number;
+      events: SettingsRelayEvent[];
+      omitted: number;
+    };
+  };
+  const nonce = window.__ytExtensionBridge?.nonce;
+  if (!nonce || traceWindow.__ytAcceptanceSettingsRelayTrace) return false;
+  const events: SettingsRelayEvent[] = [];
+  const started = performance.now();
+  const requests = new Map<number, 'get' | 'set'>();
+  const controller = new AbortController();
+  let omitted = 0;
+  window.addEventListener(
+    'message',
+    (event) => {
+      if (event.source !== window || event.origin !== location.origin) return;
+      const data = event.data;
+      if (!data || data.nonce !== nonce || !Number.isSafeInteger(data.requestId)) return;
+      const requestId: number = data.requestId;
+      let method = requests.get(requestId);
+      let kind: SettingsRelayEvent['kind'];
+      if (
+        data.source === 'yt-storage-relay' &&
+        data.key === 'yt-live-chat-overlay-settings' &&
+        (data.method === 'get' || data.method === 'set')
+      ) {
+        method = data.method;
+        kind = 'request';
+      } else if (data.source === 'yt-storage-relay-response' && method) {
+        kind =
+          typeof data.error === 'string'
+            ? 'error'
+            : data.value === null
+              ? 'empty'
+              : typeof data.value === 'string'
+                ? 'value'
+                : 'invalid';
+      } else return;
+      if (!method) return;
+      if (events.length === 32) {
+        omitted++;
+        return;
+      }
+      if (kind === 'request') requests.set(requestId, method);
+      else requests.delete(requestId);
+      events.push({ requestId, method, kind, atMs: performance.now() - started });
+    },
+    { signal: controller.signal, passive: true }
+  );
+  traceWindow.__ytAcceptanceSettingsRelayTrace = () => {
+    controller.abort();
+    delete traceWindow.__ytAcceptanceSettingsRelayTrace;
+    return { timeOrigin: performance.timeOrigin, events, omitted };
+  };
+  return true;
+}
+
+const stopSettingsRelayTrace = 'window.__ytAcceptanceSettingsRelayTrace?.() ?? null';
+
+async function verifyNoEditsRetry(
+  session: FirefoxSession,
+  documentTimeOrigin: number,
+  target: number
+) {
+  const before = await session.evaluateJson(
+    `(() => {
+      if (performance.timeOrigin !== ${documentTimeOrigin}) return 'document-changed';
+      if (window.__ytChatOverlay?.getSettings()?.fontSize !== ${target}) return 'target-changed';
+      const button = document.querySelector('.yt-chat-overlay-settings-persistence-notice button');
+      if (!(button instanceof HTMLButtonElement) || button.disabled || button.textContent !== 'Retry save') {
+        return 'retry-unavailable';
+      }
+      button.click();
+      return 'clicked';
+    })()`,
+    2_000
+  );
+  if (before !== 'clicked') return { status: 'not-run', reason: before };
+  let readback = 'matched';
+  try {
+    await waitForStoredPublicFontSize(session, target, 5_000);
+  } catch {
+    readback = 'unverified';
+  }
+  const after = (await session.evaluateJson(
+    `(${readPublicSettingsState.toString()})()`,
+    2_000
+  )) as ReturnType<typeof readPublicSettingsState>;
+  return {
+    status: 'observed',
+    sameDocument: after.timeOrigin === documentTimeOrigin,
+    readback,
+    after,
+  };
 }
 
 async function runDeterministicPhase(
@@ -880,12 +993,20 @@ async function runLivePhase(
           renderedMessageCount: number;
           settingsButtonCount: number;
           workerBridgeReady: boolean;
+          timeOrigin: number;
         }
       | undefined;
     let player: PlayerObservation | undefined;
     let workerReady = false;
     let provider: Awaited<ReturnType<typeof readPublicPageState>> | undefined;
     let phase = 'navigation';
+    let settingsTraceInstalled = false;
+    let changedFontSize: number | undefined;
+    const settingsSteps: { step: string; atMs: number }[] = [];
+    const settingsStartedAt = performance.now();
+    const markSettings = (step: string) => {
+      settingsSteps.push({ step, atMs: performance.now() - settingsStartedAt });
+    };
     const workflow: Record<
       'startup' | 'settings' | 'translation' | 'pause' | 'resume' | 'seek' | 'navigation',
       WorkflowStep
@@ -941,6 +1062,7 @@ async function runLivePhase(
         pageScriptCount: document.querySelectorAll('script[src^="moz-extension://"][src$="/page-script.js"]').length,
         renderedMessageCount: document.querySelectorAll('#${OVERLAY_ID} .yt-live-chat-overlay-live-region > p').length,
         settingsButtonCount: document.querySelectorAll('#yt-chat-overlay-settings-button').length,
+        timeOrigin: performance.timeOrigin,
         workerBridgeReady: Boolean(window.__ytExtensionBridge?.workerSupported &&
           (window.__ytExtensionBridge?.workerUrl ?? '').startsWith('blob:' + location.origin + '/'))
       }))()`
@@ -1096,6 +1218,14 @@ async function runLivePhase(
       workflow.seek.selectionRange = seekRange;
       workflow.seek.content ??= seekContent;
       phase = 'settings';
+      workflow.settings.steps = settingsSteps;
+      markSettings('open-edit-close-modal');
+      settingsTraceInstalled = await session
+        .evaluateJson(`(${installPublicSettingsRelayTrace.toString()})()`, 2_000)
+        .then(
+          (result) => result === true,
+          () => false
+        );
       const changed = await evaluate<{ before: string; target: string; modalClosed: boolean }>(
         session,
         `(() => {
@@ -1122,13 +1252,23 @@ async function runLivePhase(
         ['34', '36'].includes(changed.target),
         'Public settings UI returned an invalid font size'
       );
+      changedFontSize = Number(changed.target);
+      markSettings('wait-for-effective-font-size');
       await session.waitFor(
         `window.__ytChatOverlay?.getSettings()?.fontSize === Number('${changed.target}')`,
         'public UI font size to apply'
       );
-      await waitForStoredPublicFontSize(session, Number(changed.target));
+      markSettings('read-settings-relay');
+      await waitForStoredPublicFontSize(session, changedFontSize);
+      if (settingsTraceInstalled) {
+        workflow.settings.storageRelay = await session
+          .evaluateJson(stopSettingsRelayTrace, 2_000)
+          .catch(() => null);
+        settingsTraceInstalled = false;
+      }
       const postReloadPlayback = { status: 'unverified', reason: 'playback-not-observed' };
       workflow.settings.postReloadPlayback = postReloadPlayback;
+      markSettings('reload-document');
       await session.reload();
       phase = 'settings-reload-playback';
       await admitPublicPlayback(
@@ -1137,16 +1277,19 @@ async function runLivePhase(
         'public video playback after settings reload'
       );
       phase = 'settings';
+      markSettings('wait-for-reloaded-overlay');
       await session.waitFor(
         `Boolean(window.__ytChatOverlay && document.querySelector('#${OVERLAY_ID} canvas') &&
           document.querySelector('#yt-chat-overlay-settings-button') &&
           document.querySelectorAll('#${OVERLAY_ID} .yt-live-chat-overlay-live-region > p').length > 0)`,
         'the public overlay to reload with settings'
       );
+      markSettings('wait-for-reloaded-video');
       await session.waitFor(
         `Boolean(document.querySelector('video')?.readyState >= 2)`,
         'the public video to be ready after settings reload'
       );
+      markSettings('read-reloaded-settings');
       const persisted = await evaluate<{ value: string | null; effective: number | null }>(
         session,
         `(() => {
@@ -1159,6 +1302,7 @@ async function runLivePhase(
       })()`
       );
       workflow.settings = {
+        ...workflow.settings,
         status:
           changed.modalClosed &&
           persisted.value === changed.target &&
@@ -1170,6 +1314,7 @@ async function runLivePhase(
         persisted,
         postReloadPlayback,
       };
+      markSettings('complete');
       phase = 'translation';
       const translation = await evaluate<{
         apiExposed: boolean;
@@ -1269,6 +1414,9 @@ async function runLivePhase(
         errorCount: session.pageLogs.filter(({ level }) => level === 'error').length,
       });
     } catch (error) {
+      if (phase.startsWith('settings') && settingsSteps.length > 0) {
+        workflow.settings.failedStep = settingsSteps.at(-1)?.step;
+      }
       const commandTimeout = error instanceof FirefoxBidiCommandTimeout;
       const admissionTimeout = commandTimeout && phase === 'ad-admission';
       if (admissionTimeout) {
@@ -1281,6 +1429,24 @@ async function runLivePhase(
           timeoutProbe = await session.probeAfterTimeout().catch(() => undefined);
       }
       const unresponsive = admissionUnresponsive || timeoutProbe?.unresponsive === true;
+      let settingsFailureState: ReturnType<typeof readPublicSettingsState> | null = null;
+      if (!unresponsive && phase.startsWith('settings') && settingsSteps.length > 0) {
+        if (settingsTraceInstalled) {
+          workflow.settings.storageRelay = await session
+            .evaluateJson(stopSettingsRelayTrace, 2_000)
+            .catch(() => null);
+        }
+        settingsFailureState = await session
+          .evaluateJson(`(${readPublicSettingsState.toString()})()`, 2_000)
+          .then(
+            (result) => result as ReturnType<typeof readPublicSettingsState>,
+            () => null
+          );
+        workflow.settings.failureState = settingsFailureState;
+        workflow.settings.sameDocument =
+          typeof state?.timeOrigin === 'number' &&
+          settingsFailureState?.timeOrigin === state.timeOrigin;
+      }
       if (!unresponsive && phase === 'render' && player && !player.content) {
         player.content = await readPublicContentState(
           session,
@@ -1309,7 +1475,7 @@ async function runLivePhase(
           output,
           `firefox-live-${String(index + 1).padStart(2, '0')}-failure.png`
         );
-      observations.push({
+      const failedObservation: PublicObservation = {
         index,
         kind: entry.kind,
         loaded,
@@ -1352,7 +1518,33 @@ async function runLivePhase(
         errorCount: session.pageLogs.filter(({ level }) => level === 'error').length,
         failure: describeFailure(error),
         diagnostics: firefoxErrorSamples(session.pageLogs),
-      });
+      };
+      observations.push(failedObservation);
+      if (
+        index === liveEntries.length - 1 &&
+        workflow.settings.failedStep === 'read-settings-relay' &&
+        settingsFailureState?.retryAvailable &&
+        workflow.settings.sameDocument === true &&
+        changedFontSize !== undefined
+      ) {
+        const artifact = `firefox-live-${String(index + 1).padStart(2, '0')}-before-settings-retry.json`;
+        try {
+          await writeFile(join(output, artifact), JSON.stringify(failedObservation, null, 2));
+          failedObservation.settingsRetry = {
+            originalFailure: artifact,
+            ...(await verifyNoEditsRetry(
+              session,
+              settingsFailureState.timeOrigin,
+              changedFontSize
+            )),
+          };
+        } catch {
+          failedObservation.settingsRetry = {
+            status: 'unverified',
+            reason: 'retry-readback-unavailable',
+          };
+        }
+      }
       if (unresponsive) {
         for (let skipped = index + 1; skipped < liveEntries.length; skipped++) {
           const remaining = liveEntries[skipped];
