@@ -1,16 +1,26 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-import { describe, expect, it } from 'vite-plus/test';
+import { EventEmitter } from 'node:events';
+
+import type { Page } from '@playwright/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   matchReplayCompositor,
   matchReplayImageRequest,
+  ReplayImageObserver,
 } from '../../../validation/windows/replay-image-observer.ts';
+import {
+  readReplayImageProbe,
+  replayWatchId,
+  stopReplayImageProbe,
+} from '../../../validation/windows/replay-image-page.ts';
 import type { ReplayImageSnapshot } from '../../../validation/windows/replay-image-page.ts';
 
 const source = 'https://yt3.ggpht.com/owned-image';
-const scope = { frame: 'frame-1', loader: 'loader-1' };
+const frame = { frame: 'frame-1', loader: 'loader-1' };
+const scope = { ...frame, watch: 'watch1', document: 1000 };
 const image = {
   id: 1,
   generation: 1,
@@ -53,7 +63,7 @@ type Request = Parameters<typeof matchReplayImageRequest>[2][number];
 
 function request(overrides: Partial<Request> = {}): Request {
   return {
-    ...scope,
+    ...frame,
     id: 'request-1',
     started: 1016,
     ended: 1038,
@@ -143,6 +153,33 @@ describe('Replay image generation and request ownership', () => {
     }
   });
 
+  it('rejects a coherent replacement watch in the original frame and loader', () => {
+    const replacement = page();
+    replacement.watch = 'watch2';
+    replacement.epoch = 2;
+    const draw = replacement.draw;
+    if (!draw) throw new Error('Missing fixture draw');
+    draw.watch = replacement.watch;
+    draw.epoch = replacement.epoch;
+    draw.image.watch = replacement.watch;
+    draw.image.epoch = replacement.epoch;
+    replacement.generations = [{ ...draw.image }];
+    expect(matchReplayImageRequest(replacement, scope, [request()], 0)).toEqual({
+      reason: 'public-image-watch-scope-unverified',
+    });
+  });
+
+  it('rejects a coherent replacement document even when it reports the requested watch', () => {
+    expect(
+      matchReplayImageRequest(
+        { ...page(), document: 2000 },
+        scope,
+        [request({ started: 2016, ended: 2038 })],
+        0
+      )
+    ).toEqual({ reason: 'public-image-watch-scope-unverified' });
+  });
+
   it('rejects a response without a surviving draw, dropped evidence or either overflow', () => {
     const receipt = page();
     expect(
@@ -163,6 +200,82 @@ describe('Replay image generation and request ownership', () => {
     expect(matchReplayImageRequest(receipt, scope, [request()], 1)).toMatchObject({
       reason: 'public-image-capture-overflow',
     });
+  });
+});
+
+describe('Replay image observation lifetime', () => {
+  const watchA = 'https://www.youtube.com/watch?v=watch1';
+  const watchB = 'https://www.youtube.com/watch?v=watch2';
+
+  async function bindDocument() {
+    const client = Object.assign(new EventEmitter(), {
+      send: vi.fn(async () => ({ identifier: 'init-script' })),
+      detach: vi.fn(async () => {}),
+    });
+    const evaluate = vi.fn(async (fn: () => unknown) => {
+      if (fn === readReplayImageProbe) return null;
+      if (fn === stopReplayImageProbe) return undefined;
+      return 1000;
+    });
+    const browserPage = {
+      context: () => ({ newCDPSession: async () => client }),
+      evaluate,
+      url: () => watchA,
+    } as unknown as Page;
+    const observer = new ReplayImageObserver(browserPage, watchA);
+    await observer.installBeforeNavigation();
+    const commit = (url: string, loaderId = frame.loader) => {
+      client.emit('Page.frameNavigated', { frame: { id: frame.frame, loaderId, url } });
+    };
+    const history = (url: string, frameId = frame.frame) => {
+      client.emit('Page.navigatedWithinDocument', { frameId, url, navigationType: 'historyApi' });
+    };
+    commit('about:blank', 'initial-blank');
+    commit(watchA);
+    await observer.bindInitialDocument();
+    return { client, observer, commit, history, evaluate };
+  }
+
+  it('keeps the first document across ancillary URL changes and ignores child-frame history', async () => {
+    const { client, observer, history, evaluate } = await bindDocument();
+    history(watchB, 'child-frame');
+    history(watchA + '&t=2#position');
+    expect(client.send).toHaveBeenCalledWith('Page.removeScriptToEvaluateOnNewDocument', {
+      identifier: 'init-script',
+    });
+    expect(evaluate).not.toHaveBeenCalledWith(stopReplayImageProbe);
+    await expect(observer.observe('.', 1)).resolves.toMatchObject({
+      reason: 'public-image-causal-probe-unavailable',
+    });
+    expect(evaluate).toHaveBeenCalledWith(readReplayImageProbe);
+  });
+
+  it('cannot resume after same-loader navigation from the initial watch to another and back', async () => {
+    const { observer, history, evaluate } = await bindDocument();
+    history(watchB);
+    history(watchA);
+    await expect(observer.observe('.', 1)).resolves.toMatchObject({
+      reason: 'public-image-watch-scope-unverified',
+    });
+    expect(evaluate).toHaveBeenCalledWith(stopReplayImageProbe);
+    expect(evaluate).not.toHaveBeenCalledWith(readReplayImageProbe);
+  });
+
+  it('cannot bind a replacement loader on a full reload of the same watch', async () => {
+    const { observer, commit, evaluate } = await bindDocument();
+    commit(watchA, 'loader-after-reload');
+    await observer.bindInitialDocument();
+    await expect(observer.observe('.', 1)).resolves.toMatchObject({
+      reason: 'public-image-watch-scope-unverified',
+    });
+    expect(evaluate).not.toHaveBeenCalledWith(readReplayImageProbe);
+  });
+
+  it('requires a unique watch ID on an allowed public YouTube watch URL', () => {
+    expect(replayWatchId(watchA + '&t=2#position')).toBe('watch1');
+    expect(replayWatchId(watchA + '&v=watch2')).toBeNull();
+    expect(replayWatchId('https://www.youtube.com:4430/watch?v=watch1')).toBeNull();
+    expect(replayWatchId('https://www.youtube.com/channel?v=watch1')).toBeNull();
   });
 });
 

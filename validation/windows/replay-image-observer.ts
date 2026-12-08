@@ -12,11 +12,13 @@ import {
   installReplayImageProbe,
   readCompositorPixel,
   readReplayImageProbe,
+  replayWatchId,
   stopReplayImageProbe,
 } from './replay-image-page.ts';
 import type { ReplayImageDraw, ReplayImageSnapshot } from './replay-image-page.ts';
 
 type Scope = { frame: string; loader: string };
+type ReplayImageOwner = Scope & { document: number; watch: string };
 type ImageRequest = Scope & {
   id: string;
   started: number;
@@ -60,10 +62,12 @@ function joinsDraw(a: ReplayImageDraw, b: ReplayImageDraw): boolean {
 
 export function matchReplayImageRequest(
   snapshot: ReplayImageSnapshot,
-  scope: Scope | null,
+  owner: ReplayImageOwner | null,
   requests: readonly ImageRequest[],
   networkOverflow: number
 ) {
+  if (!owner || snapshot.watch !== owner.watch || snapshot.document !== owner.document)
+    return { reason: 'public-image-watch-scope-unverified' };
   if (snapshot.overflow || networkOverflow) return { reason: 'public-image-capture-overflow' };
   if (snapshot.dropped) return { reason: 'public-image-evidence-dropped' };
   const draw = snapshot.draw;
@@ -103,8 +107,8 @@ export function matchReplayImageRequest(
   // Even an incomplete/failed peer within this interval makes the association ambiguous.
   const matches = requests.filter(
     (request) =>
-      request.frame === scope?.frame &&
-      request.loader === scope.loader &&
+      request.frame === owner.frame &&
+      request.loader === owner.loader &&
       request.initial === image.requested &&
       request.started <= snapshot.document + loaded + CLOCK_TOLERANCE_MS &&
       (request.ended ?? Infinity) >= snapshot.document + image.start - CLOCK_TOLERANCE_MS
@@ -177,20 +181,36 @@ export class ReplayImageObserver {
   private readonly requests = new Map<string, ImageRequest>();
   private networkOverflow = 0;
   private scope: Scope | null = null;
+  private owner: ReplayImageOwner | null = null;
+  private expired = false;
   private client: CDPSession | null = null;
   private initScript: string | null = null;
   private readonly page: Page;
+  private readonly expectedWatch: string | null;
 
-  constructor(page: Page) {
+  constructor(page: Page, watchUrl: string) {
     this.page = page;
+    this.expectedWatch = replayWatchId(watchUrl);
   }
 
   async installBeforeNavigation(): Promise<void> {
+    const watch = this.expectedWatch;
+    if (!watch) return;
     try {
       this.client = await this.page.context().newCDPSession(this.page);
       const client = this.client;
       client.on('Page.frameNavigated', ({ frame }) => {
-        if (frame.parentId === undefined) this.scope = { frame: frame.id, loader: frame.loaderId };
+        if (frame.parentId !== undefined || this.expired) return;
+        const matches = replayWatchId(frame.url) === watch;
+        if (this.scope) {
+          if (!matches || frame.id !== this.scope.frame || frame.loaderId !== this.scope.loader)
+            this.expireScope();
+        } else if (matches && frame.id && frame.loaderId) {
+          this.scope = { frame: frame.id, loader: frame.loaderId };
+        }
+      });
+      client.on('Page.navigatedWithinDocument', ({ frameId, url }) => {
+        if (frameId === this.scope?.frame && replayWatchId(url) !== watch) this.expireScope();
       });
       client.on('Network.requestWillBeSent', (event) => {
         const {
@@ -287,11 +307,53 @@ export class ReplayImageObserver {
         maxTotalBufferSize: 16 * MAX_BODY_BYTES,
       });
       const script = await client.send('Page.addScriptToEvaluateOnNewDocument', {
-        source: `(${installReplayImageProbe.toString()})(${isPublicImageUrl.toString()})`,
+        source: `(${installReplayImageProbe.toString()})(${JSON.stringify(watch)}, ${replayWatchId.toString()}, ${isPublicImageUrl.toString()})`,
       });
       this.initScript = script.identifier;
     } catch {
       await this.close();
+    }
+  }
+
+  async bindInitialDocument(): Promise<void> {
+    if (this.owner || this.expired) return;
+    const { client, scope, expectedWatch: watch } = this;
+    if (!client || !scope || !watch) {
+      if (client) this.expireScope();
+      return;
+    }
+    const document = await this.page.evaluate(() => performance.timeOrigin).catch(() => null);
+    if (
+      document === null ||
+      !Number.isFinite(document) ||
+      this.scope !== scope ||
+      replayWatchId(this.page.url()) !== watch
+    ) {
+      this.expireScope();
+      return;
+    }
+    this.owner = { ...scope, document, watch };
+    await this.removeInitScript();
+  }
+
+  private expireScope(): void {
+    if (this.expired) return;
+    this.expired = true;
+    this.scope = null;
+    this.owner = null;
+    void this.removeInitScript();
+    void this.page.evaluate(stopReplayImageProbe).catch(() => {});
+  }
+
+  private async removeInitScript(): Promise<void> {
+    if (!this.client || !this.initScript) return;
+    try {
+      await this.client.send('Page.removeScriptToEvaluateOnNewDocument', {
+        identifier: this.initScript,
+      });
+      this.initScript = null;
+    } catch {
+      // Keep the identifier for cleanup if removal fails while binding.
     }
   }
 
@@ -302,17 +364,13 @@ export class ReplayImageObserver {
 
   async close(): Promise<void> {
     const client = this.client;
+    await this.removeInitScript();
     this.client = null;
-    if (client && this.initScript)
-      await client
-        .send('Page.removeScriptToEvaluateOnNewDocument', {
-          identifier: this.initScript,
-        })
-        .catch(() => {});
     this.initScript = null;
     await client?.detach().catch(() => {});
     this.requests.clear();
     this.scope = null;
+    this.owner = null;
   }
 
   private async compositorSampler(client: CDPSession, frame: Scope, draw: ReplayImageDraw) {
@@ -342,12 +400,16 @@ export class ReplayImageObserver {
 
   async observe(output: string, index: number) {
     const client = this.client;
+    const owner = this.owner;
     const deadline = Date.now() + 20_000;
     const screenshot = `live-${index}-public-image.png`;
     let compositorAttempts = 0;
     let snapshot: ReplayImageSnapshot | null = null;
     let savedScreenshot: string | undefined;
-    let reason = 'public-image-causal-probe-unavailable';
+    let reason =
+      client && !owner
+        ? 'public-image-watch-scope-unverified'
+        : 'public-image-causal-probe-unavailable';
     let compositorReason: string | undefined;
     const counts = () => ({
       drawCount: snapshot?.draws ?? 0,
@@ -358,30 +420,38 @@ export class ReplayImageObserver {
       compositorAttempts,
       ...(compositorReason && { compositorReason }),
     });
-    if (client) {
+    if (client && owner) {
       do {
         snapshot = await this.page.evaluate(readReplayImageProbe);
+        if (this.owner !== owner) {
+          reason = 'public-image-watch-scope-unverified';
+          break;
+        }
         if (!snapshot) break;
         const result = matchReplayImageRequest(
           snapshot,
-          this.scope,
+          this.owner,
           [...this.requests.values()],
           this.networkOverflow
         );
         if (!result.draw) {
           reason = result.reason;
-          if (snapshot.overflow || snapshot.dropped || this.networkOverflow) break;
+          if (
+            result.reason === 'public-image-watch-scope-unverified' ||
+            snapshot.overflow ||
+            snapshot.dropped ||
+            this.networkOverflow
+          )
+            break;
         } else {
           const { draw, request, status } = result;
-          const frame = this.scope;
           const capture = (style?: string) =>
             this.page.screenshot({
               scale: 'css',
               timeout: 3_000,
               ...(style ? { style } : {}),
             });
-          if (!frame) break;
-          const sample = await this.compositorSampler(client, frame, draw);
+          const sample = await this.compositorSampler(client, owner, draw);
           const png = await capture();
           compositorAttempts++;
           await writeFile(join(output, screenshot), png);
@@ -399,7 +469,7 @@ export class ReplayImageObserver {
             after &&
             matchReplayImageRequest(
               after,
-              this.scope,
+              this.owner,
               [...this.requests.values()],
               this.networkOverflow
             );
@@ -408,7 +478,7 @@ export class ReplayImageObserver {
             snapshot.document !== after?.document ||
             !joinsDraw(draw, confirmed.draw) ||
             confirmed.request !== request ||
-            this.scope !== frame
+            this.owner !== owner
           ) {
             reason = 'public-image-compositor-identity-unverified';
           } else if (!composition.matches) {
@@ -425,7 +495,7 @@ export class ReplayImageObserver {
               body &&
               body.length > 0 &&
               body.length <= MAX_BODY_BYTES &&
-              this.scope === frame &&
+              this.owner === owner &&
               !this.networkOverflow
             ) {
               const omittedScreenshot = `live-${index}-public-image-canvas-omitted.png`;
@@ -434,6 +504,10 @@ export class ReplayImageObserver {
                 writeFile(join(output, omittedScreenshot), hidden),
                 writeFile(join(output, restoredScreenshot), restored),
               ]);
+              if (this.owner !== owner) {
+                reason = 'public-image-watch-scope-unverified';
+                break;
+              }
               return {
                 status: 'passed',
                 productVerdict: 'visible-public-image-observed',

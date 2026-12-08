@@ -42,21 +42,44 @@ export type ReplayImageSnapshot = {
 };
 
 type ProbeWindow = Window & {
-  __ytReplayImageEvidence?: () => ReplayImageSnapshot;
+  __ytReplayImageEvidence?: () => ReplayImageSnapshot | null;
   __ytStopReplayImageEvidence?: () => void;
 };
 
+/** Serialized alongside the probe so the client and page admit the same watch identity. */
+export function replayWatchId(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (
+      (url.origin !== 'https://www.youtube.com' && url.origin !== 'https://youtube.com') ||
+      url.pathname !== '/watch' ||
+      url.username ||
+      url.password
+    )
+      return null;
+    const ids = url.searchParams.getAll('v');
+    return ids.length === 1 ? ids[0] || null : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Serialized into the observed document. Keep all runtime dependencies inside this function. */
-export function installReplayImageProbe(isImageUrl: (url: string) => boolean): void {
+export function installReplayImageProbe(
+  expectedWatch: string,
+  watchId: (url: string) => string | null,
+  isImageUrl: (url: string) => boolean
+): void {
   const probe = window as ProbeWindow;
-  if (window !== window.top || location.pathname !== '/watch' || probe.__ytReplayImageEvidence)
-    return;
-  if (location.origin !== 'https://www.youtube.com' && location.origin !== 'https://youtube.com')
+  if (
+    window !== window.top ||
+    watchId(location.href) !== expectedWatch ||
+    probe.__ytReplayImageEvidence
+  )
     return;
 
   const canvasSelector = '#yt-live-chat-overlay canvas';
   const videoSelector = '#movie_player video';
-  const watchKey = () => new URL(location.href).searchParams.get('v') ?? '';
   const documentTime = performance.timeOrigin;
   const images = new WeakMap<HTMLImageElement, ImageGeneration>();
   const listeners = new WeakMap<HTMLImageElement, EventListener>();
@@ -73,13 +96,22 @@ export function installReplayImageProbe(isImageUrl: (url: string) => boolean): v
     context: CanvasRenderingContext2D;
     draw: Omit<ReplayImageDraw, 'viewport'>;
   } | null = null;
-  addEventListener(
-    'yt-navigate-start',
-    () => {
-      epoch++;
-    },
-    true
-  );
+  const stop = () => {
+    active = false;
+    latest = null;
+    generations.length = 0;
+    removeEventListener('yt-navigate-start', startNavigation, true);
+    removeEventListener('yt-navigate-finish', checkWatch, true);
+    removeEventListener('pagehide', stop, true);
+  };
+  const checkWatch = () => {
+    if (watchId(location.href) !== expectedWatch) stop();
+    return active;
+  };
+  const startNavigation = () => {
+    epoch++;
+    checkWatch();
+  };
 
   const owner = (element: Element) => {
     let identity = owners.get(element);
@@ -163,7 +195,7 @@ export function installReplayImageProbe(isImageUrl: (url: string) => boolean): v
         listeners.delete(this);
         images.delete(this);
         const requested = String(Reflect.apply(getSrc, this, []));
-        if (!isImageUrl(requested) || this.crossOrigin !== 'anonymous') return;
+        if (!isImageUrl(requested) || this.crossOrigin !== 'anonymous' || !checkWatch()) return;
         if (requested.length > 2048 || generations.length >= 128) {
           overflow++;
           return;
@@ -173,7 +205,7 @@ export function installReplayImageProbe(isImageUrl: (url: string) => boolean): v
           generation: (previous?.generation ?? 0) + 1,
           requested,
           start,
-          watch: watchKey(),
+          watch: expectedWatch,
           epoch,
         };
         const record: ImageGeneration = image;
@@ -349,7 +381,7 @@ export function installReplayImageProbe(isImageUrl: (url: string) => boolean): v
               derivedId: source.id,
               canvasId: owner(target),
               videoId: owner(video),
-              watch: watchKey(),
+              watch: expectedWatch,
               epoch,
               backing,
             };
@@ -371,12 +403,12 @@ export function installReplayImageProbe(isImageUrl: (url: string) => boolean): v
     }
   } as typeof nativeDraw;
 
-  probe.__ytStopReplayImageEvidence = () => {
-    active = false;
-    latest = null;
-    generations.length = 0;
-  };
+  addEventListener('yt-navigate-start', startNavigation, true);
+  addEventListener('yt-navigate-finish', checkWatch, true);
+  addEventListener('pagehide', stop, true);
+  probe.__ytStopReplayImageEvidence = stop;
   probe.__ytReplayImageEvidence = () => {
+    if (!active || !checkWatch()) return null;
     const canvas = document.querySelector<HTMLCanvasElement>(canvasSelector);
     const video = document.querySelector(videoSelector);
     let draw: ReplayImageDraw | null = null;
@@ -406,7 +438,7 @@ export function installReplayImageProbe(isImageUrl: (url: string) => boolean): v
     }
     return {
       document: documentTime,
-      watch: watchKey(),
+      watch: expectedWatch,
       epoch,
       canvasId: canvas ? owner(canvas) : null,
       videoId: video ? owner(video) : null,

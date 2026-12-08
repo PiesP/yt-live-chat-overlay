@@ -1789,7 +1789,7 @@ async function inspectLivePage(
   const observedAtMs = () => boundedObservationMs(performance.now() - observationStartedAt);
   const imageProbe = new PublicPageImageProbe(page);
   const replayImageObserver =
-    installation === 'userscript' ? new ReplayImageObserver(page) : undefined;
+    installation === 'userscript' ? new ReplayImageObserver(page, url) : undefined;
   if (installation === 'userscript') await imageProbe.installBeforeNavigation();
   const imageResponses: PublicImageResponse[] = [];
   page.on('response', (response) => {
@@ -1891,6 +1891,7 @@ async function inspectLivePage(
     observation.phase = 'navigation';
     await replayImageObserver?.installBeforeNavigation();
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await replayImageObserver?.bindInitialDocument();
     observation.finalUrl = page.url();
     observation.title = await page.title();
     const rejectConsent = page.getByRole('button', { name: 'Reject all', exact: true });
