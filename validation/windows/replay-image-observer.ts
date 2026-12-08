@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import type { CDPSession, Page } from '@playwright/test';
 
@@ -480,8 +481,9 @@ export class ReplayImageObserver {
               this.networkOverflow
             );
           if (
+            !after ||
             !confirmed?.draw ||
-            snapshot.document !== after?.document ||
+            snapshot.document !== after.document ||
             !joinsDraw(draw, confirmed.draw) ||
             confirmed.request !== request ||
             this.owner !== owner
@@ -490,20 +492,19 @@ export class ReplayImageObserver {
           } else if (!composition.matches) {
             reason = 'public-image-compositor-pixel-unverified';
           } else {
+            const matchedRequest = structuredClone(request);
             const responseBody = await client
-              .send('Network.getResponseBody', { requestId: request.id })
+              .send('Network.getResponseBody', { requestId: matchedRequest.id })
               .catch(() => null);
             const body =
               responseBody && responseBody.body.length <= (4 * MAX_BODY_BYTES) / 3 + 4
                 ? Buffer.from(responseBody.body, responseBody.base64Encoded ? 'base64' : 'utf8')
                 : null;
-            if (
-              body &&
-              body.length > 0 &&
-              body.length <= MAX_BODY_BYTES &&
-              this.owner === owner &&
-              !this.networkOverflow
-            ) {
+            if (this.owner !== owner) {
+              reason = 'public-image-watch-scope-unverified';
+              break;
+            }
+            if (body && body.length > 0 && body.length <= MAX_BODY_BYTES) {
               const omittedScreenshot = `live-${index}-public-image-canvas-omitted.png`;
               const restoredScreenshot = `live-${index}-public-image-canvas-restored.png`;
               await Promise.all([
@@ -512,6 +513,22 @@ export class ReplayImageObserver {
               ]);
               if (this.owner !== owner) {
                 reason = 'public-image-watch-scope-unverified';
+                break;
+              }
+              // CDP can report a peer or revise the selected request during the awaited reads.
+              const finalMatch = matchReplayImageRequest(
+                after,
+                owner,
+                [...this.requests.values()],
+                this.networkOverflow
+              );
+              if (
+                finalMatch.request !== request ||
+                finalMatch.status !== status ||
+                !isDeepStrictEqual(finalMatch.request, matchedRequest)
+              ) {
+                reason = finalMatch.reason ?? 'public-image-response-provenance-unverified';
+                compositorReason = reason;
                 break;
               }
               return {
@@ -542,15 +559,16 @@ export class ReplayImageObserver {
                 derivedId: draw.derivedId,
                 drawIds: [draw.id, confirmed.draw.id],
                 sourceSha256: sha(draw.image.requested),
-                finalSourceSha256: sha(request.final),
-                requestIdSha256: sha(request.id),
-                frameIdSha256: sha(request.frame),
-                loaderIdSha256: sha(request.loader),
+                finalSourceSha256: sha(matchedRequest.final),
+                requestIdSha256: sha(matchedRequest.id),
+                frameIdSha256: sha(matchedRequest.frame),
+                loaderIdSha256: sha(matchedRequest.loader),
                 responseBodySha256: sha(body),
                 responseStatus: status,
-                responseContentType: request.response?.mime,
-                cacheProvenance: status === 304 ? 'revalidated' : (request.cache ?? 'not-observed'),
-                redirects: request.hops.map(({ from, to, status }) => ({
+                responseContentType: matchedRequest.response?.mime,
+                cacheProvenance:
+                  status === 304 ? 'revalidated' : (matchedRequest.cache ?? 'not-observed'),
+                redirects: matchedRequest.hops.map(({ from, to, status }) => ({
                   fromSha256: sha(from),
                   toSha256: sha(to),
                   status,
