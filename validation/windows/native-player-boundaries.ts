@@ -857,13 +857,11 @@ export async function runNativePlayerBoundaries({
       fixture.headChunks = head;
       const ranges = fixture.first.buffered;
       fixture.headBufferedEnd = ranges.length ? ranges.end(ranges.length - 1) : null;
-      if (
-        !(
-          fixture.headBufferedEnd !== null &&
-          fixture.headBufferedEnd > 0.2 &&
-          head < fixture.chunks.length
-        )
-      )
+      if (!(
+        fixture.headBufferedEnd !== null &&
+        fixture.headBufferedEnd > 0.2 &&
+        head < fixture.chunks.length
+      ))
         throw new Error('Initial native segment or withheld recovery bytes are unavailable');
     }, BYTE_LIMIT);
     await setPhase(page, 'buffer-starvation');
