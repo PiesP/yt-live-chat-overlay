@@ -52,6 +52,7 @@ import {
   readPublicCanvasFrame,
   readPublicOverlayPauseState,
   readPublicPageBrowserState,
+  readPublicSettingsState,
   readSurvivingPublicImageDraws,
   redactDiagnosticText,
   selectPublicSeekTarget,
@@ -227,7 +228,7 @@ type WorkflowStep = {
 };
 
 /** Start the native public video and retain the observed state, not just the play request. */
-export async function preparePublicVideoPlayback(page: Page): Promise<WorkflowStep> {
+export async function preparePublicVideoPlayback(page: Page) {
   return page
     .locator('video')
     .first()
@@ -277,6 +278,7 @@ export async function preparePublicVideoPlayback(page: Page): Promise<WorkflowSt
         readyState,
         errorCode,
         currentTime: video.currentTime,
+        documentTimeOrigin: performance.timeOrigin,
       };
     });
 }
@@ -1312,18 +1314,31 @@ export class PublicPageImageProbe {
 }
 
 /** Open the player-hover settings control through its keyboard-accessible path. */
-export async function openPublicSettingsDialog(page: Page): Promise<Locator> {
+export async function openPublicSettingsDialog(
+  page: Page,
+  mark?: (step: string) => void
+): Promise<Locator> {
   const button = page.locator('#yt-chat-overlay-settings-button');
+  mark?.('wait-for-opener');
   await button.waitFor({ state: 'visible', timeout: 20_000 });
+  mark?.('focus-opener');
   await button.focus();
+  mark?.('activate-opener');
   await page.keyboard.press('Enter');
   const modal = page.locator('#yt-chat-overlay-settings-backdrop');
+  mark?.('wait-for-modal');
   await modal.waitFor({ state: 'visible' });
   return modal;
 }
 
-export async function closePublicSettingsDialog(page: Page, modal: Locator): Promise<void> {
+export async function closePublicSettingsDialog(
+  page: Page,
+  modal: Locator,
+  mark?: (step: string) => void
+): Promise<void> {
+  mark?.('dismiss-modal');
   await page.keyboard.press('Escape');
+  mark?.('wait-for-modal-dismissal');
   await modal.waitFor({ state: 'hidden' });
 }
 
@@ -1818,6 +1833,11 @@ async function inspectLivePage(
     }
   });
   const observation: LiveObservation = { url, status: 'not-run', mocked: false };
+  const settingsSteps: { step: string; atMs: number }[] = [];
+  let settingsTimeOrigin: number | undefined;
+  const markSettings = (step: string) => {
+    settingsSteps.push({ step, atMs: observedAtMs() });
+  };
   if (installation === 'userscript') observation.expectedUserscriptVersion = userscriptVersion;
   let activeNavigation = 'initial-watch';
   const finishResourceCapture = extensionResources
@@ -1871,14 +1891,21 @@ async function inspectLivePage(
     if (await rejectConsent.isVisible().catch(() => false)) await rejectConsent.click();
     observation.phase = 'player';
     await page.locator('#movie_player').waitFor({ state: 'visible', timeout: 20_000 });
-    observation.video = await preparePublicVideoPlayback(page);
+    const video = await preparePublicVideoPlayback(page);
+    observation.video = video;
     if (observation.video.status !== 'passed') {
       observation.status = 'unverified';
       observation.reason = `player-${observation.video.reason ?? 'playback-not-ready'}`;
       return observation;
     }
     observation.phase = 'settings';
+    settingsTimeOrigin = video.documentTimeOrigin;
+    observation.settingsDiagnostic = {
+      documentTimeOrigin: settingsTimeOrigin,
+      steps: settingsSteps,
+    };
     if (opacitySelected) {
+      markSettings('read-original-opacity-settings');
       originalOpacitySettings = await page.evaluate(() => {
         const app = window.__ytChatOverlay;
         if (!app) throw new Error('Public opacity settings owner is unavailable');
@@ -1886,27 +1913,35 @@ async function inspectLivePage(
       });
       opacityTimeOrigin = await page.evaluate(() => performance.timeOrigin);
     }
-    const modal = await openPublicSettingsDialog(page);
+    const modal = await openPublicSettingsDialog(page, markSettings);
+    markSettings('read-font-size');
     const fontSize = modal.locator('input[name="fontSize"]');
     observation.fontSize = Number(await fontSize.inputValue());
     if (opacitySelected) {
+      markSettings('check-opacity-preview');
       await modal.locator('#tab-colors').click();
       await modal.locator('input[name="outline-enabled"]').check();
       await modal.locator('input[name="outline-opacity"]').fill('20');
       await page.waitForFunction(
         () => window.__ytChatOverlay?.getSettings().outline.opacity === 0.2
       );
-      await closePublicSettingsDialog(page, modal);
-      await openPublicSettingsDialog(page);
+      await closePublicSettingsDialog(page, modal, markSettings);
+      await openPublicSettingsDialog(page, markSettings);
       await modal.locator('#tab-colors').click();
       opacityReopened = await modal.locator('input[name="outline-opacity"]').inputValue();
       assert.equal(opacityReopened, '20');
     }
+    markSettings('select-advanced-tab');
     await modal.locator('#tab-advanced').click();
     const debugOverlay = modal.locator('input[name="showDebugOverlay"]');
+    markSettings('read-debug-setting');
     originalShowDebugOverlay = await debugOverlay.isChecked();
-    if (!originalShowDebugOverlay) await debugOverlay.check();
-    await closePublicSettingsDialog(page, modal);
+    if (!originalShowDebugOverlay) {
+      markSettings('enable-debug-setting');
+      await debugOverlay.check();
+    }
+    await closePublicSettingsDialog(page, modal, markSettings);
+    markSettings('complete');
     observation.phase = 'chat-messages';
     await page.waitForFunction(
       () => document.querySelectorAll('.yt-live-chat-overlay-live-region > p').length > 0,
@@ -2205,6 +2240,21 @@ async function inspectLivePage(
     observation.phase = 'complete';
   } catch (error) {
     observation.status = 'unverified';
+    if (observation.phase === 'settings') {
+      const failureAtMs = observedAtMs();
+      const current = deadlineReached
+        ? null
+        : await page.evaluate(readPublicSettingsState).catch(() => null);
+      observation.settingsDiagnostic = {
+        documentTimeOrigin: settingsTimeOrigin,
+        steps: settingsSteps,
+        failureAtMs,
+        failedStep: settingsSteps.at(-1)?.step ?? null,
+        errorType: error instanceof Error ? error.name : 'Error',
+        sameDocument: current !== null && current.timeOrigin === settingsTimeOrigin,
+        current,
+      };
+    }
     observation.provider = await readPublicPageState(page);
     observation.reason = deadlineReached
       ? 'live-url-deadline'

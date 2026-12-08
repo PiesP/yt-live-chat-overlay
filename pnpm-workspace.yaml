@@ -7,13 +7,6 @@ pmOnFail: ignore
 # Keep paired tooling and plugin peer requirements compatible during installs.
 strictPeerDependencies: true
 
-# The exact managed alias bundles Vite 8.3.7, within these callers' peer ranges.
-# Recheck callers, alias and bundled Vite together on each toolchain update.
-peerDependencyRules:
-  allowedVersions:
-    '@vitest/mocker@5.1.0>vite': 1.6.0
-    'vitest@5.1.0>vite': 1.6.0
-    'vite-plugin-monkey@8.1.1>vite': 1.6.0
 
 # Enforce a 24-hour supply-chain observation window, including registries that
 # omit publication timestamps.
@@ -23,17 +16,17 @@ trustPolicy: no-downgrade
 # Old transitive releases predate widespread provenance; scrutinize recent ones.
 trustPolicyIgnoreAfter: 525600
 catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@1.6.0
-  vitest: 5.1.0
-  vite-plus: 1.6.0
-  '@vitest/coverage-v8': 5.1.0
-  '@vitest/browser-playwright': 5.1.0
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.0
+  vitest: 5.1.2
+  vite-plus: 1.9.0
+  '@vitest/coverage-v8': 5.1.2
+  '@vitest/browser-playwright': 5.1.2
 overrides:
   # Only native Firefox BiDi is used; the patched barrel defers the unused CDP mapper.
-  'puppeteer-core@25.18.1>chromium-bidi': '-'
+  'puppeteer-core@25.19.0>chromium-bidi': '-'
   # postcss-url only uses minimatch.filter; qualify this major on its real CSS path.
-  'postcss-url@10.1.4>minimatch': 11.0.9
+  'postcss-url@10.1.4>minimatch': 11.0.10
   vite@*: 'catalog:'
   vitest@*: 'catalog:'
 patchedDependencies:
-  puppeteer-core@25.18.1: patches/puppeteer-core@25.18.1.patch
+  puppeteer-core@25.19.0: patches/puppeteer-core@25.19.0.patch

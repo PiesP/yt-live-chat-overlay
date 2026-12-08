@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 const root = resolve(import.meta.dirname, '../../..');
-const reviewedConsumerSha = '428ab89cf4467fdfd74c52118fb7de1ca8d9546c';
+const reviewedConsumerSha = '65d88aa1d7ea98ede122845343549e3b5a9d8d43';
 const reviewedProviderSha = '4a5b22d012896fda0541b54104288da8d4a1bd75';
 const action = `uses: PiesP/browser-core/automation/actions/prepare-scanner-pins@${reviewedProviderSha}`;
 const read = (path: string): string => readFileSync(resolve(root, path), 'utf8');
@@ -23,7 +23,7 @@ function stepSection(job: string, name: string): string {
 describe('reviewed scanner helper boundary', () => {
   it('retains consumer-owned scanner metadata byte-for-byte', () => {
     expect(createHash('sha256').update(read('scripts/ci/pinned-tools.json')).digest('hex')).toBe(
-      '35670310e3ed1487ec2a9c680653b764a5e4de7782333e81a5a88b2640f5f3f1'
+      '5931f303bf1ef63129d10b0d1f0c24d7f2299218010697b9fdf55b762af40cba'
     );
     const pins = JSON.parse(read('scripts/ci/pinned-tools.json')) as Record<string, unknown>;
     expect(Object.keys(pins).sort()).toEqual(['osv', 'semgrep']);

@@ -441,15 +441,9 @@ export class RenderWorkerManager {
       // Resolve worker URL via platform-specific factory
       const workerUrl = overrideWorkerUrl ?? createWorkerUrl();
 
-      // ── Create Worker BEFORE touching the canvas ─────────────────
-      // If Worker creation fails (CSP, network, etc.), the canvas must
-      // stay unmodified so the main-thread fallback can acquire a 2D
-      // context on the original canvas element.
-      //
-      // In MAIN-world content scripts, the page's CSP (not the extension's)
-      // governs Worker creation. If YouTube's CSP blocks the worker URL
-      // (e.g. missing worker-src directive), the constructor throws a
-      // SecurityError. We catch this and fall back to main-thread rendering.
+      // Construct before transfer so a synchronous failure leaves the original
+      // canvas available to Main. A SecurityError alone cannot identify the
+      // rejecting policy. Startup can also fail after construction.
       try {
         worker = new Worker(workerUrl, { type: 'module' });
       } catch (workerError: unknown) {
@@ -471,7 +465,7 @@ export class RenderWorkerManager {
       if (worker === null) throw new Error('Worker creation returned no instance');
       const w = worker;
 
-      // ── Worker ready — now transfer the canvas ───────────────────
+      // Construction succeeded. The worker acknowledges readiness after init.
       // Apply DPR to canvas backing store BEFORE transferring to offscreen,
       // so the worker's OffscreenCanvas renders at native device resolution
       // instead of being browser-upscaled from CSS-pixel resolution.
