@@ -450,10 +450,10 @@ export class RenderWorkerManager {
         const isSecurityError =
           workerError instanceof DOMException && workerError.name === 'SecurityError';
         if (isSecurityError) {
-          log.info(
-            'Worker creation blocked by page CSP — falling back to main-thread renderer.' +
-              ' This can happen if the page CSP has a restrictive worker-src directive.'
-          );
+          log.info('renderer.worker.creation-denied', {
+            reason: workerError.name,
+            fallback: 'main',
+          });
         } else {
           log.debug('renderer.worker.creation-failed', {
             error: String(workerError),
