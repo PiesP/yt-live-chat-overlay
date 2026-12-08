@@ -206,8 +206,9 @@ describe('Replay image generation and request ownership', () => {
 describe('Replay image observation lifetime', () => {
   const watchA = 'https://www.youtube.com/watch?v=watch1';
   const watchB = 'https://www.youtube.com/watch?v=watch2';
+  const consent = 'https://consent.youtube.com/';
 
-  async function bindDocument() {
+  async function bindDocument(landedUrl = watchA, interstitialUrl?: string) {
     const client = Object.assign(new EventEmitter(), {
       send: vi.fn(async () => ({ identifier: 'init-script' })),
       detach: vi.fn(async () => {}),
@@ -217,24 +218,55 @@ describe('Replay image observation lifetime', () => {
       if (fn === stopReplayImageProbe) return undefined;
       return 1000;
     });
+    let currentUrl = 'about:blank';
     const browserPage = {
       context: () => ({ newCDPSession: async () => client }),
       evaluate,
-      url: () => watchA,
+      url: () => currentUrl,
     } as unknown as Page;
     const observer = new ReplayImageObserver(browserPage, watchA);
     await observer.installBeforeNavigation();
     const commit = (url: string, loaderId = frame.loader) => {
+      currentUrl = url;
       client.emit('Page.frameNavigated', { frame: { id: frame.frame, loaderId, url } });
     };
     const history = (url: string, frameId = frame.frame) => {
+      if (frameId === frame.frame) currentUrl = url;
       client.emit('Page.navigatedWithinDocument', { frameId, url, navigationType: 'historyApi' });
     };
     commit('about:blank', 'initial-blank');
-    commit(watchA);
+    if (interstitialUrl) commit(interstitialUrl, 'interstitial-document');
+    commit(landedUrl);
     await observer.bindInitialDocument();
     return { client, observer, commit, history, evaluate };
   }
+
+  it('binds the requested watch after a consent document with its own loader', async () => {
+    const { observer, evaluate } = await bindDocument(watchA, consent);
+    await expect(observer.observe('.', 1)).resolves.toMatchObject({
+      reason: 'public-image-causal-probe-unavailable',
+    });
+    expect(evaluate).toHaveBeenCalledWith(readReplayImageProbe);
+    expect(evaluate).not.toHaveBeenCalledWith(stopReplayImageProbe);
+  });
+
+  it('refuses a different watch after consent and cannot bind a later visit', async () => {
+    const { observer, evaluate, commit } = await bindDocument(watchB, consent);
+    commit(watchA, 'late-requested-watch');
+    await observer.bindInitialDocument();
+    await expect(observer.observe('.', 1)).resolves.toMatchObject({
+      reason: 'public-image-watch-scope-unverified',
+    });
+    expect(evaluate).not.toHaveBeenCalledWith(readReplayImageProbe);
+  });
+
+  it('rejects a wrong first watch even if the requested watch commits before binding', async () => {
+    const { observer, evaluate } = await bindDocument(watchA, watchB);
+    await expect(observer.observe('.', 1)).resolves.toMatchObject({
+      reason: 'public-image-watch-scope-unverified',
+    });
+    expect(evaluate).not.toHaveBeenCalledWith(readReplayImageProbe);
+  });
 
   it('keeps the first document across ancillary URL changes and ignores child-frame history', async () => {
     const { client, observer, history, evaluate } = await bindDocument();

@@ -201,11 +201,17 @@ export class ReplayImageObserver {
       const client = this.client;
       client.on('Page.frameNavigated', ({ frame }) => {
         if (frame.parentId !== undefined || this.expired) return;
-        const matches = replayWatchId(frame.url) === watch;
+        const committedWatch = replayWatchId(frame.url);
         if (this.scope) {
-          if (!matches || frame.id !== this.scope.frame || frame.loaderId !== this.scope.loader)
+          if (
+            committedWatch !== watch ||
+            frame.id !== this.scope.frame ||
+            frame.loaderId !== this.scope.loader
+          )
             this.expireScope();
-        } else if (matches && frame.id && frame.loaderId) {
+        } else if (committedWatch !== null && committedWatch !== watch) {
+          this.expireScope();
+        } else if (committedWatch === watch && frame.id && frame.loaderId) {
           this.scope = { frame: frame.id, loader: frame.loaderId };
         }
       });

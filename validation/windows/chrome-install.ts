@@ -1891,13 +1891,14 @@ async function inspectLivePage(
     observation.phase = 'navigation';
     await replayImageObserver?.installBeforeNavigation();
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    await replayImageObserver?.bindInitialDocument();
     observation.finalUrl = page.url();
     observation.title = await page.title();
     const rejectConsent = page.getByRole('button', { name: 'Reject all', exact: true });
     if (await rejectConsent.isVisible().catch(() => false)) await rejectConsent.click();
     observation.phase = 'player';
     await page.locator('#movie_player').waitFor({ state: 'visible', timeout: 20_000 });
+    // The initial navigation can stop at consent before the requested watch commits.
+    await replayImageObserver?.bindInitialDocument();
     const video = await preparePublicVideoPlayback(page);
     observation.video = video;
     if (observation.video.status !== 'passed') {
