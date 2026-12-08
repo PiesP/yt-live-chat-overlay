@@ -23,13 +23,13 @@ in the page's origin. Messages crossing the boundary are origin- and
 shape-validated and carry a per-injection nonce; extension APIs remain in the
 isolated or background context.
 
-| Capability | Userscript | Chromium extension | Firefox extension |
-| --- | --- | --- | --- |
-| Storage | Userscript manager `GM_*` storage | Extension local storage | Extension local storage |
-| Cross-tab sync | Userscript value-change listener | Extension storage events | Extension storage events |
-| Menu | Userscript menu command | Context menu | Context menu |
-| Worker URL | Main fallback when the IIFE has no module base URL | Page-origin Blob | Page-origin Blob |
-| Translation | Built-in API when available | Built-in API when available | Built-in API when available |
+| Capability     | Userscript                                         | Chromium extension          | Firefox extension           |
+| -------------- | -------------------------------------------------- | --------------------------- | --------------------------- |
+| Storage        | Userscript manager `GM_*` storage                  | Extension local storage     | Extension local storage     |
+| Cross-tab sync | Userscript value-change listener                   | Extension storage events    | Extension storage events    |
+| Menu           | Userscript menu command                            | Context menu                | Context menu                |
+| Worker URL     | Main fallback when the IIFE has no module base URL | Page-origin Blob            | Page-origin Blob            |
+| Translation    | Built-in API when available                        | Built-in API when available | Built-in API when available |
 
 ## Build
 

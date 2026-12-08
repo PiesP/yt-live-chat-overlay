@@ -9,7 +9,7 @@ const root = resolve(import.meta.dirname, '../../..');
 const vp = resolve(root, 'node_modules/.bin/vp');
 
 function lintSource() {
-  return spawnSync(vp, ['lint', '--deny-warnings', 'src'], {
+  return spawnSync(vp, ['lint', '--deny-warnings', '--format=json', 'src'], {
     cwd: root,
     encoding: 'utf8',
   });
@@ -52,11 +52,13 @@ describe('Vite+ source cycle policy', () => {
       const rejected = lintSource();
       const diagnostics = rejected.stdout + rejected.stderr;
       expect(rejected.status, diagnostics).toBe(1);
+      const report: { diagnostics: { filename: string; code: string }[] } = JSON.parse(
+        rejected.stdout
+      );
       for (const file of fixtures) {
-        const diagnostic = diagnostics
-          .split('\n')
-          .find((line) => line.includes(relative(root, file)));
-        expect(diagnostic, file).toContain('import(no-cycle)');
+        expect(report.diagnostics).toContainEqual(
+          expect.objectContaining({ filename: relative(root, file), code: 'import(no-cycle)' })
+        );
       }
 
       writeFileSync(rootB, 'export const b = 1;\n');
