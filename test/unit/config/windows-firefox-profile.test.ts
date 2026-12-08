@@ -398,6 +398,7 @@ function createSession(
     seekRangeUnavailable?: boolean;
     secondChatMode?: 'live' | 'replay' | 'unknown';
     settingsPersisted?: boolean;
+    failPublicSettingsRead?: boolean;
     translatorSupported?: boolean;
     misleadingTranslatorState?: boolean;
     originalCommentLost?: boolean;
@@ -419,6 +420,7 @@ function createSession(
   let evaluateIndex = 0;
   let publicPage = -1;
   let contentReads = 0;
+  let settingsRetried = false;
   const appendPublicPolicy = () => {
     if (!options.publicPolicyFallback || publicPage < 0) return;
     pageLogs.push({
@@ -476,6 +478,21 @@ function createSession(
     evaluateJson: vi.fn(async (expression: string) => {
       if (publicPage >= 0) calls.push('evaluate-public');
       new Script(expression);
+      if (expression.includes('function installPublicSettingsRelayTrace')) return true;
+      if (expression === 'window.__ytAcceptanceSettingsRelayTrace?.() ?? null') {
+        return {
+          timeOrigin: 12_000 + publicPage,
+          events: [{ requestId: 730002, method: 'get', kind: 'request', atMs: 10 }],
+          omitted: 0,
+        };
+      }
+      if (expression.includes('function readPublicSettingsState')) {
+        return { timeOrigin: 12_000 + publicPage, retryAvailable: !settingsRetried };
+      }
+      if (expression.includes("return 'retry-unavailable';")) {
+        settingsRetried = true;
+        return 'clicked';
+      }
       if (expression.includes('const responseIdentityMatched =')) {
         if (options.adAdmissionTimeout) {
           throw new FirefoxBidiCommandTimeout('script.evaluate', 99, 20_000);
@@ -539,6 +556,7 @@ function createSession(
             settingsButtonCount: 1,
             workerBridgeReady: true,
             workerReady: true,
+            timeOrigin: 12_000 + publicPage,
           }
         );
       if (expression.includes('const before = input.value;'))
@@ -661,9 +679,19 @@ function createSession(
     uninstallExtension: vi.fn(async () => {
       calls.push('uninstall');
     }),
-    waitFor: vi.fn(async (expression: string, description?: string) => {
+    waitFor: vi.fn(async (expression: string, description?: string, _timeoutMs?: number) => {
       new Script(expression);
       calls.push('wait');
+      if (
+        options.failPublicSettingsRead &&
+        publicPage === 1 &&
+        !settingsRetried &&
+        description === 'the public UI font size to persist in extension storage'
+      ) {
+        throw new Error(
+          'Timed out waiting for the public UI font size to persist in extension storage'
+        );
+      }
       if (
         options.postReloadPlaybackUnavailable &&
         description === 'public video playback after settings reload'
@@ -964,6 +992,84 @@ describe('Windows Firefox installation profile', () => {
     });
     expect(endpoint).toBe('ws://127.0.0.1:50947/session');
     expect(ownership).toMatchObject({ browserPid: 21, expectedProcesses: [browser] });
+  });
+
+  it.each([
+    [0, 12_000],
+    [29_250, 750],
+    [30_000, 0],
+  ])(
+    'bounds a listener query when metadata arrives after %d ms',
+    async (metadataDelay, expectedBudget) => {
+      vi.useFakeTimers();
+      try {
+        const child = Object.assign(new EventEmitter(), { pid: 10, exitCode: 0, signalCode: null });
+        const ownership = {
+          executablePath: 'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
+          profileDir: 'C:\\task\\.firefox-install-profile-test',
+          spawnedAt: Date.now(),
+        };
+        const inspect = vi.fn(async () => ({ processes: [], listenerPids: [] }));
+        const pending = waitForWindowsEndpoint(child, ownership, {
+          readEndpoint: vi
+            .fn()
+            .mockResolvedValue(null)
+            .mockImplementationOnce(async () => {
+              await new Promise<void>((resolve) => setTimeout(resolve, metadataDelay));
+              return { host: '127.0.0.1', port: 50947 };
+            }),
+          inspect,
+        });
+        const rejected = expect(pending).rejects.toThrow(
+          'Timed out waiting for a verified task-owned Firefox BiDi endpoint'
+        );
+        await vi.advanceTimersByTimeAsync(30_100);
+        await rejected;
+        if (expectedBudget > 0) {
+          expect(inspect).toHaveBeenCalledOnce();
+          expect(inspect).toHaveBeenCalledWith(50947, '127.0.0.1', expectedBudget);
+        } else {
+          expect(inspect).not.toHaveBeenCalled();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('rejects a matching listener returned after the startup deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const child = Object.assign(new EventEmitter(), { pid: 10, exitCode: 0, signalCode: null });
+      const ownership = {
+        executablePath: 'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
+        profileDir: 'C:\\task\\.firefox-install-profile-test',
+        spawnedAt: Date.now(),
+      };
+      const browser = {
+        pid: 21,
+        parentPid: 10,
+        createdUtc: new Date(ownership.spawnedAt + 10).toISOString(),
+        startTicks: '133000000000000000',
+        executablePath: ownership.executablePath,
+        commandLine: `"${ownership.executablePath}" --profile "${ownership.profileDir}"`,
+      };
+      const pending = waitForWindowsEndpoint(child, ownership, {
+        readEndpoint: async () => ({ host: '127.0.0.1', port: 50947 }),
+        inspect: async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 30_001));
+          return { processes: [browser], listenerPids: [browser.pid] };
+        },
+      });
+      const rejected = expect(pending).rejects.toThrow(
+        'Timed out waiting for a verified task-owned Firefox BiDi endpoint'
+      );
+      await vi.advanceTimersByTimeAsync(30_001);
+      await rejected;
+      expect(ownership).not.toHaveProperty('browserPid');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([false, true])(
@@ -1499,7 +1605,8 @@ describe('Windows Firefox installation profile', () => {
     expect(partialRangeSeek).toMatchObject({ status: 'passed', target: 33, afterTime: 33 });
     expect(session.waitFor).toHaveBeenCalledWith(
       expect.stringContaining('730002'),
-      'the public UI font size to persist in extension storage'
+      'the public UI font size to persist in extension storage',
+      undefined
     );
     expect(session.command).toHaveBeenCalledWith('input.performActions', {
       context: 'owned-context',
@@ -1677,6 +1784,101 @@ describe('Windows Firefox installation profile', () => {
           },
         },
       },
+    ]);
+  });
+
+  it('retains bounded Windows process query diagnostics in the installation receipt', async () => {
+    const { output, root } = await createBundle();
+    const stdout = 'private process inventory';
+    const stderr =
+      'private staging path\nFullyQualifiedErrorId : CimJob_Broken,Get-NetTCPConnection';
+    const subprocessFailure = Object.assign(new Error('private command text'), {
+      code: 1,
+      signal: null,
+      killed: false,
+      stdout,
+      stderr,
+    });
+    const queryFailure = new firefoxBidiModule.WindowsFirefoxProcessQueryError(
+      subprocessFailure,
+      1240.5,
+      true,
+      12000
+    );
+    await expect(
+      runFirefoxInstallation(
+        { executablePath: '/test/firefox.exe', output, root },
+        {
+          launch: async () => {
+            throw new Error('Firefox startup failed', { cause: queryFailure });
+          },
+        }
+      )
+    ).rejects.toThrow('Firefox startup failed');
+
+    const result = await readFile(join(output, 'firefox-installation-result.json'), 'utf8');
+    expect(JSON.parse(result)).toMatchObject({
+      status: 'failed',
+      errors: [
+        {
+          cause: {
+            name: 'WindowsFirefoxProcessQueryError',
+            windowsProcessQuery: {
+              scope: 'processes-and-listener',
+              timeoutMs: 12000,
+              elapsedMs: 1241,
+              code: 1,
+              signal: null,
+              killed: false,
+              stdoutChars: stdout.length,
+              stderrChars: stderr.length,
+              powershellErrorId: 'CimJob_Broken',
+            },
+          },
+        },
+      ],
+    });
+    expect(result).not.toContain('private');
+  });
+
+  it('preserves a killed ownership query alongside a separate cleanup failure', async () => {
+    const { output, root } = await createBundle();
+    const queryFailure = new firefoxBidiModule.WindowsFirefoxProcessQueryError(
+      Object.assign(new Error('private command text'), { killed: true, signal: 'SIGTERM' }),
+      5030,
+      false,
+      5000
+    );
+    const failure = new AggregateError(
+      [queryFailure, new Error('Firefox cleanup failed')],
+      'Firefox startup and cleanup failed'
+    );
+    await expect(
+      runFirefoxInstallation(
+        { executablePath: '/test/firefox.exe', output, root },
+        { launch: () => Promise.reject(failure) }
+      )
+    ).rejects.toBe(failure);
+    const receipt = JSON.parse(
+      await readFile(join(output, 'firefox-installation-result.json'), 'utf8')
+    );
+    expect(receipt.errors[0].errors).toEqual([
+      {
+        name: 'WindowsFirefoxProcessQueryError',
+        message: 'Windows Firefox process ownership query failed',
+        windowsProcessQuery: {
+          scope: 'processes',
+          timeoutMs: 5000,
+          elapsedMs: 5030,
+          code: null,
+          signal: 'SIGTERM',
+          killed: true,
+          stdoutChars: 0,
+          stderrChars: 0,
+          powershellErrorId: null,
+        },
+      },
+      { name: 'Error', message: 'Firefox cleanup failed' },
     ]);
   });
 
@@ -1899,6 +2101,52 @@ describe('Windows Firefox installation profile', () => {
     expect(result.checks.liveRenderingPassed).toBeNull();
     expect(result.checks.liveWorkflowCoverage).toBeNull();
     expect(result.observations.live).toEqual([]);
+  });
+
+  it('preserves the settings timeout before a separate successful retry readback', async () => {
+    const { output, root } = await createBundle();
+    const { session } = createSession({ failPublicSettingsRead: true });
+    await expect(
+      runFirefoxInstallation(
+        {
+          executablePath: '/test/firefox.exe',
+          liveUrls: [
+            'https://www.youtube.com/watch?v=public-live',
+            'https://www.youtube.com/watch?v=public-replay',
+          ],
+          output,
+          root,
+        },
+        { launch: async () => session }
+      )
+    ).rejects.toThrow('public YouTube page did not prove installed rendering');
+    const originalFailure = 'firefox-live-02-before-settings-retry.json';
+    const original = JSON.parse(await readFile(join(output, originalFailure), 'utf8'));
+    expect(original).toMatchObject({
+      status: 'unverified',
+      failureCategory: 'settings-timeout',
+      workflow: {
+        settings: {
+          failedStep: 'read-settings-relay',
+          sameDocument: true,
+          storageRelay: { events: [{ requestId: 730002, kind: 'request' }] },
+        },
+      },
+    });
+    expect(original.settingsRetry).toBeUndefined();
+    const receipt = JSON.parse(
+      await readFile(join(output, 'firefox-installation-result.json'), 'utf8')
+    );
+    expect(receipt.checks.liveRenderingPassed).toBe(false);
+    expect(receipt.observations.live[1]).toMatchObject({
+      status: 'unverified',
+      settingsRetry: {
+        status: 'observed',
+        originalFailure,
+        sameDocument: true,
+        readback: 'matched',
+      },
+    });
   });
 
   it('does not wait for post-reload chat when public video playback remains unobserved', async () => {

@@ -897,6 +897,35 @@ describe('Windows placement timing probe', () => {
     ).not.toThrow();
     expect(instrumentCardPlanCalls(minified.replace('e.showAuthor', 'e.showName'))).toBeNull();
     expect(workerProbeSuffix(minified, undefined, true)).toBeNull();
+    const currentMinified = minified
+      .replace('p=`0px`)', 'p=`0px`,m)')
+      .replace(
+        'D=Yt(e,t,E,D,v,w?0:0);',
+        'if(i&&t.author){let T=Math.round(P*.85);O=Yt(e,t,D,O,y,T?0:0)}'
+      );
+    const currentWorker = instrumentCardPlanCalls(currentMinified)!;
+    expect(workerProbeSuffix(currentWorker, undefined, true)).toContain('wrapRegularMessage(Xt)');
+    expect(workerProbeSuffix(currentWorker, undefined, true)).toContain('wrapAuthorSection(Yt)');
+    expect(
+      workerProbeSuffix(currentWorker.replace('O=Yt(e,t,D,O', 'Q=Yt(e,t,D,O'), undefined, true)
+    ).toBeNull();
+    const ambiguousWorker = currentWorker.replace(
+      'return t.content.length>0',
+      'if(i&&t.author){let T=Math.round(P*.85);O=Zt(e,t,D,O,y,T?0:0)}return t.content.length>0'
+    );
+    expect(workerProbeSuffix(ambiguousWorker, undefined, true)).toBeNull();
+    const authorBranch = 'if(i&&t.author){let T=Math.round(P*.85);O=Yt(e,t,D,O,y,T?0:0)}';
+    const unrelatedAuthor = currentWorker
+      .replace(authorBranch, '')
+      .replace('function paint()', 'function unrelated(){' + authorBranch + '}function paint()');
+    expect(workerProbeSuffix(unrelatedAuthor, undefined, true)).toBeNull();
+    const unrelatedContent = currentWorker
+      .replace('return t.content.length>0', 'return false')
+      .replace(
+        'function paint()',
+        'function unrelated(){return t.content.length>0}function paint()'
+      );
+    expect(workerProbeSuffix(unrelatedContent, undefined, true)).toBeNull();
     let blobParts: unknown[] = [];
     class FakeBlob {
       constructor(parts: unknown[]) {

@@ -180,7 +180,7 @@ Failed, non-cancelled E2E jobs upload `test-results/` and `playwright-report/`
 through the existing diagnostics artifact with seven-day retention. Open the
 failed attempt's trace from that report; a retry is separate evidence.
 
-The native Firefox fixture uses the public `puppeteer-core` 25.18.1 API with a
+The native Firefox fixture uses the public `puppeteer-core` 25.19.0 API with a
 version-pinned pnpm patch. The patch defers loading the unused BiDi-over-CDP
 mapper. Its scoped override excludes `chromium-bidi@157.0.8090-0`, which the
 configured no-downgrade trust policy rejects. Native Firefox supplies its own BiDi

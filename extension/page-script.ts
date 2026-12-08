@@ -2,8 +2,8 @@
 // Copyright (c) 2026 PiesP
 
 /**
- * Extension Page Script — runs in the MAIN world, injected as an external
- * <script> tag by the ISOLATED-world content script.
+ * Run the application in the MAIN world. Chromium uses the scripting API and
+ * Firefox loads the external page script from its isolated content script.
  *
  * Has full access to the page's window (for app bootstrap) but NO access to
  * chrome.runtime. Menu commands are forwarded from the ISOLATED content script
