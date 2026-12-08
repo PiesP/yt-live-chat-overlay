@@ -29,7 +29,12 @@ import {
 import type { ChromeProcessIdentity } from './chrome-process.ts';
 import { captureOwnedChromeProcess, terminateOwnedChromeProcess } from './chrome-process.ts';
 import { runChromiumBootstrapBoundaries } from './chromium-bootstrap-boundaries.ts';
-import { beginChromiumNetworkDiagnostics } from './chromium-network-diagnostics.ts';
+import {
+  beginChromiumNetworkDiagnostics,
+  isObservedReplayHostTransition,
+  matchReplayHostConsoleRows,
+  observeReplayConsoleIdentity,
+} from './chromium-network-diagnostics.ts';
 import { readManagerIngressFifoSelector, runManagerIngressFifo } from './comment-display-matrix.ts';
 import { readFarColorSelector, runFarColorFixture } from './far-color.ts';
 import { restoreFixtureSettings } from './fixture-settings.ts';
@@ -190,6 +195,7 @@ type ConsoleErrorEntry = {
   type: string;
   text: string;
   redactedText: string;
+  replayIdentity: ReturnType<typeof observeReplayConsoleIdentity>;
   url: string;
   observedAtMs: number;
   sourcePhase: string | undefined;
@@ -305,6 +311,7 @@ type LiveObservation = {
   pageErrorTypes?: string[];
   unexpectedConsoleErrors?: number;
   hostConsoleErrors?: number;
+  matchedReplayHostConsoleErrors?: number;
   consoleErrors?: unknown[];
   policyReports?: {
     status: 'observed' | 'supported-no-records' | 'unsupported' | 'unverified';
@@ -1311,6 +1318,65 @@ export class PublicPageImageProbe {
   }
 }
 
+/** Read the original preferences only from the owner witnessed on this watch. */
+export async function readPublicOpacitySettings(
+  page: Pick<Page, 'waitForFunction' | 'evaluate'>,
+  watch: string,
+  timeOrigin: number,
+  mark?: (step: string) => void
+) {
+  const expected = new URL(watch);
+  const identity = {
+    timeOrigin,
+    origin: expected.origin,
+    path: expected.pathname,
+    videoId: expected.searchParams.get('v'),
+  };
+  mark?.('wait-for-original-opacity-owner');
+  const owner = await page.waitForFunction(
+    ({ timeOrigin, origin, path, videoId }) => {
+      if (
+        performance.timeOrigin !== timeOrigin ||
+        location.origin !== origin ||
+        location.pathname !== path ||
+        new URLSearchParams(location.search).get('v') !== videoId
+      ) {
+        throw new Error('Public opacity settings watch changed');
+      }
+      const current = window.__ytChatOverlay;
+      return (
+        typeof current?.getSettings === 'function' &&
+        document.querySelector('#yt-chat-overlay-settings-button')?.isConnected &&
+        current
+      );
+    },
+    identity,
+    { timeout: 20_000 }
+  );
+  try {
+    mark?.('read-original-opacity-settings');
+    return await page.evaluate(
+      ({ owner, identity: { timeOrigin, origin, path, videoId } }) => {
+        if (
+          performance.timeOrigin !== timeOrigin ||
+          location.origin !== origin ||
+          location.pathname !== path ||
+          new URLSearchParams(location.search).get('v') !== videoId ||
+          typeof owner !== 'object' ||
+          window.__ytChatOverlay !== owner ||
+          !document.querySelector('#yt-chat-overlay-settings-button')?.isConnected
+        ) {
+          throw new Error('Public opacity settings owner or watch changed');
+        }
+        return { settings: owner.getSettings(), timeOrigin };
+      },
+      { owner, identity }
+    );
+  } finally {
+    await owner.dispose();
+  }
+}
+
 /** Open the player-hover settings control through its keyboard-accessible path. */
 export async function openPublicSettingsDialog(
   page: Page,
@@ -1799,6 +1865,8 @@ async function inspectLivePage(
   const pageErrors: string[] = [];
   const workerDiagnostics: { type: string; text: string; url: string }[] = [];
   const consoleErrors: ConsoleErrorEntry[] = [];
+  const matchReplayHostConsole =
+    !!extensionResources && isObservedReplayHostTransition(url, nextUrl);
   let consoleErrorOverflow = 0;
   page.on('pageerror', (error) => pageErrors.push(error.name));
   page.on('console', (message) => {
@@ -1814,6 +1882,9 @@ async function inspectLivePage(
           type: 'error',
           text: text.slice(0, 1000),
           redactedText: redactChromeDiagnosticText(text),
+          replayIdentity: matchReplayHostConsole
+            ? observeReplayConsoleIdentity(text, message.location().url, message.worker() !== null)
+            : null,
           url: message.location().url,
           observedAtMs: observedAtMs(),
           sourcePhase: observation.phase,
@@ -1879,7 +1950,11 @@ async function inspectLivePage(
         classifyWarning: (text) =>
           diagnoseUnsafeOriginConsole(text, '', extensionResources.extensionId),
         extensionId: extensionResources.extensionId,
+        matchReplayHostConsole,
       });
+      const observeAdRequest = nativeNetworkCapture.observePageAdRequest;
+      page.on('request', (request) => observeAdRequest(request.url(), 'request'));
+      page.on('requestfailed', (request) => observeAdRequest(request.url(), 'failed'));
     }
     observation.phase = 'navigation';
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
@@ -1903,13 +1978,9 @@ async function inspectLivePage(
       steps: settingsSteps,
     };
     if (opacitySelected) {
-      markSettings('read-original-opacity-settings');
-      originalOpacitySettings = await page.evaluate(() => {
-        const app = window.__ytChatOverlay;
-        if (!app) throw new Error('Public opacity settings owner is unavailable');
-        return app.getSettings();
-      });
-      opacityTimeOrigin = await page.evaluate(() => performance.timeOrigin);
+      const original = await readPublicOpacitySettings(page, url, settingsTimeOrigin, markSettings);
+      originalOpacitySettings = original.settings;
+      opacityTimeOrigin = original.timeOrigin;
     }
     const modal = await openPublicSettingsDialog(page, markSettings);
     markSettings('read-font-size');
@@ -2271,9 +2342,8 @@ async function inspectLivePage(
   } finally {
     clearTimeout(deadline);
     if (deadlineCleanup) await deadlineCleanup;
-    if (nativeNetworkCapture) {
-      observation.nativeNetworkDiagnostics = await nativeNetworkCapture.finish();
-    }
+    const nativeDiagnostics = await nativeNetworkCapture?.finish();
+    if (nativeDiagnostics) observation.nativeNetworkDiagnostics = nativeDiagnostics;
     policyNavigation?.stop();
     if (policyReportCapture) {
       await policyReportCapture.drain(policyNavigation?.current() ?? 'initial-watch');
@@ -2354,8 +2424,15 @@ async function inspectLivePage(
       consoleErrorOverflow +
       countUnexpectedLiveErrors(consoleErrors, observation.workerPolicyFallback ?? false);
     observation.hostConsoleErrors = consoleErrors.filter(isYouTubeHostError).length;
+    if (matchReplayHostConsole) {
+      observation.matchedReplayHostConsoleErrors = matchReplayHostConsoleRows(
+        consoleErrors,
+        observation.chatMode === 'replay' ? (nativeDiagnostics?.replayHostPair ?? null) : null,
+        consoleErrorOverflow
+      ).length;
+    }
     observation.consoleErrors = consoleErrors.map(
-      ({ type, redactedText, url, text: _text, ...link }) => ({
+      ({ type, redactedText, url, text: _text, replayIdentity: _replayIdentity, ...link }) => ({
         type,
         text: redactedText,
         url: redactChromeDiagnosticText(url),
