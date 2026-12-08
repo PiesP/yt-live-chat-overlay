@@ -89,6 +89,7 @@ import {
   readUserscriptMetadata,
   runManagerUpgrade,
 } from './release-upgrade/upgrade.ts';
+import { ReplayImageObserver } from './replay-image-observer.ts';
 import {
   readInstalledTranslationWorkerSelector,
   runInstalledTranslationWorkerFixture,
@@ -1211,7 +1212,7 @@ async function prepareUserscriptManager(context: BrowserContext, id: string, roo
   }
 }
 
-async function installUserscript(
+export async function installUserscript(
   context: BrowserContext,
   id: string,
   root: string,
@@ -1412,7 +1413,8 @@ export async function observePublicUserscriptMedia(
   output: string,
   index: number,
   imageResponses: PublicImageResponse[],
-  probe: PublicPageImageProbe
+  probe: PublicPageImageProbe,
+  replayImageObserver?: ReplayImageObserver
 ): Promise<{ image: WorkflowStep; resize: WorkflowStep }> {
   let image: WorkflowStep = {
     status: 'unverified',
@@ -1446,10 +1448,13 @@ export async function observePublicUserscriptMedia(
       resize = { status: 'unverified', reason: 'viewport-unavailable' };
     }
     imagePhase = 'probe-readiness';
-    const selected = await probe.readiness();
-    if (selected.status !== 'ready') {
-      image.reason = selected.reason;
-      image.probeCapability = selected.status;
+    const selected = replayImageObserver ? null : await probe.readiness();
+    if (replayImageObserver) {
+      imagePhase = 'probe-read';
+      image = await replayImageObserver.observe(output, index);
+    } else if (selected?.status !== 'ready') {
+      image.reason = selected?.reason ?? 'public-image-main-probe-unavailable';
+      image.probeCapability = selected?.status ?? 'unproven';
     } else {
       imagePhase = 'probe-read';
       const deadline = Date.now() + 20_000;
@@ -1849,6 +1854,8 @@ async function inspectLivePage(
   const observationStartedAt = performance.now();
   const observedAtMs = () => boundedObservationMs(performance.now() - observationStartedAt);
   const imageProbe = new PublicPageImageProbe(page);
+  const replayImageObserver =
+    installation === 'userscript' ? new ReplayImageObserver(page, url) : undefined;
   if (installation === 'userscript') await imageProbe.installBeforeNavigation();
   const imageResponses: PublicImageResponse[] = [];
   page.on('response', (response) => {
@@ -1957,6 +1964,7 @@ async function inspectLivePage(
       page.on('requestfailed', (request) => observeAdRequest(request.url(), 'failed'));
     }
     observation.phase = 'navigation';
+    await replayImageObserver?.installBeforeNavigation();
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     observation.finalUrl = page.url();
     observation.title = await page.title();
@@ -1964,6 +1972,8 @@ async function inspectLivePage(
     if (await rejectConsent.isVisible().catch(() => false)) await rejectConsent.click();
     observation.phase = 'player';
     await page.locator('#movie_player').waitFor({ state: 'visible', timeout: 20_000 });
+    // The initial navigation can stop at consent before the requested watch commits.
+    await replayImageObserver?.bindInitialDocument();
     const video = await preparePublicVideoPlayback(page);
     observation.video = video;
     if (observation.video.status !== 'passed') {
@@ -2042,6 +2052,7 @@ async function inspectLivePage(
     );
     const pageState = await readPublicPageState(page);
     observation.chatMode = pageState.chatMode;
+    if (pageState.chatMode !== 'replay') await replayImageObserver?.stop();
     observation.provider = pageState;
     observation.workflow = {
       startup: {
@@ -2064,10 +2075,12 @@ async function inspectLivePage(
         output,
         index,
         imageResponses,
-        imageProbe
+        imageProbe,
+        pageState.chatMode === 'replay' ? replayImageObserver : undefined
       );
       observation.workflow.image = media.image;
       observation.workflow.resize = media.resize;
+      if (pageState.chatMode === 'replay') await replayImageObserver?.stop();
     }
     observation.phase = 'pause';
     observation.workflow.pause = await page
@@ -2418,6 +2431,7 @@ async function inspectLivePage(
         observation.reason = 'opacity-preferences-restoration-failed';
       }
     }
+    await replayImageObserver?.close();
     await page.close();
     observation.pageErrorTypes = [...new Set(pageErrors)];
     observation.unexpectedConsoleErrors =
