@@ -2660,52 +2660,169 @@ describe('CanvasRenderer', () => {
     renderer.destroy();
   });
 
-  it('keeps sync and async drain queue bookkeeping in parity', async () => {
-    const runDrain = async (asyncMode: boolean) => {
+  describe('queue drain bookkeeping', () => {
+    const renderers: CanvasRenderer[] = [];
+    const completeBatch = {
+      pendingIds: ['transient'],
+      trackedIds: ['transient'],
+      placements: [
+        ['placed-a', 0],
+        ['transient', 1],
+        ['placed-b', 1],
+      ],
+    };
+
+    afterEach(() => {
+      for (const renderer of renderers.splice(0)) renderer.destroy();
+      vi.unstubAllGlobals();
+    });
+
+    function createScenario(afterAttempt: (message: ChatMessage) => void = () => undefined) {
       const localOverlay = new Overlay();
-      (localOverlay as unknown as { dimensions: { width: number; height: number } }).dimensions = {
-        width: 1280,
-        height: 720,
-      };
+      vi.spyOn(localOverlay, 'getDimensions').mockReturnValue({ width: 1280, height: 720 });
       const renderer = new CanvasRenderer(localOverlay, makeSettings());
+      renderers.push(renderer);
+
+      const internals = renderer as unknown as {
+        pendingQueue: {
+          enqueue(message: ChatMessage, priority: number): void;
+          toArray(): ChatMessage[];
+        };
+        trackedPendingMessages: WeakSet<ChatMessage>;
+        placeQueuedMessage(
+          message: ChatMessage,
+          now: number,
+          dimensions: { width: number; height: number },
+          batchIndex: number
+        ): { placed: boolean; oversized: boolean };
+        drainQueue(now: number): void;
+        drainQueueAsync(now: number): Promise<void>;
+        drainLocked: boolean;
+      };
       const messages = [
         makeMessage('placed-a', 'a'),
         makeMessage('transient', 'b'),
         makeMessage('placed-b', 'c'),
       ];
-      type DrainInternals = {
-        pendingQueue: {
-          enqueue(message: ChatMessage, priority: number): void;
-          toArray(): ChatMessage[];
-        };
-        placeQueuedMessage: ReturnType<typeof vi.fn>;
-        drainQueue(now: number): void;
-        drainQueueAsync(now: number): Promise<void>;
+      for (const message of messages) {
+        internals.pendingQueue.enqueue(message, 0);
+        internals.trackedPendingMessages.add(message);
+      }
+
+      // Control layout outcomes and their cost while exercising the real drain and queue.
+      const place = vi.spyOn(internals, 'placeQueuedMessage').mockImplementation((message) => {
+        afterAttempt(message);
+        return { placed: message.id !== 'transient', oversized: false };
+      });
+      return {
+        internals,
+        snapshot: () => ({
+          pendingIds: internals.pendingQueue.toArray().map(({ id }) => id),
+          trackedIds: messages
+            .filter((message) => internals.trackedPendingMessages.has(message))
+            .map(({ id }) => id),
+          placements: place.mock.calls.map(([{ id }, _now, _dimensions, batchIndex]) => [
+            id,
+            batchIndex,
+          ]),
+        }),
       };
-      const internals = renderer as unknown as DrainInternals;
-      for (const message of messages) internals.pendingQueue.enqueue(message, 0);
-      internals.placeQueuedMessage = vi.fn((message: ChatMessage) => ({
-        placed: message.id !== 'transient',
-        oversized: false,
-      }));
+    }
 
-      if (asyncMode) await internals.drainQueueAsync(100);
-      else internals.drainQueue(100);
+    it('keeps sync and async drain bookkeeping in parity for one complete batch', async () => {
+      vi.spyOn(performance, 'now').mockReturnValue(100);
+      const sync = createScenario();
+      const async = createScenario();
 
-      const result = {
-        pendingIds: internals.pendingQueue.toArray().map((message) => message.id),
-        placements: internals.placeQueuedMessage.mock.calls.map(
-          ([message, _now, _dimensions, batchIndex]) => [
-            (message as ChatMessage).id,
-            batchIndex as number,
-          ]
-        ),
-      };
-      renderer.destroy();
-      return result;
-    };
+      sync.internals.drainQueue(100);
+      await async.internals.drainQueueAsync(100);
 
-    expect(await runDrain(true)).toEqual(await runDrain(false));
+      expect(sync.snapshot()).toEqual(completeBatch);
+      expect(async.snapshot()).toEqual(sync.snapshot());
+    });
+
+    it.each([3.75, 4, 4.25])('honors the sync budget after a %f ms first placement', (cost) => {
+      let clock = 100;
+      vi.spyOn(performance, 'now').mockImplementation(() => clock);
+      const { internals, snapshot } = createScenario((message) => {
+        if (message.id === 'placed-a') clock += cost;
+      });
+
+      internals.drainQueue(100);
+
+      if (cost < 4) {
+        expect(snapshot()).toEqual(completeBatch);
+        return;
+      }
+
+      expect(snapshot()).toEqual({
+        pendingIds: ['transient', 'placed-b'],
+        trackedIds: ['transient', 'placed-b'],
+        placements: [['placed-a', 0]],
+      });
+      clock = 116;
+      internals.drainQueue(116);
+      expect(snapshot()).toEqual({
+        pendingIds: ['transient'],
+        trackedIds: ['transient'],
+        placements: [
+          ['placed-a', 0],
+          ['transient', 0],
+          ['placed-b', 0],
+        ],
+      });
+    });
+
+    it.each([7.75, 8])(
+      'keeps an async attempt within the %f ms budget without yielding',
+      async (cost) => {
+        let clock = 100;
+        vi.spyOn(performance, 'now').mockImplementation(() => clock);
+        const yieldToScheduler = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal('scheduler', { yield: yieldToScheduler });
+        const { internals, snapshot } = createScenario((message) => {
+          if (message.id === 'placed-a') clock += cost;
+        });
+
+        await internals.drainQueueAsync(100);
+
+        expect(yieldToScheduler).not.toHaveBeenCalled();
+        expect(snapshot()).toEqual(completeBatch);
+      }
+    );
+
+    it('resumes one async batch through repeated yields without interleaving a sync drain', async () => {
+      let clock = 100;
+      vi.spyOn(performance, 'now').mockImplementation(() => clock);
+      const firstYield = Promise.withResolvers<void>();
+      const yieldToScheduler = vi
+        .fn()
+        .mockReturnValueOnce(firstYield.promise)
+        .mockResolvedValue(undefined);
+      vi.stubGlobal('scheduler', { yield: yieldToScheduler });
+      const { internals, snapshot } = createScenario(() => {
+        clock += 8.25;
+      });
+
+      const drain = internals.drainQueueAsync(100);
+      try {
+        expect(yieldToScheduler).toHaveBeenCalledTimes(1);
+        expect(internals.drainLocked).toBe(true);
+        internals.drainQueue(100);
+        expect(snapshot()).toEqual({
+          pendingIds: ['transient', 'placed-b'],
+          trackedIds: ['transient', 'placed-b'],
+          placements: [['placed-a', 0]],
+        });
+      } finally {
+        firstYield.resolve();
+        await drain;
+      }
+
+      expect(yieldToScheduler).toHaveBeenCalledTimes(3);
+      expect(snapshot()).toEqual(completeBatch);
+      expect(internals.drainLocked).toBe(false);
+    });
   });
 
   it('bounds failed sync attempts and eventually reaches a placeable message beyond the prefix', () => {
