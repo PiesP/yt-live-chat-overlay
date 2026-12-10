@@ -10,6 +10,38 @@ describe('HighFirstPriorityBucketQueue', () => {
     queue = new HighFirstPriorityBucketQueue<string>();
   });
 
+  describe('mutation revision', () => {
+    it.each([
+      ['enqueue', () => queue.enqueue('new', 0)],
+      ['dequeue', () => queue.dequeue()],
+      ['displace', () => queue.dropLowest()],
+      ['remove', () => queue.removeAll(['first'])],
+      ['trim', () => queue.trim(1)],
+      ['clear', () => queue.clear()],
+    ] as const)('invalidates a held snapshot after %s', (_operation, mutate) => {
+      queue.enqueue('first', 1);
+      queue.enqueue('second', 0);
+      const heldRevision = queue.mutationRevision;
+
+      mutate();
+
+      expect(queue.mutationRevision).not.toBe(heldRevision);
+    });
+
+    it('distinguishes a re-enqueued object from the same object in a held snapshot', () => {
+      const messages = new HighFirstPriorityBucketQueue<{ id: string }>();
+      const message = { id: 'reused' };
+      messages.enqueue(message, 0);
+      const heldRevision = messages.mutationRevision;
+
+      messages.clear();
+      messages.enqueue(message, 0);
+
+      expect(messages.peek()).toBe(message);
+      expect(messages.mutationRevision).not.toBe(heldRevision);
+    });
+  });
+
   describe('basic operations', () => {
     it('starts empty', () => {
       expect(queue.size).toBe(0);

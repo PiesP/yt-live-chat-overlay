@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-import type { MessageMotionPlan } from '@renderer/layout/motion-types';
+import type { MessageMotionPlan, MessageMotionPlanInput } from '@renderer/layout/motion-types';
 
 interface EntryCursor {
   entryTime: number;
@@ -12,7 +12,12 @@ interface EntryCursor {
 export class EntryPacingState {
   private readonly groups = new Map<string, EntryCursor>();
 
-  input(priority: number, tier: number, now: number, replay: boolean) {
+  input(
+    priority: number,
+    tier: number,
+    now: number,
+    replay: boolean
+  ): Required<Pick<MessageMotionPlanInput, 'entrySequence' | 'previousViewportEntryTime'>> {
     const cursor = replay ? undefined : this.groups.get(`${priority}:${tier}`);
     return cursor && cursor.entryTime >= now
       ? {
@@ -22,7 +27,13 @@ export class EntryPacingState {
       : { entrySequence: undefined, previousViewportEntryTime: undefined };
   }
 
-  commit(priority: number, tier: number, now: number, replay: boolean, plan: MessageMotionPlan) {
+  commit(
+    priority: number,
+    tier: number,
+    now: number,
+    replay: boolean,
+    plan: MessageMotionPlan
+  ): void {
     if (replay) return;
     const key = `${priority}:${tier}`;
     const previous = this.groups.get(key);
