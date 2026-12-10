@@ -73,8 +73,7 @@ for public assets.
 
 Inspect [CI](.github/workflows/ci.yaml), [Security](.github/workflows/security.yaml)
 and [Release](.github/workflows/release.yaml) for job selection and execution.
-Use the [OSV coverage map](docs/osv-workflow.md) and [CI helper entrypoints](scripts/ci/README.md)
-when working on those checks.
+Use the [OSV coverage map](docs/osv-workflow.md) when working on scanner checks.
 
 CI uploads Playwright traces for failed attempts when one was captured. Use the
 failed attempt's trace. The native Firefox BiDi extension client retains its
@@ -114,10 +113,10 @@ checks from reuse or previously reported evidence that has not been rechecked.
 
 ## Project constraints
 
-Use the [product composition contract](docs/architecture.md) for owner and
-capability boundaries. Keep platform-specific behavior behind `src/platform/`
-adapters. Bundle runtime dependencies and keep private chat and account data out
-of diagnostic output.
+Use the [portfolio composition policy](https://github.com/PiesP/.github/blob/master/MAINTENANCE_POLICY.md#composition-and-behavioral-contracts)
+and the typed [chat](src/chat/source-contracts.ts) and
+[renderer](src/renderer/renderer-contracts.ts) boundaries. Keep private chat
+and account data out of diagnostic output.
 
 ## Code style
 
