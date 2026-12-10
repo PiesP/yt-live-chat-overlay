@@ -58,17 +58,10 @@ body text, matching its label.
 
 ## Motion and geometry
 
-`CanvasRenderer` implements the runtime renderer contract directly. It owns the
-Canvas, Worker, image and translation lifetimes and coordinates their pause and
-resume effects. Its private `RenderPauseState` holds visibility, video and user
-pause causes, one shared elapsed-time interval, and a 200-message video-pause
-buffer. A user pause preserves raw elapsed time; a system-only pause caps the
-shift at twice `maxMessageAgeMs`. The final pause cause applies the shift once,
-and video resume replays only the retained buffer. `BacklogHysteresis` owns the
-queue-ratio pause decision and session callback. A visual reset clears its
-current pause state while retaining that callback; renderer destruction releases
-it. Worker fallback first stops Worker ingress, then snapshots and transfers
-bounded state to a replacement main-thread canvas.
+Visibility, video and user pauses share a logical animation clock. Resume
+applies the paused time once, on release of the final cause. Video pause retains
+a bounded message buffer. Backlog can pause delivery while the renderer drains.
+
 
 Canvas and OffscreenCanvas Worker rendering use the shared motion planner in
 `src/renderer/layout/message-schedule.ts`. Each candidate's effective mode,
@@ -115,11 +108,6 @@ snapshot, a later draw increments `totalPresentationUnknown` instead of guessing
 whether it was already counted. The confirmed presentation total is therefore a
 lower bound after uncertain recovery. Both counters reset with the existing
 session metrics; they do not retain an unbounded history of message IDs.
-
-After a clear, Worker fallback uses active and pending IDs for the new epoch
-once the Worker acknowledges that clear. The Worker posts the acknowledgement
-before the new epoch's stats. Late stats can still advance cumulative counters
-and the batch watermark for the Worker instance.
 
 Vertical geometry uses the saved `fontSize` in logical pixels for measurement,
 regular drawing, prewarming, lane creation and reflow in both renderers.
@@ -195,13 +183,8 @@ be overtaken rather than blocking an unrelated free lane. Replay bypasses these
 optional effects. Lane availability and collision safety can still delay entry.
 Geometric entry means crossing the viewport edge, independently of fade opacity.
 
-Drain attempts include failures in both the count and elapsed-work limits.
-The Main pending priority queue clears each consumed head reference immediately.
-Empty buckets retain zero slots; otherwise prefix reclamation at half-consumed
-storage keeps fewer than twice the live slots. Batch removal compacts during
-its existing linear scan, and trimming applies the same reclamation invariant.
-This bounds retained queue storage independently of cumulative traffic while
-preserving FIFO ordering, priority displacement and drop accounting.
+A drain has both count and elapsed-work limits. Failed attempts consume the
+budget. Pending queues are bounded and preserve FIFO within a priority group.
 
 Higher priority groups are normally examined first. After two higher-priority
 successful placements, the next eligible drain gives ordinary priority-zero
@@ -222,15 +205,7 @@ gate retains its priority bypass, replay policy, and forced retry deadline.
 At full pending capacity, equal-priority ordinary arrivals replace the oldest
 ordinary entry. Higher-priority arrivals preserve the last already-admitted
 ordinary entry; other priority displacement and paid/event FIFO rules remain.
-Worker ingress reuses its existing bounded deferred buffer and gives ordinary
-dispatch a turn after two higher-priority dispatches when capacity permits.
-If that ordinary entry cannot displace current Worker work, another eligible
-higher-priority entry can proceed. Dispatch is distinct from successful placement
-and actual presentation. Recovery's temporary ingress buffer retains FIFO and
-same-ID coalescing to preserve snapshot and replacement ownership.
-When the full Manager buffer admits a new ID by evicting an older entry, it
-appends the newcomer after the surviving entries of equal priority. A known
-same-ID replacement keeps its existing slot.
+Worker dispatch is a capacity decision. It precedes placement and drawing.
 
 There is no waiting-age TTL. Queue sizes bound retained count, not waiting time;
 parser timestamps are not an eligible-running-time clock. User/video/visibility
@@ -271,13 +246,9 @@ Future reservations retain their geometric entry deadline. A deliberate mode or
 speed-policy change can establish one new deadline; unchanged geometry does not
 restart or extend the plan.
 
-Accepted reservations rebuild the indexes and conservative lane summaries.
-An active message that cannot be reconciled stays hidden in the existing bounded
-active array without a lane reservation. Its committed clock and resource owners
-remain intact until normal expiry or a later successful reflow. Geometry changes
-can restore it while it is alive; expired content is not revived. This adds no
-separate retention queue. New pending candidates retain the existing admission
-and drop policy.
+A message displaced by reflow can stay hidden until it expires or legal space
+returns. Reflow cannot revive expired content.
+
 
 Worker recovery snapshots use validated epoch timestamps at the cross-thread
 boundary, then return to the Canvas monotonic clock. A valid snapshot preserves

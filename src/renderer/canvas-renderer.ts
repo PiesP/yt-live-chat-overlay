@@ -1825,16 +1825,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     }
   }
 
-  /**
-   * Async drain for burst processing outside the rAF render loop.
-   *
-   * Processes queued messages in chunks with scheduler.yield() between
-   * chunks to avoid blocking the main thread during heavy backlog drains.
-   * Uses 'user-visible' priority so it doesn't starve frame-critical work.
-   *
-   * Falls back to synchronous drain when called from the rAF path
-   * (via drainQueue).
-   */
+  /** Yield to the scheduler between burst batches outside the render loop. */
   private async drainQueueAsync(now: number): Promise<void> {
     if (this.drainLocked) return;
     this.drainLocked = true;
