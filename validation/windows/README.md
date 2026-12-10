@@ -781,6 +781,21 @@ navigation; blocked chat, login/consent, unavailable playback, missing seek
 range, and unknown chat mode remain `unverified` rather than a pass. Without
 public URLs, this real-site tier is untested even if the synthetic fixture passes.
 
+The Chromium userscript-manager Replay image step adds a document-start probe and
+a passive CDP capture. The receipt requires an unambiguous native image load
+generation and a same-frame and same-loader response with complete redirect and
+cache evidence. It joins any bounded bitmap or single-source canvas derivative
+to its original load and checks the current watch, video, and overlay canvas
+owners before and after composition. A composed pixel must agree with the
+surviving draw and its opacity over the background, differ when the canvas is
+omitted by screenshot-scoped CSS, and return after the capture restores the
+canvas. Pixel inspection uses an isolated browser world. Collection starts
+before navigation because the first image can load before the site's chat
+mode becomes observable. It is stopped as soon as the installed workflow
+identifies a non-Replay watch. Image and console verdicts remain separate. Missing, ambiguous, stale, dropped, or overflowed image evidence
+leaves the image step unverified. URLs and browser protocol identifiers in this
+image receipt are hashed.
+
 For the separate #332 installed viewing task, create the ignored
 `validation/windows/inputs/installed-viewing-tasks.json` containing exactly
 `{"scenario":"installed-viewing-tasks"}` before bundling. Use one headed Chrome
@@ -872,6 +887,16 @@ Chrome/Edge installation uses a persistent context and the experimental CDP
 `Extensions.loadUnpacked` command over Playwright's debugging pipe. The
 `--enable-unsafe-extension-debugging` launch flag applies only to that isolated
 browser. The extension is explicitly uninstalled before browser/profile cleanup.
+
+Public Chrome and Edge extension runs retain bounded CDP evidence for the
+YouTube measurement redirect. The diagnostic records whether the redirect was
+followed or blocked, whether the request belongs to the committed frame and
+loader, and whether the terminal CORS and resource errors share the same
+request ID. It retains fingerprints and route categories without raw URLs,
+headers, or console messages. The Replay-to-Live receipt can also report the
+number of console rows uniquely attributed to the committed watch and the
+reviewed caller. The existing console gate still evaluates every retained
+row and overflow using its ordinary rules.
 Firefox uses the installed system executable and native WebDriver BiDi temporary
 installation; it does not require Playwright's patched Firefox executable.
 

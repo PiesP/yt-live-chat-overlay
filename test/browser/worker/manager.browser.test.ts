@@ -3,6 +3,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+vi.unmock('@util/logging');
+
 // ── Mock browser APIs ───────────────────────────────────────────────
 
 vi.stubGlobal(
@@ -26,6 +28,7 @@ vi.stubGlobal('queueMicrotask', (fn: () => void) => {
 
 import { RenderWorkerManager } from '@renderer/worker/manager';
 import { DEFAULT_SETTINGS } from '@settings/schema';
+import { setOverlayLogLevel } from '@util/logging';
 
 function createMinimalDeps() {
   return {
@@ -231,24 +234,25 @@ describe('RenderWorkerManager', () => {
     );
 
     it.each([
-      ['CSP SecurityError', () => new DOMException('blocked', 'SecurityError')],
+      ['generic SecurityError', () => new DOMException('Worker denied', 'SecurityError')],
       ['TrustedScriptURL TypeError', () => new TypeError('TrustedScriptURL required')],
     ])(
       'leaves the original canvas available after %s during Worker construction',
-      (_label, error) => {
+      (_label, createError) => {
         const originalWorker = globalThis.Worker;
-        const context = {} as CanvasRenderingContext2D;
-        const canvas = {
-          getContext: vi.fn(() => context),
-          transferControlToOffscreen: vi.fn(),
-        } as unknown as HTMLCanvasElement;
+        const canvas = document.createElement('canvas');
+        const transfer = vi.spyOn(canvas, 'transferControlToOffscreen');
         const overlay = {
           getDimensions: vi.fn(() => ({ width: 640, height: 360 })),
           onDimensionsChanged: vi.fn(() => vi.fn()),
         };
-        const constructorAttempt = vi.fn(() => {
-          throw error();
+        const failure = createError();
+        const constructorAttempt = vi.fn(function () {
+          throw failure;
         });
+        const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+        const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+        setOverlayLogLevel('debug');
         vi.stubGlobal('Worker', constructorAttempt);
 
         try {
@@ -257,10 +261,28 @@ describe('RenderWorkerManager', () => {
             canvasTransferred: false,
           });
           expect(constructorAttempt).toHaveBeenCalledOnce();
-          expect(canvas.transferControlToOffscreen).not.toHaveBeenCalled();
-          expect(canvas.getContext('2d')).toBe(context);
+          expect(transfer).not.toHaveBeenCalled();
+          expect(canvas.getContext('2d')).toBeInstanceOf(CanvasRenderingContext2D);
           expect(manager.isActive).toBe(false);
+          if (failure.name === 'SecurityError') {
+            expect(info).toHaveBeenCalledExactlyOnceWith(
+              '[RenderWorkerManager]',
+              'renderer.worker.creation-denied',
+              { reason: 'SecurityError', fallback: 'main' }
+            );
+            expect(debug).not.toHaveBeenCalled();
+          } else {
+            expect(debug).toHaveBeenCalledExactlyOnceWith(
+              '[RenderWorkerManager]',
+              'renderer.worker.creation-failed',
+              { error: String(failure) }
+            );
+            expect(info).not.toHaveBeenCalled();
+          }
         } finally {
+          setOverlayLogLevel('warn');
+          debug.mockRestore();
+          info.mockRestore();
           vi.stubGlobal('Worker', originalWorker);
         }
       }

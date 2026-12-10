@@ -54,6 +54,8 @@
       "validation/windows/native-player-mute.ts",
       "validation/windows/native-mute-page.ts",
       "validation/windows/live-rendering.ts",
+      "validation/windows/replay-image-observer.ts",
+      "validation/windows/replay-image-page.ts",
       "validation/windows/visible-watch.ts",
       "validation/windows/natural-chrome.ts",
       "validation/windows/firefox-bidi.ts",
