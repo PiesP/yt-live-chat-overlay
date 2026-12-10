@@ -140,6 +140,7 @@ import { HighFirstPriorityBucketQueue } from '@util/priority-bucket-queue';
 import { scheduleOverlayTask } from '@util/scheduler-utils';
 
 const log = createLogger('RendererCanvas');
+const ASYNC_DRAIN_WORK_BUDGET_MS = 8;
 
 /** Shared CSS string applied to all canvas elements — ensures consistent sizing and event delegation. */
 const CANVAS_CSS =
@@ -1692,14 +1693,16 @@ export class CanvasRenderer implements RuntimeRenderer {
     now: number,
     dimensions: OverlayDimensions,
     batchIndex: number,
-    previousStaggerDelayMs: number
+    previousStaggerDelayMs: number,
+    queueDepth?: number
   ): { placed: boolean; oversized: boolean; staggerDelayMs?: number } {
     const result = this.checkPlacement(
       message,
       now,
       dimensions,
       batchIndex,
-      previousStaggerDelayMs
+      previousStaggerDelayMs,
+      queueDepth
     );
     if (!result.ok) {
       return { placed: false, oversized: result.reason === 'oversized' };
@@ -1714,7 +1717,8 @@ export class CanvasRenderer implements RuntimeRenderer {
       result.dimensions,
       result.speedTier,
       dimensions,
-      result.motion
+      result.motion,
+      queueDepth
     );
 
     if (
@@ -1814,12 +1818,6 @@ export class CanvasRenderer implements RuntimeRenderer {
       }
 
       this.finalizeDrainBatch(batch);
-      for (const message of batch.committed) {
-        this.higherPrioritySuccesses = nextHigherPrioritySuccesses(
-          this.higherPrioritySuccesses,
-          CanvasRenderer.getMessagePriority(message)
-        );
-      }
 
       this.observability.recordDrainQueue(performance.now() - t0);
     } finally {
@@ -1844,6 +1842,8 @@ export class CanvasRenderer implements RuntimeRenderer {
       const dims = this.overlay.getDimensions();
       if (!dims) return;
 
+      // Keep the motion budget for this scan even as its chunks retire messages.
+      const queueDepth = this.pendingQueue.size;
       const eligible = this.pendingQueue
         .toArray()
         .filter((message) => !this.capacityDeferred.has(message));
@@ -1876,27 +1876,26 @@ export class CanvasRenderer implements RuntimeRenderer {
           placementNow,
           currentDims,
           batch.batchIndex,
-          batch.staggerCursorMs
+          batch.staggerCursorMs,
+          queueDepth
         );
         recordDrainResult(batch, msg, result);
 
-        // Check the budget after every attempt, including collision failures,
-        // so an unplaceable backlog cannot monopolize the main thread.
-        lastYield = await yieldIfOverBudgetAsync(performance.now(), lastYield);
+        // Keep the snapshot and its removals synchronous within each budget.
+        const yieldNow = performance.now();
+        if (yieldNow - lastYield <= ASYNC_DRAIN_WORK_BUDGET_MS) continue;
 
-        // Session may have been destroyed during the yield — abort drain
-        // to avoid accessing null canvas/ctx or injecting messages into
-        // a disposed renderer.
-        if (this._destroyed) return;
+        this.finalizeDrainBatch(batch);
+        batch.committed.length = 0;
+        batch.unplaceable.length = 0;
+        const revision = this.pendingQueue.mutationRevision;
+        lastYield = await yieldIfOverBudgetAsync(yieldNow, lastYield, ASYNC_DRAIN_WORK_BUDGET_MS);
+
+        // The render loop will select fresh candidates after edits or reset.
+        if (this._destroyed || this.pendingQueue.mutationRevision !== revision) return;
       }
 
       this.finalizeDrainBatch(batch);
-      for (const message of batch.committed) {
-        this.higherPrioritySuccesses = nextHigherPrioritySuccesses(
-          this.higherPrioritySuccesses,
-          CanvasRenderer.getMessagePriority(message)
-        );
-      }
     } finally {
       this.drainLocked = false;
     }
@@ -1904,6 +1903,12 @@ export class CanvasRenderer implements RuntimeRenderer {
 
   private finalizeDrainBatch(batch: DrainBatch<ChatMessage>): void {
     commitDrainBatch(this.pendingQueue, batch);
+    for (const message of batch.committed) {
+      this.higherPrioritySuccesses = nextHigherPrioritySuccesses(
+        this.higherPrioritySuccesses,
+        CanvasRenderer.getMessagePriority(message)
+      );
+    }
     const trackedOversized = batch.unplaceable.filter((message) =>
       this.trackedPendingMessages.has(message)
     );
@@ -1954,7 +1959,8 @@ export class CanvasRenderer implements RuntimeRenderer {
     now: number,
     precomputedDims?: OverlayDimensions,
     batchIndex = 0,
-    previousStaggerDelayMs = 0
+    previousStaggerDelayMs = 0,
+    queueDepth?: number
   ):
     | {
         ok: true;
@@ -2036,7 +2042,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         ),
         isReplay: this.replayMode,
         previousStaggerDelayMs,
-        queueDepth: this.pendingQueue.size,
+        queueDepth: queueDepth ?? this.pendingQueue.size,
         staggerSample,
         maxStaggerDelayMs: this.settings.staggerMaxDelayMs,
         mediumStaggerDelayMs: this.settings.staggerMediumDelayMs,
@@ -2114,7 +2120,8 @@ export class CanvasRenderer implements RuntimeRenderer {
     precomputedDimensions?: { width: number; height: number },
     precomputedSpeedTier?: number,
     precomputedDims?: OverlayDimensions,
-    precomputedMotion?: MessageMotionPlan
+    precomputedMotion?: MessageMotionPlan,
+    queueDepth?: number
   ): number {
     const dims = precomputedDims ?? this.overlay.getDimensions();
     if (!dims) return previousStaggerDelayMs;
@@ -2144,7 +2151,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         ),
         isReplay: this.replayMode,
         previousStaggerDelayMs,
-        queueDepth: this.pendingQueue.size,
+        queueDepth: queueDepth ?? this.pendingQueue.size,
         // oxlint-disable-next-line typescript/no-non-null-assertion -- fastRandom yields [0, 1), bounding the index to this 256-entry table.
         staggerSample: CanvasRenderer.STAGGER_EXP_TABLE[(fastRandom() * 256) >>> 0]!,
         maxStaggerDelayMs: this.settings.staggerMaxDelayMs,

@@ -2810,8 +2810,8 @@ describe('CanvasRenderer', () => {
         expect(internals.drainLocked).toBe(true);
         internals.drainQueue(100);
         expect(snapshot()).toEqual({
-          pendingIds: ['placed-a', 'transient', 'placed-b'],
-          trackedIds: ['placed-a', 'transient', 'placed-b'],
+          pendingIds: ['transient', 'placed-b'],
+          trackedIds: ['transient', 'placed-b'],
           placements: [['placed-a', 0]],
         });
       } finally {
@@ -2972,6 +2972,131 @@ describe('CanvasRenderer', () => {
       ]);
       expect(internals.pendingQueue.toArray().map((message) => message.id)).toContain('paid-2');
       renderer.destroy();
+    }
+  );
+
+  it.each([
+    { change: 'replacement', expectedAttempts: ['prime'], expectedPending: ['edited shared'] },
+    { change: 'clear and re-enqueue', expectedAttempts: ['prime'], expectedPending: ['prime'] },
+    { change: 'unchanged', expectedAttempts: ['prime', 'old shared'], expectedPending: [] },
+    {
+      change: 'unchanged with 50 pending scroll messages',
+      expectedAttempts: ['prime', 'old shared'],
+      expectedPending: [],
+      initialDepth: 50,
+      expectedStaggerMs: 0,
+    },
+    {
+      change: 'unchanged with 49 pending scroll messages',
+      expectedAttempts: ['prime', 'old shared'],
+      expectedPending: [],
+      initialDepth: 49,
+      expectedStaggerMs: 1,
+    },
+  ])(
+    'resumes a held Main drain after $change',
+    async ({ change, expectedAttempts, expectedPending, initialDepth = 2, expectedStaggerMs }) => {
+      let clock = 100;
+      vi.spyOn(performance, 'now').mockImplementation(() => clock);
+      const container = document.createElement('div');
+      document.body.append(container);
+      vi.spyOn(overlay, 'getContainer').mockReturnValue(container);
+      vi.spyOn(overlay, 'getDimensions').mockReturnValue({ width: 640, height: 360 });
+      const renderer = new CanvasRenderer(
+        overlay,
+        makeSettings({
+          danmakuMode: expectedStaggerMs === undefined ? 'top' : 'scroll',
+          maxConcurrentMessages: 2,
+          staggerMediumDelayMs: 20,
+          authorRateLimit: 'off',
+          translationEnabled: false,
+        })
+      );
+      renderer.pause();
+      const state = renderer as unknown as {
+        activeMessages: CanvasMessage[];
+        drainQueueAsync(now: number): Promise<void>;
+        startRenderLoop(): void;
+        placeQueuedMessage(
+          message: ChatMessage,
+          now: number,
+          size: { width: number; height: number },
+          batch: number,
+          stagger: number
+        ): { placed: boolean; oversized: boolean; staggerDelayMs?: number };
+      };
+      const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+      let continueDrain: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        continueDrain = resolve;
+      });
+      const hasYielded = vi.fn(() => held);
+      Object.defineProperty(globalThis, 'scheduler', {
+        configurable: true,
+        value: { yield: hasYielded },
+      });
+      const placed = state.placeQueuedMessage.bind(state);
+      const attempts: string[] = [];
+      vi.spyOn(state, 'placeQueuedMessage').mockImplementation((entry, ...args) => {
+        attempts.push(entry.text);
+        const result = placed(entry, ...args);
+        if (entry.id === 'prime') clock = 109;
+        return result;
+      });
+      let drain: Promise<void> | undefined;
+      const originalDrain = state.drainQueueAsync.bind(state);
+      vi.spyOn(state, 'drainQueueAsync').mockImplementation((now) => {
+        drain = originalDrain(now);
+        return drain;
+      });
+      vi.spyOn(state, 'startRenderLoop').mockImplementation(() => {});
+      try {
+        const prime = makeMessage('prime', 'prime');
+        renderer.addMessage(prime);
+        renderer.addMessage(makeMessage('shared-async', 'old shared'));
+        const backlog = Array.from({ length: initialDepth - 2 }, (_, index) => `queued-${index}`);
+        for (const id of backlog) renderer.addMessage(makeMessage(id, id));
+        expect(renderer.getPendingQueueMessages()).toHaveLength(initialDepth);
+        renderer.resume();
+        await vi.waitFor(() => expect(hasYielded).toHaveBeenCalledOnce());
+        expect(attempts).toEqual(['prime']);
+
+        if (change === 'replacement') {
+          renderer.addMessage({
+            ...makeMessage('shared-async', 'edited shared'),
+            actionType: 'replace',
+          });
+        }
+        if (change === 'clear and re-enqueue') {
+          renderer.clearPendingQueue();
+          renderer.clearActiveMessages();
+          renderer.addMessage(prime);
+        }
+
+        continueDrain();
+        await drain;
+        expect(attempts).toEqual(expectedAttempts);
+        const pending = renderer.getPendingQueueMessages();
+        expect(pending.map(({ text }) => text)).toEqual([...expectedPending, ...backlog]);
+        expect(state.activeMessages.map(({ message }) => message.text)).toEqual(
+          change === 'clear and re-enqueue' ? [] : expectedAttempts
+        );
+        if (change === 'clear and re-enqueue') expect(pending[0]).toBe(prime);
+        if (expectedStaggerMs !== undefined) {
+          expect(state.activeMessages[1]?.motion).toMatchObject({
+            mode: 'scroll',
+            staggerLimitMs: expectedStaggerMs,
+            staggerDelayMs: expectedStaggerMs,
+          });
+        }
+      } finally {
+        continueDrain();
+        await drain;
+        if (descriptor) Object.defineProperty(globalThis, 'scheduler', descriptor);
+        else Reflect.deleteProperty(globalThis, 'scheduler');
+        renderer.destroy();
+        container.remove();
+      }
     }
   );
 
