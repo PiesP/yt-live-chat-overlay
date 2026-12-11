@@ -246,6 +246,37 @@ describe('resident collision reservations', () => {
     expect(index.apply(1, 3, [{ kind: 'refresh', value: original }])).toBe(false);
   });
 
+  it('refuses unknown operations and missing payloads before applying a valid prefix', () => {
+    const index = new ResidentReservations();
+    const removed = reservation(0);
+    const active = reservation(1);
+    const query = reservation(2);
+    const motion = plan(query, base);
+    expect(index.reset(1, base, [removed, active])).toBe(true);
+    expect(index.apply(1, 1, null as unknown as ReservationDelta[])).toBe(false);
+    const malformed: unknown[] = [
+      { kind: 'unexpected', value: reservation(1, { laneIndex: 10, top: 130 }) },
+      { kind: 'refresh' },
+      { kind: 'insert', value: null },
+      null,
+    ];
+    for (const delta of malformed) {
+      expect(
+        index.apply(1, 1, [{ kind: 'remove', slot: 0, generation: 1 }, delta as ReservationDelta])
+      ).toBe(false);
+      expect(index.collides(1, 0, query, motion, 0)).toBe(true);
+      expect(index.collides(1, 1, query, motion, 0)).toBeNull();
+    }
+    // If a rejected batch removed the prefix slot, this retry would fail.
+    expect(
+      index.apply(1, 1, [
+        { kind: 'remove', slot: 0, generation: 1 },
+        { kind: 'remove', slot: 1, generation: 1 },
+      ])
+    ).toBe(true);
+    expect(index.collides(1, 1, query, motion, 0)).toBe(false);
+  });
+
   it('atomically replaces geometry and rejects superseded seek and resize work', () => {
     const index = new ResidentReservations();
     const value = reservation(0);

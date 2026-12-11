@@ -210,13 +210,19 @@ export class ResidentReservations {
       epoch !== this.epoch ||
       !validGeneration(revision) ||
       revision !== this.revision + 1 ||
+      !Array.isArray(deltas) ||
       deltas.length > CAPACITY
     ) {
       return false;
     }
     const prepared = new Map<number, { generation: number; placement?: Placed }>();
     for (const delta of deltas) {
-      const { slot, generation } = delta.kind === 'remove' ? delta : delta.value;
+      if (typeof delta !== 'object' || delta === null) return false;
+      const { kind } = delta;
+      if (kind !== 'insert' && kind !== 'refresh' && kind !== 'remove') return false;
+      const value = kind === 'remove' ? delta : delta.value;
+      if (typeof value !== 'object' || value === null) return false;
+      const { slot, generation } = value;
       if (!validSlot(slot) || !validGeneration(generation) || prepared.has(slot)) return false;
       const currentGeneration = arena.generations[slot] ?? 0;
       const active = arena.active[slot];

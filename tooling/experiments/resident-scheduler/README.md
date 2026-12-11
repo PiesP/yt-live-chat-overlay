@@ -25,15 +25,17 @@ A product trial needs a distinct resident geometry/reservation and drain-ownersh
 ## Resident collision reservations
 
 The second, independent component retains committed motion plans and per-lane
-numeric membership ordered by visible exit across placement checks. Both renderers currently collect
-eligible neighbors into a Set and reconstruct each visited motion plan before
-checking the shared row and affine-motion comparators. This trial computes
-the motion plan on update and skips the prefix whose visible exit is at or
+numeric membership ordered by visible exit across placement checks. Both
+renderers currently collect neighboring lane members into a Set. They skip
+members with sufficient vertical clearance, reconstruct motion for each
+remaining member they examine, and stop at the first blocker. This trial computes the
+motion plan on update and skips the prefix whose visible exit is at or
 before the candidate's earliest relevant time. The protected comparator
 requires a nonempty common visible interval, so this conservative cutoff
 does not remove a possible collision. The exact comparator handles the
-remaining slots, each at most once per query. It uses the supported maximum active message count (300) and admits up to 1,024
-lanes in the experimental index.
+remaining slots, each at most once per query. It uses the supported maximum
+active message count (300) and admits up to 1,024 lanes in the experimental
+index.
 
 The host publishes a complete geometry snapshot under a new epoch for resize,
 mode changes, pause reflow, and seek. Within an epoch, each contiguous revision
