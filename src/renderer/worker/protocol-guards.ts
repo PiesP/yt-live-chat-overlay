@@ -119,6 +119,17 @@ function isSafeConfig(value: unknown): value is Record<string, unknown> {
 }
 
 /** Validate cumulative state sent from the renderer Worker to the main thread. */
+function validUncertainPresentationTotal(value: Record<string, unknown>): boolean {
+  if (!hasOwn(value, 'totalPresentationUnknown')) return true;
+  const { totalPresentationUnknown, totalRendered, totalPresented = 0 } = value;
+  return (
+    isNonNegativeSafeInteger(totalPresentationUnknown) &&
+    isNonNegativeSafeInteger(totalRendered) &&
+    isNonNegativeSafeInteger(totalPresented) &&
+    totalPresentationUnknown <= totalRendered - totalPresented
+  );
+}
+
 export function isValidWorkerStatsMessage(value: unknown): value is WorkerStatsMessage {
   if (!isRecord(value) || value.type !== 'stats') return false;
   if (Object.hasOwn(value, 'dropReasons')) {
@@ -143,6 +154,7 @@ export function isValidWorkerStatsMessage(value: unknown): value is WorkerStatsM
     (!hasOwn(value, 'totalPresented') ||
       (isNonNegativeSafeInteger(value.totalPresented) &&
         value.totalPresented <= value.totalRendered)) &&
+    validUncertainPresentationTotal(value) &&
     isNonNegativeSafeInteger(value.totalDrops) &&
     isNonNegativeSafeInteger(value.processedBatchSequence) &&
     isFiniteNonNegative(value.laneUtilization) &&
@@ -209,7 +221,10 @@ function isValidActiveMotion(value: unknown): value is WorkerActiveMotion {
     value.fadeStartEpochMs <= Number.MAX_SAFE_INTEGER &&
     isNonNegativeSafeInteger(value.speedTier) &&
     value.speedTier <= 3 &&
-    (!hasOwn(value, 'wasPresented') || typeof value.wasPresented === 'boolean')
+    (!hasOwn(value, 'wasPresented') || typeof value.wasPresented === 'boolean') &&
+    (!hasOwn(value, 'hasUndrawnPayload') ||
+      (typeof value.hasUndrawnPayload === 'boolean' &&
+        (!value.hasUndrawnPayload || value.wasPresented === true)))
   );
 }
 
@@ -261,6 +276,7 @@ export function isValidWorkerMessageSnapshot(value: unknown): value is WorkerMes
           (isNonNegativeSafeInteger(value.totalRendered) &&
             value.totalPresented <= value.totalRendered)))) &&
     (!hasOwn(value, 'epoch') || isNonNegativeSafeInteger(value.epoch)) &&
+    validUncertainPresentationTotal(value) &&
     (!hasOwn(value, 'motionSnapshot') ||
       (isNonNegativeSafeInteger(value.epoch) &&
         isValidMotionSnapshot(value.motionSnapshot, value.activeMessageIds)))
@@ -386,6 +402,12 @@ function validateAddMessages(data: Record<string, unknown>): boolean {
     if (!isFiniteNonNegative(msg.height)) return false;
     if (!isFiniteNumber(msg.priority)) return false;
     if (hasOwn(msg, 'trackDrops') && typeof msg.trackDrops !== 'boolean') return false;
+    if (
+      hasOwn(msg, 'presentationAccounting') &&
+      msg.presentationAccounting !== 'reported' &&
+      msg.presentationAccounting !== 'unknown'
+    )
+      return false;
     if (getRenderMessageResourceViolation(msg)) return false;
   }
 

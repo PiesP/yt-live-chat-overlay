@@ -111,7 +111,12 @@ import {
 } from '@renderer/layout/row-geometry';
 import { getMessagePriority } from '@renderer/message-priority';
 import { RenderPauseState } from '@renderer/render-pause-state';
-import type { ConnectionStatus, RuntimeRenderer } from '@renderer/renderer-contracts';
+import type {
+  ConnectionStatus,
+  RendererPendingAccounting,
+  RendererPendingMessage,
+  RuntimeRenderer,
+} from '@renderer/renderer-contracts';
 import {
   computeAgeFadeRate,
   computeInvFadeDuration,
@@ -215,6 +220,8 @@ export class CanvasRenderer implements RuntimeRenderer {
   private _destroyed = false;
   /** Prevent concurrent Worker recovery attempts from replacing the canvas twice. */
   private fallbackInProgress = false;
+  private fallbackSnapshot: Promise<WorkerRecoveryMessage[]> | null = null;
+  private retiringForRestart = false;
   /** A transferred canvas could not yet be replaced with a usable main-thread canvas. */
   private fallbackRecoveryFailed = false;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -933,6 +940,19 @@ export class CanvasRenderer implements RuntimeRenderer {
   // ── Message ingress ──────────────────────────────────────────────────
 
   addMessage(message: ChatMessage): void {
+    this.ingestRendererMessage(message);
+  }
+
+  /** Restore queue ownership without applying the original ingress gates again. */
+  requeueAdmittedMessage(message: ChatMessage, accounting: RendererPendingAccounting): void {
+    this.ingestRendererMessage(message, accounting);
+  }
+
+  private ingestRendererMessage(
+    message: ChatMessage,
+    previousAccounting?: RendererPendingAccounting
+  ): void {
+    if (this.retiringForRestart) return;
     const resourceViolation = getRenderMessageResourceViolation(message);
     if (resourceViolation) {
       log.debug('renderer.message-skip', {
@@ -941,24 +961,34 @@ export class CanvasRenderer implements RuntimeRenderer {
       });
       return;
     }
+    const presentationAccounting = previousAccounting?.presentationAccounting;
     if (message.actionType === 'replace' && message.id) {
+      if (this.pauseState.replaceBufferedMessage(message)) {
+        if (this.fallbackInProgress || this.fallbackRecoveryFailed || this.workerManager.isActive) {
+          this.lastRenderActivity = performance.now();
+        } else if (!previousAccounting) {
+          this.isMessageAllowed(message);
+        }
+        return;
+      }
       if (this.fallbackInProgress || this.fallbackRecoveryFailed) {
-        this.enqueueFallbackIngress(message, false);
+        this.enqueueFallbackIngress(message, false, presentationAccounting);
         this.lastRenderActivity = performance.now();
         return;
       }
       if (this.workerManager.isActive) {
-        this.workerManager.sendToWorker(message, message.id, false);
+        this.workerManager.sendToWorker(message, message.id, false, presentationAccounting);
         this.lastRenderActivity = performance.now();
         return;
       }
-      if (this.replaceMainThreadMessage(message)) return;
+      if (this.replaceMainThreadMessage(message, presentationAccounting)) return;
     }
 
-    if (!this.isMessageAllowed(message)) return;
+    if (previousAccounting === undefined && !this.isMessageAllowed(message)) return;
+    const trackDrops = previousAccounting?.trackDrops ?? true;
 
     if (this.fallbackInProgress || this.fallbackRecoveryFailed) {
-      this.enqueueFallbackIngress(message, true);
+      this.enqueueFallbackIngress(message, trackDrops, presentationAccounting);
       this.lastRenderActivity = performance.now();
       return;
     }
@@ -972,7 +1002,7 @@ export class CanvasRenderer implements RuntimeRenderer {
       // main-thread animation loop alive solely for Worker coordination.
       this.applyLaneDensityIfChanged();
       const msgId = message.id ?? `${message.timestamp}-${++fallbackMessageIdCounter}`;
-      this.workerManager.sendToWorker(message, msgId);
+      this.workerManager.sendToWorker(message, msgId, trackDrops, presentationAccounting);
       this.lastRenderActivity = performance.now();
 
       return;
@@ -983,17 +1013,21 @@ export class CanvasRenderer implements RuntimeRenderer {
     // Enqueue through main-thread pendingQueue so lane allocation and
     // collision detection run during renderFrame.  The placed message
     // is drawn by the main-thread canvas pipeline.
-    this.enqueueMessage(message, true);
+    this.enqueueMessage(message, trackDrops, presentationAccounting);
   }
 
   /** Upsert a same-ID replacement already owned by the main-thread renderer. */
-  private replaceMainThreadMessage(message: ChatMessage): boolean {
+  private replaceMainThreadMessage(
+    message: ChatMessage,
+    previousPresentation?: RendererPendingAccounting['presentationAccounting']
+  ): boolean {
     const id = message.id;
     if (!id) return false;
 
     const pending = this.pendingQueue.toArray().find((entry) => entry.id === id);
     if (pending) {
-      const presentationAccounting = this.recoveredPresentationAccounting.get(pending);
+      const presentationAccounting =
+        this.recoveredPresentationAccounting.get(pending) ?? previousPresentation;
       this.recoveredPresentationAccounting.delete(pending);
       this.pendingQueue.removeAll([pending]);
       this.dimensionCache.delete(id);
@@ -1020,6 +1054,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.activeBidiPlans.delete(id);
     active.message = message;
     active.renderMessage = message;
+    if (active.wasPresented) active.hasUndrawnPayload = true;
     active.ghostText = getDisplayText(message.content);
     active.translatedText = null;
     delete active.translatedRenderMessage;
@@ -1263,16 +1298,60 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   /** Drain all pending queue messages for re-injection (used by overlay refresh). */
-  drainPendingQueue(): ChatMessage[] {
-    const messages: ChatMessage[] = [];
+  drainPendingQueue(): RendererPendingMessage[] {
+    const messages: RendererPendingMessage[] = [];
     while (!this.pendingQueue.isEmpty) {
-      const msg = this.pendingQueue.dequeue();
-      if (msg) messages.push(msg);
+      const message = this.pendingQueue.dequeue();
+      if (message) {
+        const presentationAccounting = this.recoveredPresentationAccounting.get(message);
+        this.recoveredPresentationAccounting.delete(message);
+        messages.push({
+          message,
+          trackDrops: this.trackedPendingMessages.delete(message),
+          ...(presentationAccounting && { presentationAccounting }),
+        });
+      }
     }
     this.drainCursors.clear();
     this.drainResumePriority = undefined;
     this.higherPrioritySuccesses = 0;
     return messages;
+  }
+
+  /** Transfer payloads that the retiring renderer has not drawn. */
+  async takePendingForRestart(): Promise<RendererPendingMessage[]> {
+    if (this._destroyed || this.retiringForRestart) return [];
+    this.retiringForRestart = true;
+    this.pause();
+    this.workerManager.setActive(false);
+
+    const active = new Set(this.activeMessages.map(({ message }) => message));
+    const queued = this.drainPendingQueue().filter(({ message }) => !active.has(message));
+    for (const entry of this.activeMessages) {
+      if (entry.wasPresented && !entry.hasUndrawnPayload) continue;
+      const presentationAccounting = entry.wasPresented
+        ? 'reported'
+        : entry.presentationAccountingUnknown
+          ? 'unknown'
+          : undefined;
+      queued.push({
+        message: entry.message,
+        trackDrops: false,
+        ...(presentationAccounting && { presentationAccounting }),
+      });
+    }
+
+    const recovered = await (this.fallbackSnapshot ?? this.workerManager.snapshotMessages());
+    if (this._destroyed) return [];
+    const buffered = this.pauseState.takeVideoBuffer().map((message) => ({
+      message,
+      trackDrops: false,
+    }));
+    return this.mergeRecoveredMessages(recovered, [
+      ...queued,
+      ...buffered,
+      ...this.drainFallbackIngress(),
+    ]).filter(({ activeMotion }) => !activeMotion?.wasPresented || activeMotion.hasUndrawnPayload);
   }
 
   /** Clear all active messages (used by overlay refresh). */
@@ -1882,8 +1961,15 @@ export class CanvasRenderer implements RuntimeRenderer {
         const revision = this.pendingQueue.mutationRevision;
         lastYield = await yieldIfOverBudgetAsync(yieldNow, lastYield, ASYNC_DRAIN_WORK_BUDGET_MS);
 
-        // The render loop will select fresh candidates after edits or reset.
-        if (this._destroyed || this.pendingQueue.mutationRevision !== revision) return;
+        // Edits invalidate the snapshot, and a retiring renderer transfers
+        // ownership of the remaining queue before it is destroyed.
+        if (
+          this._destroyed ||
+          this.retiringForRestart ||
+          this.pendingQueue.mutationRevision !== revision
+        ) {
+          return;
+        }
       }
 
       this.finalizeDrainBatch(batch);
@@ -2187,7 +2273,10 @@ export class CanvasRenderer implements RuntimeRenderer {
           cm.trackDrops = this.trackedPendingMessages.has(message);
           const presentationAccounting = this.recoveredPresentationAccounting.get(message);
           this.recoveredPresentationAccounting.delete(message);
-          if (presentationAccounting === 'reported') cm.wasPresented = true;
+          if (presentationAccounting === 'reported') {
+            cm.wasPresented = true;
+            cm.hasUndrawnPayload = true;
+          }
           if (presentationAccounting === 'unknown') cm.presentationAccountingUnknown = true;
           this.activeMessages.push(cm);
           const slotCount = placement.slotCount;
@@ -2827,7 +2916,9 @@ export class CanvasRenderer implements RuntimeRenderer {
           message.motion = motion;
           message.trackDrops = saved.trackDrops ?? entry.trackDrops;
           message.fadeStartTime = fadeStartTime;
-          message.wasPresented = saved.wasPresented === true;
+          message.wasPresented =
+            saved.wasPresented === true || entry.presentationAccounting === 'reported';
+          if (saved.hasUndrawnPayload) message.hasUndrawnPayload = true;
           message.presentationAccountingUnknown = entry.presentationAccounting === 'unknown';
           message.slotCount = saved.laneSlotCount;
           this.activeMessages.push(message);
@@ -2906,7 +2997,7 @@ export class CanvasRenderer implements RuntimeRenderer {
    * Called when the Worker is unrecoverable (dead or canvas context lost).
    */
   fallbackToMainThread(reason: string): void {
-    if (this._destroyed || this.fallbackInProgress) return;
+    if (this._destroyed || this.fallbackInProgress || this.retiringForRestart) return;
     this.fallbackInProgress = true;
     // Atomically stop routing new ingress to the failed Worker. snapshotMessages
     // still uses the retained Worker reference while new messages enter the
@@ -2914,10 +3005,12 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.workerManager.setActive(false);
     log.info('renderer.fallback.started', { reason });
 
-    void this.workerManager
-      .snapshotMessages()
+    this.workerManager.setPaused(true);
+    const snapshot = this.workerManager.snapshotMessages();
+    this.fallbackSnapshot = snapshot;
+    void snapshot
       .then((messages) => {
-        if (this._destroyed) return;
+        if (this._destroyed || this.retiringForRestart) return;
 
         this.workerManager.destroy();
         this.workerManager.setActive(false);
@@ -3000,6 +3093,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         });
       })
       .finally(() => {
+        if (this.fallbackSnapshot === snapshot) this.fallbackSnapshot = null;
         this.fallbackInProgress = false;
       });
   }
@@ -3355,7 +3449,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   resume(): void {
-    if (!this.isPaused) return;
+    if (this.retiringForRestart || !this.isPaused) return;
     const intervals = this.computePendingQueueIntervals();
     if (intervals.length > 0) this.burstDetector.resumeWithSamples(intervals);
     else this.burstDetector.resume();
@@ -3376,7 +3470,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   resumeForVideo(): void {
-    if (!this.pauseState.endVideoPause()) return;
+    if (this.retiringForRestart || !this.pauseState.endVideoPause()) return;
     if (document.visibilityState === 'visible') {
       if (this.isPaused) this.resume();
       else if (!this.isUserPaused) {

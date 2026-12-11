@@ -51,9 +51,21 @@ export class RenderPauseState {
   /** A paused video rejects admission but retains a bounded replay buffer. */
   bufferIfVideoPaused(message: ChatMessage): boolean {
     if (!this.isVideoPaused) return false;
-    if (this.videoBuffer.length < RenderPauseState.VIDEO_BUFFER_MAX) {
+    if (
+      this.videoBuffer.length < RenderPauseState.VIDEO_BUFFER_MAX &&
+      (!message.id || !this.videoBuffer.some((entry) => entry.id === message.id))
+    ) {
       this.videoBuffer.push(message);
     }
+    return true;
+  }
+
+  /** Replace a payload in the bounded buffer without moving its replay slot. */
+  replaceBufferedMessage(message: ChatMessage): boolean {
+    if (!this.isVideoPaused || !message.id) return false;
+    const index = this.videoBuffer.findIndex((entry) => entry.id === message.id);
+    if (index < 0) return false;
+    this.videoBuffer[index] = message;
     return true;
   }
 

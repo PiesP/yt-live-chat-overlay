@@ -747,6 +747,14 @@ describe('renderer worker protocol guards', () => {
   });
 
   it('bounds presented counters and recovery presentation flags', () => {
+    for (const totalPresentationUnknown of [-1, 0.5, '1', 2]) {
+      const totals = { totalRendered: 2, totalPresented: 1, totalPresentationUnknown };
+      expect(isValidWorkerStatsMessage(validStats(totals))).toBe(false);
+      expect(isValidWorkerMessageSnapshot(validSnapshot(totals))).toBe(false);
+    }
+    const totals = { totalRendered: 2, totalPresented: 1, totalPresentationUnknown: 1 };
+    expect(isValidWorkerStatsMessage(validStats(totals))).toBe(true);
+    expect(isValidWorkerMessageSnapshot(validSnapshot(totals))).toBe(true);
     expect(isValidWorkerStatsMessage(validStats({ totalRendered: 2, totalPresented: 1 }))).toBe(
       true
     );
@@ -773,6 +781,17 @@ describe('renderer worker protocol guards', () => {
         })
       )
     ).toBe(false);
+    for (const [wasPresented, hasUndrawnPayload, accepted] of [
+      [true, true, true],
+      [false, true, false],
+      [true, 'yes', false],
+    ]) {
+      expect(
+        isValidWorkerMessageSnapshot(
+          snapshotWithMotion({ activeMotions: [validMotion({ wasPresented, hasUndrawnPayload })] })
+        )
+      ).toBe(accepted);
+    }
   });
 
   it('validates drop-reason totals and rejects malformed reason records', () => {
