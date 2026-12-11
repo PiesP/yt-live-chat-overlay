@@ -31,10 +31,16 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
   /** Known priority levels sorted descending for efficient dequeue scan. */
   private priorityLevels: number[] = [];
   private _size = 0;
+  private _mutationRevision = 0;
 
   /** Total number of messages across all buckets. */
   get size(): number {
     return this._size;
+  }
+
+  /** Changes when queued membership changes or the queue is explicitly cleared. */
+  get mutationRevision(): number {
+    return this._mutationRevision;
   }
 
   /** Whether the queue has any messages. */
@@ -59,6 +65,7 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
     entry.msgs[index] = undefined;
     entry.offset = index + 1;
     this._size--;
+    this._mutationRevision++;
     this.reclaimConsumed(entry);
     return message;
   }
@@ -77,6 +84,7 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
     }
     entry.msgs.push(message);
     this._size++;
+    this._mutationRevision++;
   }
 
   /**
@@ -187,6 +195,7 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
     }
 
     this._size -= removed;
+    if (removed > 0) this._mutationRevision++;
     return removed;
   }
 
@@ -195,6 +204,7 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
     this.buckets.clear();
     this.priorityLevels = [];
     this._size = 0;
+    this._mutationRevision++;
   }
 
   /**
@@ -221,6 +231,7 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
    */
   trim(maxSize: number): void {
     if (this._size <= maxSize) return;
+    this._mutationRevision++;
     let toRemove = this._size - maxSize;
     for (let i = this.priorityLevels.length - 1; i >= 0 && toRemove > 0; i--) {
       const prio = this.priorityLevels[i];

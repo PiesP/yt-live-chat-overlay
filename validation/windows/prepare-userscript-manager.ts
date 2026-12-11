@@ -48,11 +48,11 @@ export function assertQualifiedRuntime(
   )
 ): void {
   if (
-    selectedVersion !== '26.13.1\n' ||
-    version !== '26.13.1' ||
+    selectedVersion !== '26.15.0\n' ||
+    version !== '26.15.0' ||
     typeof zipApi.ZipEntry?.read !== 'function'
   ) {
-    throw new Error('Userscript manager preparation requires the pinned Node 26.13.1 ZIP runtime.');
+    throw new Error('Userscript manager preparation requires the pinned Node 26.15.0 ZIP runtime.');
   }
 }
 
