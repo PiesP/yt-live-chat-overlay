@@ -191,18 +191,23 @@ function hasValidWorkerCapacity(value: Record<string, unknown>): boolean {
 }
 
 function hasValidAdmissionOutcomes(outcomes: unknown): outcomes is WorkerBatchReceipt['outcomes'] {
-  return (
-    Array.isArray(outcomes) &&
-    outcomes.length > 0 &&
-    outcomes.length <= MAX_ADD_MESSAGES_PER_BATCH &&
-    outcomes.every(
-      (outcome) =>
-        isRecord(outcome) &&
-        typeof outcome.id === 'string' &&
-        outcome.id.length > 0 &&
-        typeof outcome.accepted === 'boolean'
+  if (
+    !Array.isArray(outcomes) ||
+    outcomes.length === 0 ||
+    outcomes.length > MAX_ADD_MESSAGES_PER_BATCH
+  )
+    return false;
+
+  for (const outcome of outcomes) {
+    if (
+      !isRecord(outcome) ||
+      typeof outcome.id !== 'string' ||
+      outcome.id.length === 0 ||
+      typeof outcome.accepted !== 'boolean'
     )
-  );
+      return false;
+  }
+  return true;
 }
 
 export function isValidWorkerBatchReceipt(value: unknown): value is WorkerBatchReceipt {

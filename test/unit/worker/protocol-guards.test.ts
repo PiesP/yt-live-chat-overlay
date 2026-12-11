@@ -9,6 +9,7 @@ import {
 import { RenderWorkerManager } from '@renderer/worker/manager';
 import {
   isValidControlMessage,
+  isValidWorkerBatchAdmissionPrefix,
   isValidWorkerBatchReceipt,
   isValidWorkerClearStateAck,
   isValidWorkerErrorMessage,
@@ -838,6 +839,27 @@ describe('renderer worker protocol guards', () => {
       isValidWorkerBatchReceipt({
         ...receipt,
         admittedMessages: MAX_ADD_MESSAGES_PER_BATCH + 1,
+      })
+    ).toBe(false);
+  });
+
+  it('rejects missing input slots in full and partial admission outcomes', () => {
+    const prefix = {
+      type: 'batchAdmissionPrefix',
+      epoch: 0,
+      batchSequence: 1,
+      outcomes: [{ id: 'refused', accepted: false }],
+    };
+    expect(isValidWorkerBatchAdmissionPrefix(prefix)).toBe(true);
+    prefix.outcomes.length = 2;
+    expect(isValidWorkerBatchAdmissionPrefix(prefix)).toBe(false);
+    expect(
+      isValidWorkerBatchReceipt({
+        ...prefix,
+        type: 'batchReceipt',
+        pendingQueueDepth: 1,
+        admittedMessages: 0,
+        minimumPendingPriority: 2,
       })
     ).toBe(false);
   });
