@@ -21,3 +21,44 @@ OVERLAY_RESIDENT_PENDING_WASM=/absolute/scratch/pending-selector.wasm \
 The stock oracle uses the production selector, ordinary-service rule and interrupted-priority rule over a seeded 350-frame selection tape. Fixed checks cover the supported priorities, ordering, omission, capacity, deferral, same-priority replacement, reset and stale generations. The optional Rust arm separately executes the compiled selection and copy-only calls on the same expected values. The tape models interrupted work by selecting a deterministic attempt count. It supplies no wall-clock timing, resolved lane/motion parity, continuous compositor evidence or live service results.
 
 A product trial needs a distinct resident geometry/reservation and drain-ownership design, a qualified independent stock run, and the original Main/Worker budget, service, presentation and performance gates.
+
+## Resident collision reservations
+
+The second, independent component retains committed motion plans and per-lane
+numeric membership ordered by visible exit across placement checks. Both renderers currently collect
+eligible neighbors into a Set and reconstruct each visited motion plan before
+checking the shared row and affine-motion comparators. This trial computes
+the motion plan on update and skips the prefix whose visible exit is at or
+before the candidate's earliest relevant time. The protected comparator
+requires a nonempty common visible interval, so this conservative cutoff
+does not remove a possible collision. The exact comparator handles the
+remaining slots, each at most once per query. It uses the supported maximum active message count (300) and admits up to 1,024
+lanes in the experimental index.
+
+The host publishes a complete geometry snapshot under a new epoch for resize,
+mode changes, pause reflow, and seek. Within an epoch, each contiguous revision
+applies a bounded batch with at most one mutation per slot. Duplicate,
+skipped, stale, and malformed operations refuse the batch before publication.
+Queries require the exact committed epoch and revision. Inserts fence reused
+slots by generation, refreshes preserve the live generation, and removals
+require the live generation to match. Hosts that cannot express a boundary
+with these inputs need an explicit fallback before using the prototype.
+
+```bash
+source /home/piesp/.config/shell/env.sh
+vp test run --project=unit test/unit/core/resident-reservations.test.ts \
+  test/unit/core/message-schedule.test.ts test/unit/core/message-reflow.test.ts
+```
+
+The test oracle recreates the protected Main/Worker per-lane collection and
+uses the production geometry and motion functions over a seeded tape of
+5,120 candidate queries. The tests separately cover the exact vertical
+epsilon, horizontal headway and visible-interval boundaries, atomic residency
+across a synthetic yield, an invalid seed, duplicate/missing mutations, and
+resize and seek invalidation. Operation-count controls exercise 300 active
+entries, a full retirement delta, a late blocker after 299 expired entries
+and reuse of a computed plan. Counts establish
+the current boundary's work shape. The experiment does not send actual
+Worker messages, change render or timing policy, or perform an installed
+product measurement. The pending-selection Rust/WASM artifact and this
+TypeScript geometry trial are separate experimental arms.
