@@ -18,7 +18,7 @@ trustPolicyIgnoreAfter: 525600
 catalog:
   vite: npm:@voidzero-dev/vite-plus-core@8.4.0
   vitest: 5.1.2
-  vite-plus: 1.9.0
+  vite-plus: 1.10.0
   '@vitest/coverage-v8': 5.1.2
   '@vitest/browser-playwright': 5.1.2
 overrides:
