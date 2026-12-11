@@ -14,6 +14,7 @@ import {
 } from './chrome-install.ts';
 import { readCloneReaderSelector } from './clone-reader-retirement.ts';
 import { runFirefoxInstallation } from './firefox-install.ts';
+import { readReplayRewindSelector } from './replay-rewind-retry.ts';
 
 type LiveObservation = { mode: 'duration'; duration_seconds: 1200 };
 type InstallationOptions = {
@@ -43,6 +44,13 @@ export function validateLiveObservation(value: unknown = null): LiveObservation 
 
 export async function run(options: InstallationOptions) {
   const liveObservation = validateLiveObservation(options.liveObservation);
+  if (await readReplayRewindSelector(options.root)) {
+    assert.equal(options.browserName, 'msedge', 'Replay rewind requires installed Edge');
+    assert.equal(options.installation, 'extension', 'Replay rewind requires the extension');
+    assert.equal(options.headless ?? false, false, 'Replay rewind requires headed Edge');
+    assert.equal(liveObservation, null, 'Replay rewind cannot use duration observation');
+    assert.deepEqual(options.liveUrls ?? [], [], 'Replay rewind cannot use public URLs');
+  }
   if (await readCompositionRuntimeSelector(options.root)) {
     assert.equal(options.browserName, 'msedge', 'Composition runtime requires installed Edge');
     assert.equal(options.installation, 'extension', 'Composition runtime requires the extension');
