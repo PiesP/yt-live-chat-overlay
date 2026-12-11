@@ -90,6 +90,7 @@ import {
   runManagerUpgrade,
 } from './release-upgrade/upgrade.ts';
 import { ReplayImageObserver } from './replay-image-observer.ts';
+import { readReplayRewindSelector, runReplayRewindRetry } from './replay-rewind-retry.ts';
 import {
   readInstalledTranslationWorkerSelector,
   runInstalledTranslationWorkerFixture,
@@ -340,6 +341,7 @@ type ChromeResult<Live = LiveObservation> = {
   nativePlayerBoundaries?: Awaited<ReturnType<typeof runNativePlayerBoundaries>> | null;
   acquisitionBoundaries?: Awaited<ReturnType<typeof runAcquisitionBoundaries>> | null;
   chatRequestDeadline?: Awaited<ReturnType<typeof runChatRequestDeadline>> | null;
+  replayRewindRetry?: Awaited<ReturnType<typeof runReplayRewindRetry>>;
   recoveryContinuity?: Awaited<ReturnType<typeof runRecoveryContinuityFixture>> | null;
   mainImageRecovery?: Awaited<ReturnType<typeof runMainImageRecoveryFixture>> | null;
   userscriptUpgrade?: UpgradeResult | null;
@@ -2675,6 +2677,14 @@ export async function runChromeInstallation({
     'At most three live URLs can run within the guest deadline'
   );
   const requestDeadlineSelected = await readChatRequestDeadlineSelector(root);
+  const replayRewindSelected = await readReplayRewindSelector(root);
+  if (replayRewindSelected) {
+    assert.equal(browserName, 'msedge', 'Replay rewind requires installed Edge');
+    assert.equal(installation, 'extension', 'Replay rewind requires the extension');
+    assert.equal(headless, false, 'Replay rewind requires headed Edge');
+    assert.equal(liveObservation, null, 'Replay rewind cannot use duration observation');
+    assert.deepEqual(liveUrls, [], 'Replay rewind cannot use public URLs');
+  }
   const focusedScenario = await readFocusedScenario(root);
   const opacitySelected = focusedScenario === 'settings-opacity';
   const installedViewingSelected = await readInstalledViewingTaskSelector(root);
@@ -2842,6 +2852,12 @@ export async function runChromeInstallation({
   try {
     const extensionUpgradeInput =
       installation === 'extension' ? await readExtensionUpgradeInput(root) : null;
+    if (replayRewindSelected)
+      assert.equal(
+        extensionUpgradeInput,
+        null,
+        'Replay rewind requires a fresh extension installation'
+      );
     if (opacitySelected)
       assert.equal(extensionUpgradeInput, null, 'Opacity fixture cannot run an upgrade');
     if (
@@ -2992,6 +3008,17 @@ export async function runChromeInstallation({
         result.videoPiP.status,
         'passed',
         'Installed Chromium native API fixture failed'
+      );
+      return result;
+    }
+    if (replayRewindSelected) {
+      assert(extensionId, 'Replay rewind requires an installed extension ID');
+      result.replayRewindRetry = await runReplayRewindRetry(
+        context,
+        root,
+        output,
+        extensionId,
+        replayRewindSelected
       );
       return result;
     }
