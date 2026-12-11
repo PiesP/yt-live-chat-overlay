@@ -228,6 +228,8 @@ class ReplayChatDriver implements ScheduledChatSessionDriver {
     if (this.replayMode === 'playerSeek') {
       mainPollSucceeded = await this.pollPlayerSeekReplay(playback, signal);
     } else if (this.replayMode === 'continuation') {
+      // The seek owns the sequential token until its immediate fetch settles.
+      if (this.seekAbortController) return;
       mainPollSucceeded = await this.pollContinuationReplay(playback.offsetMs, signal);
     }
 
@@ -452,10 +454,21 @@ class ReplayChatDriver implements ScheduledChatSessionDriver {
     this.lastReplayRequestedOffsetMs = offsetMs;
     this.replayConsecutiveFailures = 0;
     this.replayTotalFailuresSinceSuccess = 0;
+    if (shouldRestartContinuation) {
+      // Make the initial token the next poll target before requesting it. A
+      // failed rewind must never resume the continuation from before the seek.
+      this.replayContinuation = this.session.getBootstrap()?.initialContinuation ?? null;
+      this.replayFallbackLastOffsetMs = -1;
+      this.replayNextAllowedFetchAt = 0;
+    }
 
     // Cancel in-flight prefetch — new one starts from seek position below.
     this.stopPrefetch();
-    this.getOnSeek()?.();
+    try {
+      this.getOnSeek()?.();
+    } catch (error: unknown) {
+      log.warn('chat.replay.seek-callback-failed', { error: String(error) });
+    }
 
     if (this.replayMode === 'playerSeek' && this.replayPlayerSeekContinuation) {
       void (async () => {
@@ -485,11 +498,12 @@ class ReplayChatDriver implements ScheduledChatSessionDriver {
           } else {
             await this.pollContinuationReplay(offsetMs, seekSignal, gen);
           }
-          if (gen !== this.seekGeneration) return;
         } catch (error: unknown) {
           if (!isAbortError(error)) {
             log.debug('chat.replay.continuation-failed', { error: String(error) });
           }
+        } finally {
+          if (gen === this.seekGeneration) this.seekAbortController = null;
         }
       })();
     }
@@ -676,26 +690,13 @@ class ReplayChatDriver implements ScheduledChatSessionDriver {
     signal?: AbortSignal,
     generation = this.seekGeneration
   ): Promise<boolean> {
-    const initialContinuation = this.session.getBootstrap()?.initialContinuation;
-    if (!initialContinuation) return false;
-
-    const initialPayload = await this.requestReplayPayload(initialContinuation, signal);
-    if (generation !== this.seekGeneration || !initialPayload) return false;
-
     const minimumOffsetMs = Math.max(0, offsetMs - REPLAY_PREFETCH_WINDOW_MS);
-    this.replayContinuation = extractReplayContinuation(initialPayload.continuations);
-    this.replayFallbackLastOffsetMs = this.appendReplayEvents(
-      extractChatEvents(
-        initialPayload.actions,
-        this.session.getSettings,
-        undefined,
-        this.session.isKnownReplacementTarget
-      ),
-      minimumOffsetMs
+    const fetchedInitialPage = await this.fetchNextReplayFallbackBatch(
+      minimumOffsetMs,
+      signal,
+      generation
     );
-    this.replayConsecutiveFailures = 0;
-    this.replayTotalFailuresSinceSuccess = 0;
-    this.replayNextAllowedFetchAt = 0;
+    if (generation !== this.seekGeneration || !fetchedInitialPage) return false;
 
     let batchesFetched = 0;
     while (

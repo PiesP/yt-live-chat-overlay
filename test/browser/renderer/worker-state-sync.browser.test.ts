@@ -190,6 +190,7 @@ function initializedManager(
     onMessagesDropped: vi.fn(),
     onMessagesRendered: vi.fn(),
     onMessagesPresented: vi.fn(),
+    onPresentationAttributionUnknown: vi.fn(),
     updateActiveMessages: vi.fn(),
     updateQueueDepth: vi.fn(),
     updateLaneUtilization: vi.fn(),
@@ -723,6 +724,17 @@ describe('Worker renderer state synchronization', () => {
           ],
         },
       } as MessageEvent);
+      renderer.handleMessage({ data: { type: 'snapshotMessages', requestId: 16 } } as MessageEvent);
+      expect(
+        postMessage.mock.calls.findLast(
+          ([value]) => (value as { type?: string }).type === 'messageSnapshot'
+        )?.[0]
+      ).toMatchObject({
+        totalPresented: 1,
+        motionSnapshot: {
+          activeMotions: [{ id: 'present', wasPresented: true, hasUndrawnPayload: true }],
+        },
+      });
       internals.statsFrameCounter = 29;
       internals.renderFrame();
       internals.postStats(true);
@@ -733,14 +745,16 @@ describe('Worker renderer state synchronization', () => {
         )?.[0]
       ).toMatchObject({ messages: [{ id: 'present', text: 'full edit — other translation' }] });
       renderer.handleMessage({ data: { type: 'snapshotMessages', requestId: 17 } } as MessageEvent);
-      expect(
-        postMessage.mock.calls.findLast(
-          ([value]) => (value as { type?: string }).type === 'messageSnapshot'
-        )?.[0]
-      ).toMatchObject({
+      const snapshot = postMessage.mock.calls.findLast(
+        ([value]) => (value as { type?: string }).type === 'messageSnapshot'
+      )?.[0];
+      expect(snapshot).toMatchObject({
         totalRendered: 1,
         totalPresented: 1,
         motionSnapshot: { activeMotions: [{ id: 'present', wasPresented: true }] },
+      });
+      expect(snapshot).not.toMatchObject({
+        motionSnapshot: { activeMotions: [{ hasUndrawnPayload: true }] },
       });
     } finally {
       nowSpy.mockRestore();
@@ -853,6 +867,65 @@ describe('Worker renderer state synchronization', () => {
     });
   });
 
+  it.each([
+    [undefined, 1, 0],
+    ['reported', 0, 0],
+    ['unknown', 0, 1],
+  ] as const)(
+    'draws a transferred %s message with its original accounting',
+    async (accounting, proven, uncertain) => {
+      const settings = { ...DEFAULT_SETTINGS, danmakuMode: 'top' as const };
+      const { manager, worker, observability } = initializedManager(settings);
+      const renderer = initializedRenderer(settings);
+      coupleWorker(worker, renderer);
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+      try {
+        const original: ChatMessage = {
+          id: 'transferred',
+          text: 'original',
+          content: [{ type: 'text', content: 'original' }],
+          timestamp: 1,
+          kind: 'text',
+          authorType: 'normal',
+        };
+        expect(manager.sendToWorker(original, original.id, true, accounting)).toBe(true);
+        await flushMicrotasks();
+        const replacement: ChatMessage = {
+          ...original,
+          actionType: 'replace',
+          text: 'latest',
+          content: [{ type: 'text', content: 'latest' }],
+        };
+        expect(manager.sendToWorker(replacement, original.id, false)).toBe(true);
+        await flushMicrotasks();
+        for (const now of [10_000, 10_500, 10_800]) {
+          clock.mockReturnValue(now);
+          const frame = scheduledAnimationFrames.shift();
+          if (!frame) throw new Error('Expected a scheduled Worker frame');
+          frame(now);
+        }
+        const drawn = (renderer as unknown as { activeMessages: unknown[] }).activeMessages;
+        expect(drawn).toEqual([expect.objectContaining({ _lastDrawnFrame: expect.any(Number) })]);
+        const recovery = await manager.snapshotMessages(1_000);
+        expect(recovery).toEqual([
+          expect.objectContaining({
+            message: replacement,
+            presentationAccounting: 'reported',
+            activeMotion: expect.objectContaining({ wasPresented: true }),
+          }),
+        ]);
+        expect(observability.onMessagesPresented.mock.calls).toEqual(proven ? [[proven]] : []);
+        expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual(
+          uncertain ? [[uncertain]] : []
+        );
+      } finally {
+        clock.mockRestore();
+        manager.destroy();
+        postMessage.mockImplementation(() => undefined);
+      }
+    }
+  );
+
   it('reconciles cumulative stats once and publishes Worker-owned runtime state', () => {
     const { manager, observability, onStats, worker } = initializedManager();
     const first = { ...validStats(), totalPresented: 2 };
@@ -900,10 +973,12 @@ describe('Worker renderer state synchronization', () => {
       processedBatchSequence: 0,
       totalRendered: 2,
       totalPresented: 1,
+      totalPresentationUnknown: 1,
     });
     await expect(recovery).resolves.toEqual([]);
     expect(observability.onMessagesRendered.mock.calls).toEqual([[2]]);
     expect(observability.onMessagesPresented.mock.calls).toEqual([[1]]);
+    expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual([[1]]);
 
     worker.emitMessage({
       ...validStats(),
@@ -913,10 +988,44 @@ describe('Worker renderer state synchronization', () => {
       pendingMessageIds: [],
       totalRendered: 2,
       totalPresented: 1,
+      totalPresentationUnknown: 1,
       totalDrops: 0,
     });
     expect(observability.onMessagesRendered.mock.calls).toEqual([[2]]);
     expect(observability.onMessagesPresented.mock.calls).toEqual([[1]]);
+    expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual([[1]]);
+    manager.destroy();
+    worker.acknowledgeDestroy();
+  });
+
+  it('rejects contradictory draw totals and accepts consistent omitted values', async () => {
+    const { manager, observability, worker } = initializedManager();
+    const baseline = validStats();
+    worker.emitMessage({ ...baseline, totalRendered: 1, totalPresented: 1 });
+    worker.emitMessage({ ...baseline, totalRendered: 1, totalPresentationUnknown: 1 });
+
+    const recovery = manager.snapshotMessages(1_000);
+    const request = worker.postMessage.mock.calls
+      .map(([value]) => value as { type?: string; requestId?: number; epoch?: number })
+      .findLast((value) => value.type === 'snapshotMessages');
+    worker.emitMessage({
+      type: 'messageSnapshot',
+      requestId: request?.requestId,
+      epoch: request?.epoch,
+      activeMessageIds: [],
+      pendingMessageIds: [],
+      processedBatchSequence: 0,
+      totalRendered: 1,
+      totalPresented: 0,
+      totalPresentationUnknown: 1,
+    });
+    await expect(recovery).resolves.toEqual([]);
+    expect(observability.onPresentationAttributionUnknown).not.toHaveBeenCalled();
+
+    worker.emitMessage({ ...baseline, totalRendered: 2, totalPresentationUnknown: 1 });
+    expect(observability.onMessagesRendered.mock.calls).toEqual([[1], [1]]);
+    expect(observability.onMessagesPresented.mock.calls).toEqual([[1]]);
+    expect(observability.onPresentationAttributionUnknown.mock.calls).toEqual([[1]]);
     manager.destroy();
     worker.acknowledgeDestroy();
   });
@@ -1726,6 +1835,79 @@ describe('Worker renderer state synchronization', () => {
     ]);
     manager.destroy();
     worker.acknowledgeDestroy();
+  });
+
+  it('preserves presentation credit for a deferred same-ID replacement', async () => {
+    const { manager, worker } = initializedManager({ ...DEFAULT_SETTINGS, queueMaxSize: 1 });
+    const id = 'already-presented';
+    const message: ChatMessage = {
+      id,
+      text: 'Original text',
+      content: [{ type: 'text', content: 'Original text' }],
+      timestamp: 1,
+      kind: 'text',
+      authorType: 'normal',
+    };
+    const replacement = { ...message, text: 'Latest text', actionType: 'replace' as const };
+    expect(manager.sendToWorker(message, id)).toBe(true);
+    await flushMicrotasks();
+    worker.emitMessage({
+      type: 'batchReceipt',
+      epoch: 0,
+      batchSequence: 1,
+      pendingQueueDepth: 1,
+      admittedMessages: 1,
+      minimumPendingPriority: 0,
+    });
+    expect(manager.sendToWorker({ ...message, id: 'saturation-probe' })).toBe(true);
+    expect(manager.sendToWorker(replacement, id, false)).toBe(true);
+    const snapshot = manager.snapshotMessages(1_000);
+    const request = worker.postMessage.mock.calls
+      .map(([value]) => value as { type?: string; requestId?: number })
+      .findLast((value) => value.type === 'snapshotMessages');
+    try {
+      worker.emitMessage({
+        type: 'messageSnapshot',
+        requestId: request?.requestId,
+        epoch: 0,
+        activeMessageIds: [id],
+        pendingMessageIds: [],
+        processedBatchSequence: 1,
+        motionSnapshot: {
+          capturedAtEpochMs: 10_600,
+          effectiveNowEpochMs: 10_000,
+          isPaused: true,
+          viewportWidthPx: 640,
+          exitPaddingPx: 100,
+          activeMotions: [
+            {
+              id,
+              mode: 'scroll',
+              startX: 640,
+              width: 100,
+              height: 20,
+              y: 20,
+              laneIndex: 1,
+              laneSlotCount: 1,
+              durationMs: 5_000,
+              startEpochMs: 11_000,
+              fadeStartEpochMs: 10_900,
+              speedTier: 1,
+              wasPresented: true,
+            },
+          ],
+        },
+      });
+      const entries = await snapshot;
+      expect(entries.find((entry) => entry.message.id === id)).toEqual({
+        message: replacement,
+        trackDrops: false,
+        presentationAccounting: 'reported',
+      });
+    } finally {
+      manager.destroy();
+      worker.acknowledgeDestroy();
+    }
   });
 
   it('uses explicit ID-only requeue when the Worker snapshot epoch is stale', async () => {

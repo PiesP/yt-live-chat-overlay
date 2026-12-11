@@ -876,6 +876,27 @@ evidence of native tab occlusion, browser freezing, pixel equivalence between th
 renderers, or sustained live-site performance; the duration profile remains the native
 visible-hidden-visible observation.
 
+## Installed Edge replay rewind and retry
+
+Place exactly `{"scenario":"replay-rewind-retry"}` in the ignored
+`validation/windows/inputs/replay-rewind-retry.json` before running
+`--browser msedge --mode desktop --installation extension`. Use a fresh
+installation without other selectors, an extension-upgrade input, or public URLs.
+
+The fixture serves both advanced and terminal sequential continuations in
+separate pages. It holds the first rewind request for 1,100 ms, then sends an
+empty response. The retry must use the initial token, preserve one pending
+request at a time, and deliver the same message ID to the actual extension
+Worker in the new epoch. Matching Worker receipts and the updated accessible
+row are required. The overlay must stop and the Worker must acknowledge
+teardown before termination. The test uses a controlled mock clock and
+responses. Live YouTube and multi-failure backoff are separate.
+
+On the isolated original-behavior comparison checkout, add
+`"comparisonOnly":true` to request a regression reproduction. This arm requires
+the obsolete token on the advanced chain and no retry within five seconds on
+the terminal chain. Successful comparison execution reports `reproduced`.
+
 ## Installed application profiles
 
 The common Windows controller also supports opt-in `--installation extension`
@@ -1404,3 +1425,25 @@ and `locale-domains.json` retain the observations and cleanup. Review the PNGs
 with the controller's source/core, build/bundle hashes and installed browser
 version. This artifact fixture does not qualify extension installation,
 Translator model availability, live YouTube, or the unrelated native/PiP flows.
+
+## Installed Edge clone-reader retirement
+
+Place exactly `{"scenario":"clone-reader-retirement"}` in the ignored
+`validation/windows/inputs/clone-reader-retirement.json` and run installed Edge
+with `--browser msedge --mode desktop --installation extension`. Use a fresh
+extension installation without other selectors, extension-upgrade input, or public URLs.
+
+The fixture routes a private live-watch page and holds the original native
+Response stream open across a same-document navigation. It requires the
+installed overlay's clone reader to unlock and reach EOF before the original
+closes. It then checks the original Response identity and all 27 original
+bytes, zero source cancellations, and a working fetch wrapper in the next
+session. The extension's packaged scripts run unchanged. The receipt records
+the installation and bridge, the page outcome, and normal browser and profile
+cleanup. This fixture uses a controlled page with no live YouTube or media
+playback evidence.
+
+For an isolated comparison checkout known to contain the old behavior, add
+`"comparisonOnly":true` to the selector object. This arm requires the clone to
+remain locked until the original closes and reports reproduced. A reproduced
+comparison is evidence of the regression on that checkout.

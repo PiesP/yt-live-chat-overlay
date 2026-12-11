@@ -23,6 +23,7 @@
     "entry": "validation/windows/install-profile.ts",
     "assets": [
       "validation/windows/chrome-install.ts",
+      "validation/windows/clone-reader-retirement.ts",
       "validation/windows/chat-request-deadline.ts",
       "validation/windows/installed-viewing-tasks.ts",
       "validation/windows/translator-native-cancellation.ts",
@@ -67,6 +68,7 @@
       "validation/windows/canvas-recovery.ts",
       "validation/windows/native-player-boundaries.ts",
       "validation/windows/recovery-continuity.ts",
+      "validation/windows/replay-rewind-retry.ts",
       "validation/windows/live-content-prerequisite.ts",
       "validation/windows/fixture-settings.ts",
       "validation/windows/fixtures/autoplay-av.webm",

@@ -15,6 +15,7 @@
 import type { AccessibleChatMessage, ChatMessage, OverlaySettings } from '@app-types';
 import type { Overlay } from '@app/overlay';
 import { createWorkerUrl, workerSupported } from '@platform/worker-factory';
+import type { PresentationAccounting } from '@renderer/renderer-contracts';
 import { createLogger } from '@util/logging';
 import type { ObservabilityReporter } from '@util/observability';
 
@@ -58,8 +59,8 @@ export interface WorkerRecoveryMessage {
   trackDrops: boolean;
   /** Present only for a validated, current-epoch active Worker message. */
   activeMotion?: WorkerRecoveryMotion;
-  /** A timed-out Worker may have drawn this retained message after its last report. */
-  presentationAccounting?: 'reported' | 'unknown';
+  /** Prior first-draw credit, or uncertainty when recovery could not establish it. */
+  presentationAccounting?: PresentationAccounting;
 }
 
 export interface WorkerRecoveryMotion
@@ -223,6 +224,7 @@ export class RenderWorkerManager {
   private _laneUtilization = 0;
   private lastWorkerTotalRendered = 0;
   private lastWorkerTotalPresented = 0;
+  private lastWorkerTotalPresentationUnknown = 0;
   private lastWorkerTotalDrops = 0;
   private lastWorkerDropReasons: WorkerDropReasonCounts | null = null;
   private lastWorkerProcessedBatchSequence = 0;
@@ -277,6 +279,7 @@ export class RenderWorkerManager {
     id: string;
     priority: number;
     trackDrops: boolean;
+    presentationAccounting?: PresentationAccounting;
     batchSequence: number;
     epoch: number;
     saturationProbe: boolean;
@@ -548,7 +551,14 @@ export class RenderWorkerManager {
               request.resolve([]);
               break;
             }
-            if (data.epoch !== undefined && data.epoch !== request.epoch) {
+            if (
+              (data.epoch !== undefined && data.epoch !== request.epoch) ||
+              !this.acceptsDrawTotals(
+                data.totalRendered,
+                data.totalPresented,
+                data.totalPresentationUnknown
+              )
+            ) {
               request.resolve(this.takeKnownMessages(request.knownMessages));
               break;
             }
@@ -560,14 +570,7 @@ export class RenderWorkerManager {
               if (delta > 0) this.deps.observability.onMessagesRendered(delta);
               this.lastWorkerTotalRendered = data.totalRendered;
             }
-            if (
-              data.totalPresented !== undefined &&
-              data.totalPresented >= this.lastWorkerTotalPresented
-            ) {
-              const delta = data.totalPresented - this.lastWorkerTotalPresented;
-              if (delta > 0) this.deps.observability.onMessagesPresented(delta);
-              this.lastWorkerTotalPresented = data.totalPresented;
-            }
+            this.applyPresentationTotals(data.totalPresented, data.totalPresentationUnknown);
             request.resolve(
               this.takeSnapshotMessages(
                 data.activeMessageIds,
@@ -727,7 +730,12 @@ export class RenderWorkerManager {
    * Send a message to the render worker for display.
    * Serializes ChatMessage into lightweight cross-thread format.
    */
-  sendToWorker(message: ChatMessage, msgId?: string, trackDrops = true): boolean {
+  sendToWorker(
+    message: ChatMessage,
+    msgId?: string,
+    trackDrops = true,
+    previousPresentation?: PresentationAccounting
+  ): boolean {
     if (!this.active || !this.worker) return false;
 
     const priority = this.deps.getMessagePriority(message);
@@ -737,18 +745,41 @@ export class RenderWorkerManager {
       message.actionType === 'replace' &&
       (this.sentMessages.has(id) || deferredForId !== undefined);
 
+    const retainedPresentation = isKnownReplacement
+      ? (deferredForId?.presentationAccounting ?? this.sentMessages.get(id)?.presentationAccounting)
+      : undefined;
+    const presentationAccounting =
+      retainedPresentation === 'reported'
+        ? 'reported'
+        : (previousPresentation ?? retainedPresentation);
+
     // A replacement still in the current local batch consumes the same queue
     // slot. Keep only its latest value before doing another cross-thread send.
     if (isKnownReplacement) {
       const localIndex = this.pendingBatch.findIndex((entry) => entry.id === id);
       if (localIndex >= 0) {
-        return this.prepareMessageForBatch(message, id, priority, trackDrops, false, localIndex);
+        return this.prepareMessageForBatch(
+          message,
+          id,
+          priority,
+          trackDrops,
+          false,
+          presentationAccounting,
+          localIndex
+        );
       }
     }
 
     const projectedWork = this.getProjectedWorkerWork();
     if (projectedWork < this.deps.settings.queueMaxSize) {
-      return this.prepareMessageForBatch(message, id, priority, trackDrops, false);
+      return this.prepareMessageForBatch(
+        message,
+        id,
+        priority,
+        trackDrops,
+        false,
+        presentationAccounting
+      );
     }
 
     // Keep paid/high-priority messages, one priority-zero opportunity, and
@@ -762,6 +793,7 @@ export class RenderWorkerManager {
         priority,
         knownReplacement: isKnownReplacement,
         trackDrops,
+        ...(presentationAccounting ? { presentationAccounting } : {}),
         epoch: this.currentEpoch,
       });
       this.drainDeferredIngress();
@@ -778,6 +810,7 @@ export class RenderWorkerManager {
     priority: number,
     trackDrops: boolean,
     saturationProbe: boolean,
+    presentationAccounting?: PresentationAccounting,
     replaceIndex = -1
   ): boolean {
     if (!this.active || !this.worker) return false;
@@ -804,6 +837,7 @@ export class RenderWorkerManager {
       batchSequence: this.pendingBatchSequence,
       epoch: this.currentEpoch,
       trackDrops,
+      ...(presentationAccounting ? { presentationAccounting } : {}),
     });
 
     if (replaceIndex >= 0) {
@@ -814,6 +848,7 @@ export class RenderWorkerManager {
         id,
         priority,
         trackDrops,
+        ...(presentationAccounting ? { presentationAccounting } : {}),
         batchSequence: previous.batchSequence,
         epoch: previous.epoch,
         saturationProbe: previous.saturationProbe,
@@ -830,6 +865,7 @@ export class RenderWorkerManager {
       id,
       priority,
       trackDrops,
+      ...(presentationAccounting ? { presentationAccounting } : {}),
       batchSequence: this.pendingBatchSequence,
       epoch: this.currentEpoch,
       saturationProbe,
@@ -939,7 +975,8 @@ export class RenderWorkerManager {
           candidate.id,
           candidate.priority,
           candidate.trackDrops,
-          false
+          false,
+          candidate.presentationAccounting
         );
         this.higherPriorityIngressDispatches =
           candidate.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
@@ -965,7 +1002,8 @@ export class RenderWorkerManager {
         dispatch.id,
         dispatch.priority,
         dispatch.trackDrops,
-        true
+        true,
+        dispatch.presentationAccounting
       );
       this.higherPriorityIngressDispatches =
         dispatch.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
@@ -1011,6 +1049,9 @@ export class RenderWorkerManager {
         burstSpeedMultiplier: this.computeBurstSpeedMultiplier(),
         settings: this.deps.settings,
         trackDrops: entry.trackDrops,
+        ...(entry.presentationAccounting
+          ? { presentationAccounting: entry.presentationAccounting }
+          : {}),
       });
     });
 
@@ -1261,6 +1302,9 @@ export class RenderWorkerManager {
       messages.set(deferred.id, {
         message: deferred.message,
         trackDrops: deferred.trackDrops,
+        ...(deferred.presentationAccounting
+          ? { presentationAccounting: deferred.presentationAccounting }
+          : {}),
         batchSequence: Math.min(Number.MAX_SAFE_INTEGER, this.nextBatchSequence + 1),
         epoch: deferred.epoch,
         locallyDeferred: true,
@@ -1361,9 +1405,11 @@ export class RenderWorkerManager {
         }
       : null;
     if (
-      stats.totalRendered < this.lastWorkerTotalRendered ||
-      (stats.totalPresented !== undefined &&
-        stats.totalPresented < this.lastWorkerTotalPresented) ||
+      !this.acceptsDrawTotals(
+        stats.totalRendered,
+        stats.totalPresented,
+        stats.totalPresentationUnknown
+      ) ||
       stats.totalDrops < this.lastWorkerTotalDrops ||
       stats.processedBatchSequence < this.lastWorkerProcessedBatchSequence ||
       stats.processedBatchSequence > this.nextBatchSequence ||
@@ -1391,11 +1437,7 @@ export class RenderWorkerManager {
     const renderedDelta = stats.totalRendered - this.lastWorkerTotalRendered;
     if (renderedDelta > 0) this.deps.observability.onMessagesRendered(renderedDelta);
     this.lastWorkerTotalRendered = stats.totalRendered;
-    if (stats.totalPresented !== undefined) {
-      const presentedDelta = stats.totalPresented - this.lastWorkerTotalPresented;
-      if (presentedDelta > 0) this.deps.observability.onMessagesPresented(presentedDelta);
-      this.lastWorkerTotalPresented = stats.totalPresented;
-    }
+    this.applyPresentationTotals(stats.totalPresented, stats.totalPresentationUnknown);
 
     const dropDelta = stats.totalDrops - this.lastWorkerTotalDrops;
     if (dropDelta > 0) {
@@ -1486,6 +1528,7 @@ export class RenderWorkerManager {
     this._laneUtilization = 0;
     this.lastWorkerTotalRendered = 0;
     this.lastWorkerTotalPresented = 0;
+    this.lastWorkerTotalPresentationUnknown = 0;
     this.lastWorkerTotalDrops = 0;
     this.lastWorkerDropReasons = null;
     this.lastWorkerProcessedBatchSequence = 0;
@@ -1514,6 +1557,39 @@ export class RenderWorkerManager {
     }
   }
 
+  private acceptsDrawTotals(
+    rendered = this.lastWorkerTotalRendered,
+    presented = this.lastWorkerTotalPresented,
+    unknown = this.lastWorkerTotalPresentationUnknown
+  ): boolean {
+    return (
+      rendered >= this.lastWorkerTotalRendered &&
+      presented >= this.lastWorkerTotalPresented &&
+      unknown >= this.lastWorkerTotalPresentationUnknown &&
+      unknown <= rendered - presented
+    );
+  }
+
+  private applyPresentationTotals(presented?: number, unknown?: number): void {
+    if (presented !== undefined && presented > this.lastWorkerTotalPresented) {
+      this.deps.observability.onMessagesPresented(presented - this.lastWorkerTotalPresented);
+      this.lastWorkerTotalPresented = presented;
+    }
+    if (unknown !== undefined && unknown > this.lastWorkerTotalPresentationUnknown) {
+      this.deps.observability.onPresentationAttributionUnknown(
+        unknown - this.lastWorkerTotalPresentationUnknown
+      );
+      this.lastWorkerTotalPresentationUnknown = unknown;
+    }
+  }
+
+  private wasNeverPosted(id: string, retained: RetainedWorkerMessage): boolean {
+    return (
+      retained.batchSequence === this.pendingBatchSequence &&
+      this.pendingBatchPreviousStates.get(id) === null
+    );
+  }
+
   private takeSnapshotMessages(
     activeIds: readonly string[],
     pendingIds: readonly string[],
@@ -1529,37 +1605,39 @@ export class RenderWorkerManager {
       motionSnapshot?.activeMotions.map((motion) => [motion.id, motion])
     );
     for (const [id, retained] of knownMessages) {
+      const wasActive = activeIdSet.has(id);
+      const wasPending = pendingIdSet.has(id);
+      const motion = wasActive ? activeMotionById.get(id) : undefined;
+      const unproven = wasActive
+        ? motion?.wasPresented === undefined
+        : !wasPending && !retained.locallyDeferred && !this.wasNeverPosted(id, retained);
+      const presentationAccounting =
+        motion?.wasPresented === true
+          ? 'reported'
+          : (retained.presentationAccounting ?? (unproven ? 'unknown' : undefined));
       if (retained.locallyDeferred) {
         const deferredIndex = this.deferredIngress.findIndex(
           (entry) => entry.id === id && entry.message === retained.message
         );
         if (deferredIndex >= 0) {
-          messages.push({ message: retained.message, trackDrops: retained.trackDrops });
+          messages.push({
+            message: retained.message,
+            trackDrops: retained.trackDrops,
+            ...(presentationAccounting ? { presentationAccounting } : {}),
+          });
           this.deferredIngress.splice(deferredIndex, 1);
         }
         continue;
       }
-      if (
-        activeIdSet.has(id) ||
-        pendingIdSet.has(id) ||
-        retained.batchSequence > processedBatchSequence
-      ) {
-        const motion = activeIdSet.has(id) ? activeMotionById.get(id) : undefined;
-        const presentationAccounting = activeIdSet.has(id)
-          ? motion?.wasPresented === undefined
-            ? 'unknown'
-            : undefined
-          : !pendingIdSet.has(id)
-            ? 'unknown'
-            : undefined;
+      const newerThanSnapshot = retained.batchSequence > processedBatchSequence;
+      if (wasActive || wasPending || newerThanSnapshot) {
         messages.push({
           message: retained.message,
-          trackDrops:
-            retained.trackDrops &&
-            !activeIdSet.has(id) &&
-            (pendingIdSet.has(id) || retained.batchSequence > processedBatchSequence),
+          trackDrops: retained.trackDrops && !wasActive && (wasPending || newerThanSnapshot),
           ...(presentationAccounting ? { presentationAccounting } : {}),
-          ...(motion && motionSnapshot
+          // Earlier motion can carry credit for the ID. Only a processed payload
+          // can inherit the corresponding placement and 'already shown' state.
+          ...(motion && motionSnapshot && !newerThanSnapshot
             ? {
                 activeMotion: {
                   ...motion,
@@ -1592,7 +1670,16 @@ export class RenderWorkerManager {
           (entry) => entry.id === id && entry.message === retained.message
         );
         if (deferredIndex >= 0) {
-          messages.push({ message: retained.message, trackDrops: retained.trackDrops });
+          const wasActive =
+            retained.epoch === this.lastWorkerClearAckEpoch &&
+            this.lastWorkerActiveMessageIds.has(id);
+          const presentationAccounting =
+            retained.presentationAccounting ?? (wasActive ? 'unknown' : undefined);
+          messages.push({
+            message: retained.message,
+            trackDrops: retained.trackDrops && !wasActive,
+            ...(presentationAccounting ? { presentationAccounting } : {}),
+          });
           this.deferredIngress.splice(deferredIndex, 1);
         }
         continue;
@@ -1614,7 +1701,11 @@ export class RenderWorkerManager {
         // A timed-out Worker cannot prove a newer batch was placed. Preserve
         // tracking only for last-known pending or unacknowledged work.
         trackDrops: retained.trackDrops && !wasActive && (wasPending || isUnacknowledged),
-        presentationAccounting: 'unknown',
+        ...(retained.presentationAccounting
+          ? { presentationAccounting: retained.presentationAccounting }
+          : this.wasNeverPosted(id, retained)
+            ? {}
+            : { presentationAccounting: 'unknown' }),
       });
       this.sentMessages.delete(id);
       this.deps.onMessageReleased?.(retained.message, id);

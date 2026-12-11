@@ -7,6 +7,7 @@ import {
   SUPERCHAT_CARD_CONFIG,
   toWorkerConfig,
 } from '@renderer/card-config';
+import type { PresentationAccounting } from '@renderer/renderer-contracts';
 
 import type { WorkerContentSegment, WorkerMessage } from './types';
 
@@ -18,6 +19,7 @@ export interface SerializeWorkerMessageInput {
   burstSpeedMultiplier: number;
   settings: OverlaySettings;
   trackDrops?: boolean;
+  presentationAccounting?: PresentationAccounting;
 }
 
 /** Project an ingress chat message into the serializable Worker protocol shape. */
@@ -29,6 +31,7 @@ export function serializeWorkerMessage({
   burstSpeedMultiplier,
   settings,
   trackDrops = true,
+  presentationAccounting,
 }: SerializeWorkerMessageInput): WorkerMessage {
   const content: WorkerContentSegment[] = message.content.map((segment) => {
     if (segment.type === 'text') {
@@ -56,6 +59,7 @@ export function serializeWorkerMessage({
     priority,
     isBacklog: message.isBacklog ?? false,
     trackDrops,
+    ...(presentationAccounting ? { presentationAccounting } : {}),
     authorType: message.authorType,
     kind: message.kind,
     userColor: message.userColor,

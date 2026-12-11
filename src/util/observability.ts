@@ -132,10 +132,11 @@ export class ObservabilityReporter {
     );
   }
 
-  onPresentationAttributionUnknown(): void {
+  onPresentationAttributionUnknown(count = 1): void {
+    if (!Number.isSafeInteger(count) || count <= 0) return;
     this.metrics.totalPresentationUnknown = Math.min(
       Number.MAX_SAFE_INTEGER,
-      this.metrics.totalPresentationUnknown + 1
+      this.metrics.totalPresentationUnknown + count
     );
   }
 

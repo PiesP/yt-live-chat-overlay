@@ -438,6 +438,48 @@ describe('fetch interceptor response identities', () => {
     expect(onMessages).not.toHaveBeenCalled();
     expect(mocks.getLiveChatPayload).not.toHaveBeenCalled();
   });
+
+  it('releases a stalled clone reader on teardown while the original remains readable', async () => {
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const original = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+        },
+      })
+    );
+    const nativeClone = original.clone.bind(original);
+    const cloneSpy = vi.spyOn(original, 'clone').mockImplementation(nativeClone);
+    window.fetch = vi.fn(async () => original);
+    const onMessages = vi.fn();
+    const restore = installFetchInterceptor(window, () => settings, onMessages);
+    const body = JSON.stringify({ continuationContents: {} });
+
+    try {
+      await expect(window.fetch(CHAT_URL)).resolves.toBe(original);
+      const cloneBody = cloneSpy.mock.results[0]?.value?.body;
+      if (!cloneBody) throw new Error('Missing native clone body');
+      expect(cloneBody.locked).toBe(true);
+
+      restore();
+      await vi.waitFor(() => expect(cloneBody.locked).toBe(false));
+      const probe = cloneBody.getReader();
+      const read = vi.fn();
+      try {
+        void probe.read().then(read, read);
+        await vi.waitFor(() => expect(read).toHaveBeenCalledWith({ done: true, value: undefined }));
+      } finally {
+        probe.releaseLock();
+      }
+      expect(original.bodyUsed).toBe(false);
+      expect(onMessages).not.toHaveBeenCalled();
+    } finally {
+      streamController.enqueue(new TextEncoder().encode(body));
+      streamController.close();
+      restore();
+      await expect(original.text()).resolves.toBe(body);
+    }
+  });
 });
 
 describe('isChatEndpointUrl', () => {

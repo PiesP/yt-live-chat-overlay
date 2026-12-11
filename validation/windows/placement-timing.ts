@@ -72,6 +72,7 @@ type WorkerRendererProbe = {
   laneHeight: number;
   numLanes: number;
   totalPresented?: number;
+  totalPresentationUnknown?: number;
   laneDensityFactor: number;
   config: {
     danmakuMode: string;
@@ -1172,20 +1173,28 @@ function installProbeRuntime(options: ProbeOptions) {
           pendingQueueDepth?: number;
           totalRendered?: number;
           totalPresented?: number;
+          totalPresentationUnknown?: number;
           totalDrops?: number;
           sample?: ProbeSample;
           requestId?: string | number;
         } | null;
         if (data?.type === 'ready') record.ready = true;
         if (data?.type === 'stats' && record.stats.length < 60) {
-          const { activeMessages, pendingQueueDepth, totalRendered, totalPresented, totalDrops } =
-            data;
+          const {
+            activeMessages,
+            pendingQueueDepth,
+            totalRendered,
+            totalPresented,
+            totalPresentationUnknown,
+            totalDrops,
+          } = data;
           record.stats.push({
             atEpochMs: epochNow(),
             activeMessages,
             pendingQueueDepth,
             totalRendered,
             totalPresented,
+            totalPresentationUnknown,
             totalDrops,
           });
         }
@@ -2126,7 +2135,7 @@ function attachWorkerRendererProbe(renderer: WorkerRendererProbe) {
     drops: {},
     overflow: 0,
     fixtureText: {},
-    // Worker has confirmed first-draw accounting but no attribution-unknown counter.
+    // Populated from the Worker after the first observed frame.
     totalPresentationUnknown: null,
   };
   state.exact = exact;
@@ -2370,6 +2379,8 @@ function attachWorkerRendererProbe(renderer: WorkerRendererProbe) {
       };
       exact.presentationCount =
         typeof this.totalPresented === 'number' ? this.totalPresented : null;
+      exact.totalPresentationUnknown =
+        typeof this.totalPresentationUnknown === 'number' ? this.totalPresentationUnknown : null;
       const activeSet = new Set(this.activeMessages);
       for (const message of beforeActive) {
         if (

@@ -74,6 +74,7 @@ export class MessageActivator {
     delete msg.translatedRenderMessage;
     delete msg.desaturatedUserColor;
     delete msg.wasPresented;
+    delete msg.hasUndrawnPayload;
     delete msg.presentationAccountingUnknown;
     delete msg._lastDrawnFrame;
     // Keep numeric fields — they'll be overwritten by Object.assign

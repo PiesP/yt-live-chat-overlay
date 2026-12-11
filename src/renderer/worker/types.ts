@@ -11,6 +11,7 @@
 import type { DanmakuMode, DropReason, FontWeight, OverlaySettings } from '@app-types';
 import type { CardConfigWorker } from '@renderer/card-config';
 import type { MessageMotionPlan } from '@renderer/layout/motion-types';
+import type { PresentationAccounting } from '@renderer/renderer-contracts';
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -172,6 +173,8 @@ export interface WorkerMessage {
   isBacklog: boolean;
   /** Whether a permanent Worker-side discard contributes to observed drop metrics. */
   trackDrops?: boolean;
+  /** First-draw accounting transferred from a previous renderer. */
+  presentationAccounting?: PresentationAccounting;
   /** Translated text (if available). */
   translatedText?: string | null;
   /** Height of the dual-translation text block, excluding its leading gap. */
@@ -227,8 +230,9 @@ export interface WorkerStatsMessage {
   activeMessages: number;
   pendingQueueDepth: number;
   totalRendered: number;
-  /** Cumulative first eligible completed draws, distinct from activation. */
+  /** Cumulative confirmed first eligible completed draws, distinct from activation. */
   totalPresented?: number;
+  totalPresentationUnknown?: number;
   totalDrops: number;
   /** Optional cumulative, reason-specific counters; their sum equals totalDrops. */
   dropReasons?: Partial<WorkerDropReasonCounts>;
@@ -255,6 +259,7 @@ export interface WorkerMessageSnapshot {
   /** Final cumulative counters at the recovery boundary. */
   totalRendered?: number;
   totalPresented?: number;
+  totalPresentationUnknown?: number;
   motionSnapshot?: WorkerMotionSnapshot;
 }
 
@@ -275,8 +280,10 @@ export interface WorkerActiveMotion {
   startEpochMs: number;
   fadeStartEpochMs: number;
   speedTier: number;
-  /** Whether a frame was already presented before a Worker recovery snapshot. */
+  /** Whether first-presentation accounting for this ID has already settled. */
   wasPresented?: boolean;
+  /** The current payload still needs a draw despite prior credit for the ID. */
+  hasUndrawnPayload?: boolean;
 }
 
 export interface WorkerMotionSnapshot {
@@ -299,6 +306,8 @@ export interface ActiveMessage {
   /** No legal safe-zone lane currently fits; retain the clock until expiry. */
   reflowHidden?: boolean;
   wasPresented?: boolean;
+  hasUndrawnPayload?: boolean;
+  presentationAccountingUnknown?: boolean;
   _lastDrawnFrame?: number;
   id: string;
   x: number;

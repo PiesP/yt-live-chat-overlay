@@ -11,6 +11,15 @@ export interface StandbyStatusSink {
   setStandbyStatus(standby: boolean): void;
 }
 
+export type PresentationAccounting = 'reported' | 'unknown';
+
+export type RendererPendingAccounting = {
+  trackDrops: boolean;
+  presentationAccounting?: PresentationAccounting;
+};
+
+export type RendererPendingMessage = RendererPendingAccounting & { message: ChatMessage };
+
 /** RuntimeManager's renderer operations; implementation state remains private. */
 export interface RuntimeRenderer extends StandbyStatusSink {
   readonly observability: ObservabilityReporter;
@@ -19,6 +28,7 @@ export interface RuntimeRenderer extends StandbyStatusSink {
   onBacklogPauseChange: ((paused: boolean) => void) | null;
   onStatusBarClick: (() => void) | null;
   addMessage(message: ChatMessage): void;
+  requeueAdmittedMessage(message: ChatMessage, accounting: RendererPendingAccounting): void;
   replayMessage(message: ChatMessage): void;
   destroy(): void;
   updateSettings(settings: OverlaySettings, options?: { resetState?: boolean }): void;
@@ -35,7 +45,8 @@ export interface RuntimeRenderer extends StandbyStatusSink {
   resetAllocator(dimensions: OverlayDimensions | null): void;
   resetBurstDetector(): void;
   trimBackgroundQueue(): void;
-  drainPendingQueue(): ChatMessage[];
+  drainPendingQueue(): RendererPendingMessage[];
+  takePendingForRestart(): Promise<RendererPendingMessage[]>;
   getBurstEmaRate(): number;
   getLaneUtilization(): number;
   getQueueLength(): number;

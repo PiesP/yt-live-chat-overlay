@@ -4,6 +4,7 @@ import type { OverlaySettings } from '@app-types';
 import { RuntimeManager } from '@app/runtime-manager';
 import type { ChatPanelSource, RuntimeChatSource } from '@chat/source-contracts';
 import { LiveChatSource } from '@chat/source-live';
+import type { RendererPendingMessage } from '@renderer/renderer-contracts';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 function makeDefaults(overrides: Partial<OverlaySettings> = {}): OverlaySettings {
@@ -143,6 +144,11 @@ describe('RuntimeManager (extended)', () => {
     acceptForRenderer: (msg: { id?: string; actionType?: 'add' | 'replace' }) => boolean;
     routeMessages: (msgs: Array<Record<string, unknown>>) => void;
     handleReplaySeek: () => void;
+    restartChatSourceSoft: () => Promise<void>;
+    reconcileOnce: () => Promise<void>;
+    startSession: () => Promise<'retryable'>;
+    startChatSource: () => Promise<'retryable'>;
+    pendingBacklogRestart: { entries: Array<{ message: { id?: string } }> } | null;
     startChatPanelMonitor: (chatSource: ChatPanelSource) => void;
     startForegroundListeners: () => void;
     applyCurrentVisibilityState: () => void;
@@ -159,6 +165,7 @@ describe('RuntimeManager (extended)', () => {
     };
     domWatcherUnsubscribe: (() => void) | null;
     renderer: Record<string, unknown> | null;
+    overlay: { destroy(): void } | null;
     chatSource: RuntimeChatSource | null;
     backlogController: {
       destroy(): void;
@@ -644,6 +651,7 @@ describe('RuntimeManager (extended)', () => {
         resetBurstDetector: vi.fn(),
       };
       const backlogController = {
+        consumeRendererPendingUpdate: vi.fn(() => false),
         destroy: vi.fn(),
         drainPending: vi.fn(() => []),
       };
@@ -670,6 +678,7 @@ describe('RuntimeManager (extended)', () => {
         resetBurstDetector: vi.fn(),
       };
       const backlogController = {
+        consumeRendererPendingUpdate: vi.fn(() => false),
         destroy: vi.fn(),
         drainPending: vi.fn(() => []),
       };
@@ -683,6 +692,102 @@ describe('RuntimeManager (extended)', () => {
       expect(backlogController.destroy).not.toHaveBeenCalled();
       expect(renderer.prepareForRefresh).not.toHaveBeenCalled();
       expect(internals.acceptForRenderer({ id: 'existing-id' })).toBe(false);
+    });
+
+    it.each([
+      'playback',
+      'seek-during-retirement',
+      'seek-after-retryable-start',
+      'seek-during-chat-only-restart',
+      'video-replaced',
+    ])('recovers only still-current Replay work after %s', async (transition) => {
+      vi.useFakeTimers();
+      const rm = new RuntimeManager(createOpts());
+      const internals = internalsOf(rm);
+      const video = document.createElement('video');
+      video.className = 'html5-main-video';
+      const chat = document.createElement('div');
+      chat.id = 'chat';
+      document.body.append(video, chat);
+      try {
+        internals.state = 'active';
+        internals.settings = makeDefaults({ backlogMode: 'full' });
+        internals.targetUrl = internals.getDesiredState().url;
+        const pending: RendererPendingMessage = {
+          message: {
+            id: 'pre-seek',
+            text: 'old offset',
+            content: [{ type: 'text', content: 'old offset' }],
+            kind: 'text',
+            authorType: 'normal',
+            timestamp: 1,
+          },
+          trackDrops: true,
+        };
+        const retirement = Promise.withResolvers<RendererPendingMessage[]>();
+        const takePendingForRestart = vi.fn(() => retirement.promise);
+        internals.renderer = {
+          takePendingForRestart,
+          laneCount: 24,
+          getLaneUtilization: vi.fn(() => 0),
+          destroy: vi.fn(),
+        };
+        const replaySource: RuntimeChatSource = {
+          mode: 'replay',
+          setInitialBootstrap: vi.fn(),
+          start: vi.fn(async () => 'started' as const),
+          stop: vi.fn(),
+          setPaused: vi.fn(),
+          setPauseReason: vi.fn(),
+          getLatestMessages: vi.fn(() => []),
+          getHealthSnapshot: vi.fn(() => ({
+            observerAlive: true,
+            recentlyActive: true,
+            isInBackoff: false,
+            consecutiveErrors: 0,
+          })),
+          drainPendingMessages: vi.fn(() => []),
+        };
+        internals.chatSource = replaySource;
+
+        const chatOnlyStart = Promise.withResolvers<'retryable'>();
+        if (transition === 'seek-during-chat-only-restart') {
+          internals.overlay = { destroy: vi.fn() };
+          vi.spyOn(internals, 'startChatSource').mockReturnValue(chatOnlyStart.promise);
+          internals.handleSessionRestart('foreground-return');
+          expect(internals.chatSource).toBeNull();
+          video.dispatchEvent(new Event('seeking'));
+        }
+        const restarting = internals.restartChatSourceSoft();
+        expect(takePendingForRestart).toHaveBeenCalledOnce();
+        if (transition === 'seek-during-retirement') video.dispatchEvent(new Event('seeking'));
+        if (transition === 'video-replaced') video.remove();
+        if (transition === 'playback') video.dispatchEvent(new Event('timeupdate'));
+        retirement.resolve([pending]);
+        await restarting;
+        chatOnlyStart.resolve('retryable');
+
+        if (transition === 'seek-after-retryable-start') {
+          const startSession = vi.spyOn(internals, 'startSession').mockResolvedValue('retryable');
+          await internals.reconcileOnce();
+          expect(startSession).toHaveBeenCalledOnce();
+          expect(internals.pendingBacklogRestart?.entries).toEqual([
+            expect.objectContaining({ message: pending.message }),
+          ]);
+          video.dispatchEvent(new Event('seeked'));
+        }
+        if (transition === 'playback') {
+          expect(internals.pendingBacklogRestart?.entries).toEqual([
+            expect.objectContaining({ message: pending.message }),
+          ]);
+        } else {
+          expect(internals.pendingBacklogRestart).toBeNull();
+        }
+      } finally {
+        rm.destroy();
+        video.remove();
+        chat.remove();
+      }
     });
   });
 
