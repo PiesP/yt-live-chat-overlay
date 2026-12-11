@@ -1493,7 +1493,7 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
-  it('does not prune a message newer than the Worker stats snapshot', () => {
+  it('does not prune a message newer than the Worker stats snapshot', async () => {
     const { manager, worker } = initializedManager();
     const message = {
       id: 'newer-than-stats',
@@ -1514,6 +1514,8 @@ describe('Worker renderer state synchronization', () => {
       processedBatchSequence: 0,
     });
 
+    expect(manager.isCurrentMessage(message.id, message)).toBe(false);
+    await Promise.resolve();
     expect(manager.isCurrentMessage(message.id, message)).toBe(true);
     manager.destroy();
     worker.acknowledgeDestroy();
@@ -1549,9 +1551,11 @@ describe('Worker renderer state synchronization', () => {
       pendingMessageIds: [],
       processedBatchSequence: 1,
     });
-    expect(manager.isCurrentMessage(replacement.id, replacement)).toBe(true);
+    expect(manager.isCurrentMessage(original.id, original)).toBe(false);
+    expect(manager.isCurrentMessage(replacement.id, replacement)).toBe(false);
 
     await Promise.resolve();
+    expect(manager.isCurrentMessage(replacement.id, replacement)).toBe(true);
     worker.emitMessage({
       ...validStats(),
       activeMessages: 0,

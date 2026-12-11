@@ -1112,8 +1112,8 @@ export class CanvasRenderer implements RuntimeRenderer {
   private cancelWorkerTranslation(id: string, message: ChatMessage): void {
     const owner = this.workerTranslationOwners.get(id);
     if (owner?.message !== message) return;
-    owner.controller.abort();
     this.workerTranslationOwners.delete(id);
+    owner.controller.abort();
   }
 
   private cancelAllTranslationOwners(): void {
