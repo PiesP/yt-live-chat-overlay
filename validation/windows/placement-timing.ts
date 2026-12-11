@@ -2135,7 +2135,7 @@ function attachWorkerRendererProbe(renderer: WorkerRendererProbe) {
     drops: {},
     overflow: 0,
     fixtureText: {},
-    // Worker has confirmed first-draw accounting but no attribution-unknown counter.
+    // Populated from the Worker after the first observed frame.
     totalPresentationUnknown: null,
   };
   state.exact = exact;

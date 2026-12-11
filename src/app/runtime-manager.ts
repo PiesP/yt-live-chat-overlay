@@ -216,6 +216,8 @@ export class RuntimeManager {
   private domWatcherPanelElement: HTMLElement | null = null;
   /** Backlog messages preserved across soft restarts for re-injection. */
   private pendingBacklogRestart: { url: string; entries: BacklogRestartEntry[] } | null = null;
+  private replayRestart: { video: HTMLVideoElement | null; listener: AbortController } | null =
+    null;
   private restoringBacklog = false;
 
   /**
@@ -305,6 +307,7 @@ export class RuntimeManager {
     if (reason === 'page-change') {
       this.clearRecoveryStatus();
       this.stopChatPreflightRecovery();
+      this.discardReplayRestart();
       this.pendingBacklogRestart = null;
       this.lastPageChangeAt = Date.now();
       this.chatPreflight.reset();
@@ -392,7 +395,11 @@ export class RuntimeManager {
 
   private async reconcileOnce(): Promise<void> {
     const desired = this.getDesiredState();
-    if (this.pendingBacklogRestart?.url !== desired.url) this.pendingBacklogRestart = null;
+    if (this.pendingBacklogRestart && this.pendingBacklogRestart.url !== desired.url) {
+      this.discardReplayRestart();
+      this.stopReplayRestartWatch();
+      this.pendingBacklogRestart = null;
+    }
     const hasActiveSession = this.targetUrl !== null && !this.isDisposedState;
 
     if (!desired.shouldRun) {
@@ -528,6 +535,7 @@ export class RuntimeManager {
     }
 
     if (startStatus !== 'started') {
+      this.discardStaleReplayRestart();
       const retryBacklog =
         startStatus === 'retryable'
           ? this.restoringBacklog
@@ -537,6 +545,8 @@ export class RuntimeManager {
       this.disposeActiveSession(true);
       if (retryBacklog?.length) {
         this.pendingBacklogRestart = { url: desired.url, entries: retryBacklog };
+      } else {
+        this.stopReplayRestartWatch();
       }
       this.handleStartFailure(desired.url, startStatus);
       return;
@@ -577,6 +587,7 @@ export class RuntimeManager {
     if (!isRendererStuck && this.overlay != null && this.renderer != null) {
       // Lightweight: only restart the chat source chain.
       // Preserve overlay, renderer, backlog controller.
+      if (this.chatSource?.mode === 'replay') this.watchReplayRestart();
       this.state = 'restarting';
       this.stopChatWatchdog();
       this.abortController?.abort();
@@ -767,6 +778,7 @@ export class RuntimeManager {
     const url = this.targetUrl;
     const renderer = this.renderer;
     const generation = this.sessionGeneration;
+    if (this.chatSource?.mode === 'replay') this.watchReplayRestart();
     this.state = 'restarting';
     this.clearRestartTimer();
     this.stopForegroundListeners();
@@ -785,10 +797,16 @@ export class RuntimeManager {
 
       const desired = this.getDesiredState();
       if (url && url === desired.url && desired.shouldRun && !this.forceNewSession) {
-        if (pending?.length) this.backlogController?.takeRendererPending(pending);
-        const entries = this.backlogController?.snapshotForRestart() ?? [];
+        this.discardStaleReplayRestart();
+        const carryBacklog = this.replayRestart?.listener.signal.aborted !== true;
+        if (carryBacklog && pending?.length) this.backlogController?.takeRendererPending(pending);
+        const entries = carryBacklog ? (this.backlogController?.snapshotForRestart() ?? []) : [];
         this.disposeActiveSession(true);
-        if (entries.length > 0) this.pendingBacklogRestart = { url, entries };
+        if (entries.length > 0) {
+          this.pendingBacklogRestart = { url, entries };
+        } else {
+          this.stopReplayRestartWatch();
+        }
       } else {
         this.disposeActiveSession();
         this.forceNewSession = false;
@@ -799,6 +817,42 @@ export class RuntimeManager {
     });
     this.rendererRestartPromise = restart;
     return restart;
+  }
+
+  /** Cover the seek window after the old Replay source is aborted and before delivery resumes. */
+  private watchReplayRestart(): void {
+    if (this.replayRestart) return;
+    const video = this.getVideoElement();
+    const listener = new AbortController();
+    this.replayRestart = { video, listener };
+    if (!video || video.seeking) {
+      listener.abort();
+      return;
+    }
+    const discard = () => this.discardReplayRestart();
+    video.addEventListener('seeking', discard, { signal: listener.signal });
+    video.addEventListener('seeked', discard, { signal: listener.signal });
+  }
+
+  private stopReplayRestartWatch(): void {
+    this.replayRestart?.listener.abort();
+    this.replayRestart = null;
+  }
+
+  private discardReplayRestart(): void {
+    if (!this.replayRestart) return;
+    this.replayRestart.listener.abort();
+    this.pendingBacklogRestart = null;
+    if (!this.restoringBacklog) return;
+    this.restoringBacklog = false;
+    if (this.renderer) this.renderer.onBacklogPauseChange = null;
+    this.backlogController?.destroy();
+    this.backlogController = null;
+  }
+
+  private discardStaleReplayRestart(): void {
+    const video = this.replayRestart?.video;
+    if (video && (video.seeking || video !== this.getVideoElement())) this.discardReplayRestart();
   }
 
   private matchesSessionUrl(url: string): boolean {
@@ -849,6 +903,7 @@ export class RuntimeManager {
       this.standbyController.setRenderer(this.renderer);
 
       // Re-inject any backlog messages preserved across a soft restart.
+      this.discardStaleReplayRestart();
       if (this.pendingBacklogRestart && this.pendingBacklogRestart.url === this.targetUrl) {
         this.ensureBacklogController(this.renderer);
         this.restoringBacklog = true;
@@ -868,6 +923,8 @@ export class RuntimeManager {
         this.startChatPanelMonitor(chatSource);
         this.standbyController.enter();
         this.applyCurrentVisibilityState();
+        this.discardReplayRestart();
+        this.stopReplayRestartWatch();
         this.restoringBacklog = false;
         this.backlogController?.resumePendingDelivery();
         log.info('runtime.standby.entered');
@@ -878,6 +935,9 @@ export class RuntimeManager {
         return chatStarted;
       }
 
+      this.discardStaleReplayRestart();
+      if (chatSource.mode === 'live') this.discardReplayRestart();
+      this.stopReplayRestartWatch();
       this.state = 'active';
 
       // Foreground recovery: listen for tab/window visibility changes.
@@ -1073,6 +1133,12 @@ export class RuntimeManager {
     }
     this.chatSource = chatSource;
 
+    this.discardStaleReplayRestart();
+    // A non-ready bootstrap can temporarily return a Live source before retry.
+    if (bootstrapResult.status === 'ready' && chatSource.mode === 'live') {
+      this.discardReplayRestart();
+    }
+
     // Notify renderer of replay mode so it disables burst-driven speed
     // adaptation, author rate limiting, and anti-block throttling —
     // all of which distort exact videoOffsetMs-based replay timing.
@@ -1139,6 +1205,8 @@ export class RuntimeManager {
       ) {
         return;
       }
+      // A resolved Live source may deliver its first batch before start() settles.
+      if (chatSource.mode === 'live') this.discardReplayRestart();
       const msgs = Array.isArray(messages) ? messages : [messages];
       messageBus.publish(msgs);
     }, signal);
@@ -1182,6 +1250,12 @@ export class RuntimeManager {
     }
     const chatSource = this.chatSource;
     if (!chatSource) return 'retryable';
+
+    this.discardStaleReplayRestart();
+    if (this.replayRestart?.listener.signal.aborted) {
+      this.resetReplayPosition();
+    }
+    this.stopReplayRestartWatch();
 
     // The panel callback closes over its ChatSource. Rebind it after the
     // source replacement so DOM fallback messages cannot reach the stopped
@@ -2007,6 +2081,11 @@ export class RuntimeManager {
   /** Discard all state tied to the replay position that was just left. */
   private handleReplaySeek(): void {
     if (this.isDisposedState) return;
+    this.discardReplayRestart();
+    this.resetReplayPosition();
+  }
+
+  private resetReplayPosition(): void {
     this.sessionDedup.clear();
     this._recoveringFromError = false;
 
@@ -2129,7 +2208,10 @@ export class RuntimeManager {
     // Invalidate the session identity before cleanup so delayed callbacks
     // cannot match the retiring session.
     this.clearRestartTimer();
-    if (!preserveRecovery) this.clearRecoveryStatus();
+    if (!preserveRecovery) {
+      this.clearRecoveryStatus();
+      this.stopReplayRestartWatch();
+    }
     this.sessionGeneration += 1;
     this.targetUrl = null;
     this.settings = null;
