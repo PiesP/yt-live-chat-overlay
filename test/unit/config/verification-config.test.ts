@@ -13,7 +13,10 @@ const scripts = (
     scripts: Record<string, string>;
   }
 ).scripts;
-const configuration = viteConfig({ command: 'serve', mode: 'test' });
+if (typeof viteConfig !== 'function') {
+  throw new TypeError('Expected the Vite configuration to be a function');
+}
+const configuration = await viteConfig({ command: 'serve', mode: 'test' });
 const tasks = configuration.run?.tasks;
 
 function commands(name: string): string[] {

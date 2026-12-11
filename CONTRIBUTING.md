@@ -123,14 +123,12 @@ and account data out of diagnostic output.
 [Vite+ configuration](vite.config.ts) defines lint and format scope. Use the
 separate validation entrypoints for shell, YAML, Python and browser fixtures.
 
-The Vite alias reports the selected Vite+ version and records the bundled Vite
-version in its package metadata. Strict peer validation stays enabled.
-`pnpm-workspace.yaml` permits only that exact alias
-for the reviewed Vitest, mocker and userscript-plugin versions, whose declared
-Vite ranges include the bundled implementation. Recheck callers, their original ranges and both
-versions together on updates; never widen this to `allowAny`. Validate a fresh
-dependency resolution as well as the frozen install, since a migration lockfile
-can otherwise hide peer metadata conflicts.
+The [workspace catalog](pnpm-workspace.yaml) pins the Vite+ CLI and its managed
+Vite package separately. The loaded Vite runtime reports the bundled Vite
+version. On updates, check that the CLI resolves its declared managed package
+and check each caller’s declared peer range against the bundled Vite version.
+Keep strict peer validation enabled for both fresh resolution and frozen
+installation.
 
 Update the managed toolchain as one unit. Select an exact stable Vite+ release
 that has cleared the 24-hour window, then run from the repository root:
@@ -143,12 +141,12 @@ vp exec pnpm dlx --package=vite-plus@VERSION vp migrate --no-interactive --no-ag
 
 The repository overrides also apply to the pinned migrator. If they still
 force the previous toolchain into its graph, first align the reviewed CLI,
-managed alias, direct Vitest companions and exact peer allowances while
-retaining the existing supply-chain controls. Check a fresh resolution and
+managed alias and direct Vitest companions while retaining the existing
+supply-chain controls. Check a fresh resolution and
 its publication ages and integrities before the migrator installs dependencies.
 
 Review the managed Vite alias, bundled Vitest/coverage catalogs, lockfile and
-exact peer entries together. Preserve Vite+ runtime selection and Git hook
+original peer ranges together. Preserve Vite+ runtime selection and Git hook
 ownership. Finish with fresh resolution under the original controls, clean
 frozen installation, and the maintained quality, build and test gates.
 Dependabot keeps Vite+ updates visible for manual alignment review and
