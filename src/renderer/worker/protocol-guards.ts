@@ -19,6 +19,7 @@ import { resolveLimits } from '@settings/limits';
 import {
   WORKER_DROP_REASONS,
   type WorkerActiveMotion,
+  type WorkerBatchAdmissionPrefix,
   type WorkerBatchReceipt,
   type WorkerCapacityUpdate,
   type WorkerClearStateAck,
@@ -172,40 +173,57 @@ export function isValidWorkerErrorMessage(value: unknown): value is WorkerErrorM
   return isRecord(value) && value.type === 'error' && typeof value.error === 'string';
 }
 
-function hasValidWorkerCapacity(value: Record<string, unknown>): boolean {
+function hasValidBatchIdentity(value: Record<string, unknown>): boolean {
   return (
     isNonNegativeSafeInteger(value.epoch) &&
     isNonNegativeSafeInteger(value.batchSequence) &&
-    value.batchSequence >= 1 &&
+    value.batchSequence >= 1
+  );
+}
+
+function hasValidWorkerCapacity(value: Record<string, unknown>): boolean {
+  return (
+    hasValidBatchIdentity(value) &&
     isNonNegativeSafeInteger(value.pendingQueueDepth) &&
     value.pendingQueueDepth <= MAX_ADD_MESSAGES_PER_BATCH &&
     (value.minimumPendingPriority === null || isFiniteNumber(value.minimumPendingPriority))
   );
 }
 
-export function isValidWorkerBatchReceipt(value: unknown): value is WorkerBatchReceipt {
-  if (
-    !isRecord(value) ||
-    value.type !== 'batchReceipt' ||
-    !hasValidWorkerCapacity(value) ||
-    !Array.isArray(value.outcomes) ||
-    value.outcomes.length === 0 ||
-    value.outcomes.length > MAX_ADD_MESSAGES_PER_BATCH
-  )
-    return false;
-
-  let admitted = 0;
-  for (const outcome of value.outcomes) {
-    if (
-      !isRecord(outcome) ||
-      typeof outcome.id !== 'string' ||
-      outcome.id.length === 0 ||
-      typeof outcome.accepted !== 'boolean'
+function hasValidAdmissionOutcomes(outcomes: unknown): outcomes is WorkerBatchReceipt['outcomes'] {
+  return (
+    Array.isArray(outcomes) &&
+    outcomes.length > 0 &&
+    outcomes.length <= MAX_ADD_MESSAGES_PER_BATCH &&
+    outcomes.every(
+      (outcome) =>
+        isRecord(outcome) &&
+        typeof outcome.id === 'string' &&
+        outcome.id.length > 0 &&
+        typeof outcome.accepted === 'boolean'
     )
-      return false;
-    if (outcome.accepted) admitted++;
-  }
-  return value.admittedMessages === admitted;
+  );
+}
+
+export function isValidWorkerBatchReceipt(value: unknown): value is WorkerBatchReceipt {
+  return (
+    isRecord(value) &&
+    value.type === 'batchReceipt' &&
+    hasValidWorkerCapacity(value) &&
+    hasValidAdmissionOutcomes(value.outcomes) &&
+    value.admittedMessages === value.outcomes.filter((outcome) => outcome.accepted).length
+  );
+}
+
+export function isValidWorkerBatchAdmissionPrefix(
+  value: unknown
+): value is WorkerBatchAdmissionPrefix {
+  return (
+    isRecord(value) &&
+    value.type === 'batchAdmissionPrefix' &&
+    hasValidBatchIdentity(value) &&
+    hasValidAdmissionOutcomes(value.outcomes)
+  );
 }
 
 export function isValidWorkerCapacityUpdate(value: unknown): value is WorkerCapacityUpdate {

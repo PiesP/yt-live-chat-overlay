@@ -149,6 +149,7 @@ import { DEFAULT_FONT_FAMILY, DEFAULT_TEXT_COLOR, rendererLayout } from '@util/d
 import { isValidControlMessage } from './protocol-guards';
 import type {
   ActiveMessage,
+  WorkerBatchReceipt,
   WorkerConfig,
   WorkerContentSegment,
   WorkerDropReason,
@@ -826,17 +827,34 @@ export class WorkerRenderer {
             if (sequence === undefined) {
               for (const message of msgs) this.enqueueMessage(message);
             } else {
-              const outcomes = msgs.map((message) => ({
-                id: message.id,
-                accepted: this.enqueueMessage(message),
-              }));
+              const outcomes: WorkerBatchReceipt['outcomes'] = [];
+              let admittedMessages = 0;
+              try {
+                for (const message of msgs) {
+                  const accepted = this.enqueueMessage(message);
+                  outcomes.push({ id: message.id, accepted });
+                  if (accepted) admittedMessages++;
+                }
+              } catch (error) {
+                // The manager can recover an unknown suffix after the fatal
+                // notification. Settle known refusals before it starts fallback.
+                if (outcomes.length > 0) {
+                  self.postMessage({
+                    type: 'batchAdmissionPrefix',
+                    epoch,
+                    batchSequence: sequence,
+                    outcomes,
+                  });
+                }
+                throw error;
+              }
               this.processedBatchSequence = sequence;
               const capacity = this.getQueueCapacity();
               self.postMessage({
                 type: 'batchReceipt',
                 ...capacity,
                 outcomes,
-                admittedMessages: outcomes.filter((outcome) => outcome.accepted).length,
+                admittedMessages,
               });
             }
             break;

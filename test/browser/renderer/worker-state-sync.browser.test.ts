@@ -2000,6 +2000,66 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
+  it('settles evaluated refusals before recovering from an interrupted Worker batch', async () => {
+    const { manager, worker, onMessageReleased } = initializedManager(DEFAULT_SETTINGS, () => 1);
+    const renderer = initializedRenderer();
+    renderer.handleMessage({
+      data: {
+        type: 'addMessages',
+        messages: Array.from({ length: 50 }, (_, index) => ({
+          ...makeWorkerMessage(`existing-${index}`),
+          priority: 100,
+        })),
+      },
+    } as MessageEvent);
+    const geometry = vi
+      .spyOn(
+        renderer as unknown as {
+          measureMessageGeometry: (message: WorkerMessage) => { width: number; height: number };
+        },
+        'measureMessageGeometry'
+      )
+      .mockImplementation((message) => {
+        if (message.id === 'interrupted') throw new Error('geometry unavailable');
+        return { width: 100, height: 20 };
+      });
+    const refused: ChatMessage = {
+      id: 'refused',
+      text: 'ordinary',
+      content: [{ type: 'text', content: 'ordinary' }],
+      timestamp: 1,
+      kind: 'text',
+      authorType: 'normal',
+    };
+    const interrupted = { ...refused, id: 'interrupted' };
+    const untouched = { ...refused, id: 'untouched' };
+    let recovery: ReturnType<RenderWorkerManager['snapshotMessages']> | undefined;
+    manager.setFatalErrorCallback(() => {
+      recovery = manager.snapshotMessages(1_000);
+    });
+    coupleWorker(worker, renderer);
+
+    manager.sendToWorker(refused);
+    manager.sendToWorker(interrupted);
+    manager.sendToWorker(untouched);
+    await flushMicrotasks();
+    expect(recovery).toBeDefined();
+    expect((await recovery)?.map(({ message }) => message)).toEqual([interrupted, untouched]);
+    expect(onMessageReleased.mock.calls).toEqual([
+      [refused, 'refused'],
+      [interrupted, 'interrupted'],
+      [untouched, 'untouched'],
+    ]);
+    expect(postMessage.mock.calls.map(([data]) => data.type)).toEqual([
+      'batchAdmissionPrefix',
+      'error',
+      'messageSnapshot',
+    ]);
+    geometry.mockRestore();
+    manager.destroy();
+    worker.acknowledgeDestroy();
+  });
+
   it('fences delayed outcomes by epoch and input slot when an ID is reused', async () => {
     const { manager, worker, onMessageReleased } = initializedManager();
     const original: ChatMessage = {

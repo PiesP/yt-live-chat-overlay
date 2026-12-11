@@ -127,18 +127,29 @@ export interface WorkerConfig {
   isReplayMode: boolean;
 }
 
-interface WorkerQueueCapacity {
+interface WorkerBatchIdentity {
   epoch: number;
   batchSequence: number;
+}
+
+interface WorkerQueueCapacity extends WorkerBatchIdentity {
   pendingQueueDepth: number;
   minimumPendingPriority: number | null;
 }
 
-/** Initial outcome for each input slot, in the order of the posted batch. */
-export interface WorkerBatchReceipt extends WorkerQueueCapacity {
-  type: 'batchReceipt';
+interface WorkerAdmissionOutcomes extends WorkerBatchIdentity {
   outcomes: Array<{ id: string; accepted: boolean }>;
+}
+
+/** Initial outcome for each input slot, in the order of the posted batch. */
+export interface WorkerBatchReceipt extends WorkerQueueCapacity, WorkerAdmissionOutcomes {
+  type: 'batchReceipt';
   admittedMessages: number;
+}
+
+/** Initial outcomes settled before a fatal error interrupted the batch. */
+export interface WorkerBatchAdmissionPrefix extends WorkerAdmissionOutcomes {
+  type: 'batchAdmissionPrefix';
 }
 
 /** Subsequent capacity notification. Its sequence is only a processing watermark. */
