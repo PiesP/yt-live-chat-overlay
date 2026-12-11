@@ -1073,6 +1073,7 @@ export class WorkerRenderer {
                 fadeStartEpochMs: origin + message.fadeStartTime + message.pausedDuration,
                 speedTier: message.speedTier,
                 wasPresented: message.wasPresented === true,
+                ...(message.hasUndrawnPayload && { hasUndrawnPayload: true }),
               })),
             };
             self.postMessage({
@@ -1367,6 +1368,7 @@ export class WorkerRenderer {
     }
     this.activeBidiPlans.delete(msg.id);
     if (msg.presentationAccounting === 'reported') existing.wasPresented = true;
+    if (existing.wasPresented) existing.hasUndrawnPayload = true;
     if (!existing.wasPresented && msg.presentationAccounting === 'unknown') {
       existing.presentationAccountingUnknown = true;
     }
@@ -1972,7 +1974,10 @@ export class WorkerRenderer {
     am.isBacklog = msg.isBacklog;
     if (msg.burstSpeedMultiplier !== undefined) am.burstSpeedMultiplier = msg.burstSpeedMultiplier;
     if (msg.trackDrops !== undefined) am.trackDrops = msg.trackDrops;
-    if (msg.presentationAccounting === 'reported') am.wasPresented = true;
+    if (msg.presentationAccounting === 'reported') {
+      am.wasPresented = true;
+      am.hasUndrawnPayload = true;
+    }
     if (msg.presentationAccounting === 'unknown') am.presentationAccountingUnknown = true;
     if (msg.authorType !== undefined) am.authorType = msg.authorType;
     if (msg.kind !== undefined) am.kind = msg.kind;
@@ -2414,6 +2419,7 @@ export class WorkerRenderer {
               }
             }
             msg._lastDrawnFrame = frameId;
+            if (msg.hasUndrawnPayload) delete msg.hasUndrawnPayload;
             if (!msg.wasPresented) {
               msg.wasPresented = true;
               if (msg.presentationAccountingUnknown) {

@@ -221,7 +221,10 @@ function isValidActiveMotion(value: unknown): value is WorkerActiveMotion {
     value.fadeStartEpochMs <= Number.MAX_SAFE_INTEGER &&
     isNonNegativeSafeInteger(value.speedTier) &&
     value.speedTier <= 3 &&
-    (!hasOwn(value, 'wasPresented') || typeof value.wasPresented === 'boolean')
+    (!hasOwn(value, 'wasPresented') || typeof value.wasPresented === 'boolean') &&
+    (!hasOwn(value, 'hasUndrawnPayload') ||
+      (typeof value.hasUndrawnPayload === 'boolean' &&
+        (!value.hasUndrawnPayload || value.wasPresented === true)))
   );
 }
 

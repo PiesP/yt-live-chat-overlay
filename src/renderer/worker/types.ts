@@ -280,8 +280,10 @@ export interface WorkerActiveMotion {
   startEpochMs: number;
   fadeStartEpochMs: number;
   speedTier: number;
-  /** Whether a frame was already presented before a Worker recovery snapshot. */
+  /** Whether first-presentation accounting for this ID has already settled. */
   wasPresented?: boolean;
+  /** The current payload still needs a draw despite prior credit for the ID. */
+  hasUndrawnPayload?: boolean;
 }
 
 export interface WorkerMotionSnapshot {
@@ -304,6 +306,7 @@ export interface ActiveMessage {
   /** No legal safe-zone lane currently fits; retain the clock until expiry. */
   reflowHidden?: boolean;
   wasPresented?: boolean;
+  hasUndrawnPayload?: boolean;
   presentationAccountingUnknown?: boolean;
   _lastDrawnFrame?: number;
   id: string;

@@ -568,6 +568,7 @@ export function drawStage(
           }
         }
         msg._lastDrawnFrame = frameId;
+        if (msg.hasUndrawnPayload) delete msg.hasUndrawnPayload;
         if (!msg.wasPresented) {
           msg.wasPresented = true;
           if (msg.presentationAccountingUnknown) {

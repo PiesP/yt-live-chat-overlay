@@ -1802,6 +1802,9 @@ describe('RuntimeManager', () => {
       player.style.height = '360px';
       Object.defineProperty(player, 'offsetWidth', { configurable: true, value: 640 });
       Object.defineProperty(player, 'offsetHeight', { configurable: true, value: 360 });
+      const video = document.createElement('video');
+      Object.defineProperty(video, 'paused', { configurable: true, value: false });
+      player.append(video);
       document.body.append(player);
       const settings = makeDefaults({
         backlogMode: owned ? 'none' : 'full',
@@ -1906,9 +1909,84 @@ describe('RuntimeManager', () => {
     }
   );
 
+  it.each(['resume', 'retire'] as const)(
+    'keeps only the latest buffered video-pause payload on Worker %s',
+    async (exit) => {
+      vi.mocked(youtubeApi.bootstrapChatSession).mockResolvedValueOnce(readyBootstrap(true));
+      vi.spyOn(ReplayChatSource.prototype, 'start').mockResolvedValue('started');
+      const player = document.createElement('div');
+      player.id = 'movie_player';
+      player.style.cssText = 'width:640px;height:360px';
+      document.body.append(player);
+      const rm = new RuntimeManager(
+        createOpts({ settings: { ...DEFAULT_SETTINGS, backlogMode: 'none', backlogMaxRate: 0 } })
+      );
+      try {
+        await rm.start();
+        const { renderer } = rm as unknown as { renderer: CanvasRenderer | null };
+        if (!renderer) throw new Error('Expected a running renderer');
+        const { workerManager } = renderer as unknown as { workerManager: RenderWorkerManager };
+        const worker = workerManager.workerRef;
+        if (!worker) throw new Error('Expected native Worker');
+        const post = vi.spyOn(worker, 'postMessage');
+        const buffered: ChatMessage = {
+          id: 'paused-buffer-id',
+          text: 'Original buffered payload',
+          content: [{ type: 'text', content: 'Original buffered payload' }],
+          actionType: 'add',
+          kind: 'text',
+          authorType: 'normal',
+          timestamp: Date.now(),
+          videoOffsetMs: 1234,
+        };
+        const following = { ...buffered, id: 'buffered-after-edit', text: 'Next buffered message' };
+        const edit: ChatMessage = {
+          ...buffered,
+          text: 'Latest buffered payload',
+          content: [{ type: 'text', content: 'Latest buffered payload' }],
+          actionType: 'replace',
+        };
+        renderer.pauseForVideo();
+        renderer.addMessage(buffered);
+        renderer.addMessage(following);
+        renderer.addMessage(edit);
+        renderer.addMessage(buffered);
+        await Promise.resolve();
+
+        if (exit === 'retire') {
+          const entries = await renderer.takePendingForRestart();
+          expect(entries).toEqual([
+            { message: edit, trackDrops: false },
+            { message: following, trackDrops: false },
+          ]);
+        } else {
+          renderer.resumeForVideo();
+          await vi.waitFor(() => {
+            const batches = post.mock.calls
+              .map(([value]) => value as { type?: string; messages?: { text: string }[] })
+              .filter(({ type }) => type === 'addMessages');
+            expect(batches.flatMap(({ messages }) => messages?.map(({ text }) => text))).toEqual([
+              edit.text,
+              following.text,
+            ]);
+          });
+        }
+        expect(renderer.observability.getMetrics()).toMatchObject({
+          totalReceived: 3,
+          totalDropped: 3,
+        });
+      } finally {
+        rm.destroy();
+        player.remove();
+      }
+    }
+  );
+
   it.each([
     ['Main', 'manual'],
+    ['Main processed edit', 'manual'],
     ['Worker', 'manual'],
+    ['Worker processed edit', 'manual'],
     ['Worker same turn', 'manual'],
     ['Worker fallback', 'manual'],
     ['Main', 'retryable source'],
@@ -1917,7 +1995,7 @@ describe('RuntimeManager', () => {
   ] as const)(
     'hands off pending work owned by %s on %s same-media restart',
     async (backend, reason) => {
-      if (backend === 'Main') {
+      if (backend.startsWith('Main')) {
         vi.spyOn(RenderWorkerManager.prototype, 'init').mockReturnValue({
           started: false,
           canvasTransferred: false,
@@ -1930,6 +2008,9 @@ describe('RuntimeManager', () => {
       const player = document.createElement('div');
       player.id = 'movie_player';
       player.style.cssText = 'width:640px;height:360px';
+      const video = document.createElement('video');
+      Object.defineProperty(video, 'paused', { configurable: true, value: false });
+      player.append(video);
       document.body.append(player);
       const rm = new RuntimeManager(
         createOpts({ settings: { ...DEFAULT_SETTINGS, backlogMode: 'none', backlogMaxRate: 0 } })
@@ -1956,7 +2037,10 @@ describe('RuntimeManager', () => {
         if (!first) throw new Error('Expected a running renderer');
         const { workerManager } = first as unknown as { workerManager: RenderWorkerManager };
         const worker = workerManager.workerRef;
-        if (backend !== 'Main') {
+        if (backend === 'Main processed edit') {
+          internal.routeMessages([{ ...pending, id: 'renderer-restart-shown-first' }]);
+          await vi.waitFor(() => expect(first.observability.getMetrics().totalPresented).toBe(1));
+        } else if (!backend.startsWith('Main')) {
           if (!worker) throw new Error('Expected native Worker');
           const firstDraw = new Promise<void>((resolve) => {
             worker.addEventListener('message', function onDraw({ data }: MessageEvent) {
@@ -1987,7 +2071,11 @@ describe('RuntimeManager', () => {
         }
         expect(internal.backlogController?.snapshotForRestart() ?? []).toEqual([]);
         if (backend === 'Worker fallback') first.fallbackToMainThread('test-in-flight-fallback');
-        if (backend === 'Worker fallback' || backend === 'Worker same turn') {
+        const replacesPresented =
+          backend === 'Worker fallback' ||
+          backend === 'Worker same turn' ||
+          backend.endsWith('processed edit');
+        if (replacesPresented) {
           const text = 'Replacement of already presented message';
           internal.routeMessages([
             {
@@ -1998,6 +2086,18 @@ describe('RuntimeManager', () => {
               content: [{ type: 'text', content: text }],
             },
           ]);
+        }
+        if (backend === 'Worker processed edit' && worker) {
+          await Promise.resolve();
+          const processed = new Promise<number>((resolve) => {
+            worker.addEventListener('message', function onSnapshot({ data }: MessageEvent) {
+              if (!isValidWorkerMessageSnapshot(data) || data.requestId !== 797) return;
+              worker.removeEventListener('message', onSnapshot);
+              resolve(data.processedBatchSequence);
+            });
+          });
+          worker.postMessage({ type: 'snapshotMessages', requestId: 797 });
+          expect(await processed).toBe(3);
         }
         if (reason === 'manual') {
           await rm.restartSession();
@@ -2041,7 +2141,6 @@ describe('RuntimeManager', () => {
         expect(internal.renderer).toBeInstanceOf(CanvasRenderer);
         expect(internal.renderer).not.toBe(first);
         const entries = internal.backlogController?.snapshotForRestart();
-        const replacesPresented = backend === 'Worker fallback' || backend === 'Worker same turn';
         expect(entries).toHaveLength(replacesPresented ? 2 : 1);
         expect(entries).toContainEqual({
           message: expect.objectContaining({ id: pending.id }),
@@ -2053,8 +2152,67 @@ describe('RuntimeManager', () => {
               id: 'renderer-restart-shown-first',
               text: 'Replacement of already presented message',
             }),
-            accounting: { trackDrops: false, presentationAccounting: 'reported' },
+            accounting: {
+              trackDrops: false,
+              presentationAccounting: 'reported',
+              ...(backend === 'Worker processed edit' && {
+                activeMotion: expect.objectContaining({
+                  wasPresented: true,
+                  hasUndrawnPayload: true,
+                }),
+              }),
+            },
           });
+        }
+        if (backend.endsWith('processed edit')) {
+          const next = internal.renderer;
+          const handoff = entries?.find(
+            ({ message }) => message.id === 'renderer-restart-shown-first'
+          );
+          if (!next || !handoff?.accounting) throw new Error('Expected credited edit handoff');
+          const nextInternals = next as unknown as {
+            activeMessages: Array<{
+              message: ChatMessage;
+              hasUndrawnPayload?: boolean;
+              _lastDrawnFrame?: number;
+            }>;
+            workerManager: RenderWorkerManager;
+          };
+          const nextWorker = nextInternals.workerManager.workerRef;
+          const drawn = nextWorker
+            ? new Promise<void>((resolve) => {
+                nextWorker.addEventListener('message', function onDraw({ data }: MessageEvent) {
+                  if (
+                    data.type !== 'liveRegionSnippets' ||
+                    !data.messages.some(
+                      ({ text }: { text: string }) => text === handoff.message.text
+                    )
+                  ) {
+                    return;
+                  }
+                  nextWorker.removeEventListener('message', onDraw);
+                  resolve();
+                });
+              })
+            : undefined;
+          next.requeueAdmittedMessage(handoff.message, handoff.accounting);
+          if (drawn) {
+            await drawn;
+          } else {
+            await vi.waitFor(() => {
+              const active = nextInternals.activeMessages.find(
+                ({ message }) => message === handoff.message
+              );
+              expect(active?._lastDrawnFrame).toBeTypeOf('number');
+              expect(active?.hasUndrawnPayload).toBeUndefined();
+            });
+          }
+
+          const retiredAgain = await next.takePendingForRestart();
+          expect(
+            retiredAgain.find(({ message }) => message.id === handoff.message.id)
+          ).toBeUndefined();
+          expect(next.observability.getMetrics().totalPresented).toBe(0);
         }
       } finally {
         rm.destroy();

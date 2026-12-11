@@ -781,6 +781,17 @@ describe('renderer worker protocol guards', () => {
         })
       )
     ).toBe(false);
+    for (const [wasPresented, hasUndrawnPayload, accepted] of [
+      [true, true, true],
+      [false, true, false],
+      [true, 'yes', false],
+    ]) {
+      expect(
+        isValidWorkerMessageSnapshot(
+          snapshotWithMotion({ activeMotions: [validMotion({ wasPresented, hasUndrawnPayload })] })
+        )
+      ).toBe(accepted);
+    }
   });
 
   it('validates drop-reason totals and rejects malformed reason records', () => {

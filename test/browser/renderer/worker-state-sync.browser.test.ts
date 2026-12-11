@@ -724,6 +724,17 @@ describe('Worker renderer state synchronization', () => {
           ],
         },
       } as MessageEvent);
+      renderer.handleMessage({ data: { type: 'snapshotMessages', requestId: 16 } } as MessageEvent);
+      expect(
+        postMessage.mock.calls.findLast(
+          ([value]) => (value as { type?: string }).type === 'messageSnapshot'
+        )?.[0]
+      ).toMatchObject({
+        totalPresented: 1,
+        motionSnapshot: {
+          activeMotions: [{ id: 'present', wasPresented: true, hasUndrawnPayload: true }],
+        },
+      });
       internals.statsFrameCounter = 29;
       internals.renderFrame();
       internals.postStats(true);
@@ -734,14 +745,16 @@ describe('Worker renderer state synchronization', () => {
         )?.[0]
       ).toMatchObject({ messages: [{ id: 'present', text: 'full edit — other translation' }] });
       renderer.handleMessage({ data: { type: 'snapshotMessages', requestId: 17 } } as MessageEvent);
-      expect(
-        postMessage.mock.calls.findLast(
-          ([value]) => (value as { type?: string }).type === 'messageSnapshot'
-        )?.[0]
-      ).toMatchObject({
+      const snapshot = postMessage.mock.calls.findLast(
+        ([value]) => (value as { type?: string }).type === 'messageSnapshot'
+      )?.[0];
+      expect(snapshot).toMatchObject({
         totalRendered: 1,
         totalPresented: 1,
         motionSnapshot: { activeMotions: [{ id: 'present', wasPresented: true }] },
+      });
+      expect(snapshot).not.toMatchObject({
+        motionSnapshot: { activeMotions: [{ hasUndrawnPayload: true }] },
       });
     } finally {
       nowSpy.mockRestore();

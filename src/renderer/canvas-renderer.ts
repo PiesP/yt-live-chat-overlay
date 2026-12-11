@@ -963,6 +963,14 @@ export class CanvasRenderer implements RuntimeRenderer {
     }
     const presentationAccounting = previousAccounting?.presentationAccounting;
     if (message.actionType === 'replace' && message.id) {
+      if (this.pauseState.replaceBufferedMessage(message)) {
+        if (this.fallbackInProgress || this.fallbackRecoveryFailed || this.workerManager.isActive) {
+          this.lastRenderActivity = performance.now();
+        } else if (!previousAccounting) {
+          this.isMessageAllowed(message);
+        }
+        return;
+      }
       if (this.fallbackInProgress || this.fallbackRecoveryFailed) {
         this.enqueueFallbackIngress(message, false, presentationAccounting);
         this.lastRenderActivity = performance.now();
@@ -1046,6 +1054,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.activeBidiPlans.delete(id);
     active.message = message;
     active.renderMessage = message;
+    if (active.wasPresented) active.hasUndrawnPayload = true;
     active.ghostText = getDisplayText(message.content);
     active.translatedText = null;
     delete active.translatedRenderMessage;
@@ -1309,7 +1318,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     return messages;
   }
 
-  /** Transfer work that the retiring renderer has not presented. */
+  /** Transfer payloads that the retiring renderer has not drawn. */
   async takePendingForRestart(): Promise<RendererPendingMessage[]> {
     if (this._destroyed || this.retiringForRestart) return [];
     this.retiringForRestart = true;
@@ -1319,11 +1328,16 @@ export class CanvasRenderer implements RuntimeRenderer {
     const active = new Set(this.activeMessages.map(({ message }) => message));
     const queued = this.drainPendingQueue().filter(({ message }) => !active.has(message));
     for (const entry of this.activeMessages) {
-      if (entry.wasPresented) continue;
+      if (entry.wasPresented && !entry.hasUndrawnPayload) continue;
+      const presentationAccounting = entry.wasPresented
+        ? 'reported'
+        : entry.presentationAccountingUnknown
+          ? 'unknown'
+          : undefined;
       queued.push({
         message: entry.message,
         trackDrops: false,
-        ...(entry.presentationAccountingUnknown && { presentationAccounting: 'unknown' }),
+        ...(presentationAccounting && { presentationAccounting }),
       });
     }
 
@@ -1337,7 +1351,7 @@ export class CanvasRenderer implements RuntimeRenderer {
       ...queued,
       ...buffered,
       ...this.drainFallbackIngress(),
-    ]).filter(({ activeMotion }) => activeMotion?.wasPresented !== true);
+    ]).filter(({ activeMotion }) => !activeMotion?.wasPresented || activeMotion.hasUndrawnPayload);
   }
 
   /** Clear all active messages (used by overlay refresh). */
@@ -2259,7 +2273,10 @@ export class CanvasRenderer implements RuntimeRenderer {
           cm.trackDrops = this.trackedPendingMessages.has(message);
           const presentationAccounting = this.recoveredPresentationAccounting.get(message);
           this.recoveredPresentationAccounting.delete(message);
-          if (presentationAccounting === 'reported') cm.wasPresented = true;
+          if (presentationAccounting === 'reported') {
+            cm.wasPresented = true;
+            cm.hasUndrawnPayload = true;
+          }
           if (presentationAccounting === 'unknown') cm.presentationAccountingUnknown = true;
           this.activeMessages.push(cm);
           const slotCount = placement.slotCount;
@@ -2901,6 +2918,7 @@ export class CanvasRenderer implements RuntimeRenderer {
           message.fadeStartTime = fadeStartTime;
           message.wasPresented =
             saved.wasPresented === true || entry.presentationAccounting === 'reported';
+          if (saved.hasUndrawnPayload) message.hasUndrawnPayload = true;
           message.presentationAccountingUnknown = entry.presentationAccounting === 'unknown';
           message.slotCount = saved.laneSlotCount;
           this.activeMessages.push(message);
