@@ -179,6 +179,7 @@ export class ResidentReservations {
       !validGeneration(epoch) ||
       epoch <= this.epoch ||
       !validGeometry(geometry) ||
+      !Array.isArray(seed) ||
       seed.length > CAPACITY
     ) {
       return false;
@@ -189,7 +190,10 @@ export class ResidentReservations {
       active: Array.from({ length: CAPACITY }),
       lanes: Array.from({ length: geometry.laneCount }, () => []),
     };
-    for (const value of seed) {
+    for (let index = 0; index < seed.length; index++) {
+      if (!Object.hasOwn(seed, index)) return false;
+      const value: Reservation | undefined = seed[index];
+      if (typeof value !== 'object' || value === null) return false;
       const { slot, generation } = value;
       if (!validSlot(slot) || !validGeneration(generation) || arena.active[slot]) return false;
       const placement = prepare(value, geometry);

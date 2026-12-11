@@ -246,6 +246,33 @@ describe('resident collision reservations', () => {
     expect(index.apply(1, 3, [{ kind: 'refresh', value: original }])).toBe(false);
   });
 
+  const resetValue = reservation(1, { laneIndex: 8, top: 120 });
+  const sparseSeed = Array<Reservation>(2);
+  sparseSeed[0] = resetValue;
+
+  it.each<{ shape: string; seed: unknown }>([
+    { shape: 'sparse array', seed: sparseSeed },
+    { shape: 'null entry after valid prefix', seed: [resetValue, null] },
+    { shape: 'null seed', seed: null },
+    { shape: 'non-array iterable', seed: new Set([resetValue]) },
+  ])('rejects a $shape without consuming the next epoch', ({ seed }) => {
+    const index = new ResidentReservations();
+    const active = reservation(0);
+    const query = reservation(2);
+    const motion = plan(query, base);
+    expect(index.reset(1, base, [])).toBe(true);
+    expect(index.apply(1, 1, [{ kind: 'insert', value: active }])).toBe(true);
+    expect(index.collides(1, 1, query, motion, 0)).toBe(true);
+
+    expect(index.reset(2, base, seed as readonly Reservation[])).toBe(false);
+    expect(index.collides(1, 1, query, motion, 0)).toBe(true);
+    expect(index.collides(2, 0, query, motion, 0)).toBeNull();
+
+    expect(index.reset(2, base, [resetValue])).toBe(true);
+    expect(index.collides(1, 1, query, motion, 0)).toBeNull();
+    expect(index.collides(2, 0, query, motion, 0)).toBe(false);
+  });
+
   it('refuses unknown operations and missing payloads before applying a valid prefix', () => {
     const index = new ResidentReservations();
     const removed = reservation(0);
