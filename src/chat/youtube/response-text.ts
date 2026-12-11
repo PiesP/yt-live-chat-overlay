@@ -66,12 +66,12 @@ function parseDeclaredLength(response: Response): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-function cancelBody(response: Response, error: ResponseSizeError): void {
+function cancelRead(source: Pick<ReadableStream<Uint8Array>, 'cancel'>, reason: unknown): void {
   try {
     // A cloned response body is a tee branch whose cancellation can stay
     // pending until the original branch completes. Start cleanup without
     // delaying the size-limit rejection.
-    void response.body?.cancel(error).catch(() => {
+    void source.cancel(reason).catch(() => {
       // Cancellation is best-effort when a platform stream is already closed.
     });
   } catch {
@@ -129,21 +129,24 @@ export async function readBoundedResponseText(
 async function readBoundedResponseTextWithError(
   response: Response,
   maxBytes: number,
-  createTooLargeError: (observedBytes: number) => ResponseSizeError
+  createTooLargeError: (observedBytes: number) => ResponseSizeError,
+  signal?: AbortSignal
 ): Promise<string> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new RangeError('maxBytes must be a positive safe integer.');
   }
+  signal?.throwIfAborted();
 
   const declaredLength = parseDeclaredLength(response);
   if (declaredLength !== null && declaredLength > maxBytes) {
     const error = createTooLargeError(declaredLength);
-    cancelBody(response, error);
+    if (response.body) cancelRead(response.body, error);
     throw error;
   }
 
   if (!response.body) {
     const text = await response.text();
+    signal?.throwIfAborted();
     const observedBytes = new TextEncoder().encode(text).byteLength;
     if (observedBytes > maxBytes) {
       throw createTooLargeError(observedBytes);
@@ -152,27 +155,22 @@ async function readBoundedResponseTextWithError(
   }
 
   const reader = response.body.getReader();
+  const onAbort = (): void => cancelRead(reader, signal?.reason);
   let firstChunk: Uint8Array | undefined;
   let streamed: StreamingResponseText | undefined;
   let totalBytes = 0;
   try {
+    signal?.addEventListener('abort', onAbort, { once: true });
     while (true) {
       const { done, value } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
 
       const nextTotal = totalBytes + value.byteLength;
       if (!Number.isSafeInteger(nextTotal) || nextTotal > maxBytes) {
         const error = createTooLargeError(nextTotal);
-        try {
-          // See cancelBody(): awaiting cancellation of a tee branch can block
-          // until the original response consumer finishes.
-          void reader.cancel(error).catch(() => {
-            // Cancellation is best-effort when a platform stream already failed.
-          });
-        } catch {
-          // Cancellation is best-effort when a platform stream already failed.
-        }
+        cancelRead(reader, error);
         throw error;
       }
       totalBytes = nextTotal;
@@ -189,6 +187,7 @@ async function readBoundedResponseTextWithError(
       }
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
 
@@ -199,11 +198,13 @@ async function readBoundedResponseTextWithError(
 /** Read one live-chat response with the product's default chat-body limit. */
 export function readBoundedChatResponseText(
   response: Response,
-  maxBytes = MAX_CHAT_RESPONSE_BYTES
+  maxBytes = MAX_CHAT_RESPONSE_BYTES,
+  signal?: AbortSignal
 ): Promise<string> {
   return readBoundedResponseTextWithError(
     response,
     maxBytes,
-    (observedBytes) => new ChatResponseTooLargeError(observedBytes, maxBytes)
+    (observedBytes) => new ChatResponseTooLargeError(observedBytes, maxBytes),
+    signal
   );
 }

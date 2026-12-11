@@ -112,6 +112,7 @@ export default defineConfig((env) => ({
   },
   lint: {
     plugins: ['unicorn', 'typescript', 'oxc', 'import'],
+    jsPlugins: ['./tooling/product-architecture.mjs'],
     options: { typeAware: true, typeCheck: true, maxWarnings: 0 },
     categories: { correctness: 'error' },
     rules: {
@@ -141,7 +142,18 @@ export default defineConfig((env) => ({
       'unicorn/prefer-string-starts-ends-with': 'off',
     },
     overrides: [
-      { files: ['src/**', 'extension/**'], rules: { 'typescript/no-non-null-assertion': 'error' } },
+      {
+        files: ['src/**', 'extension/**'],
+        rules: {
+          'import/extensions': [
+            'error',
+            { checkTypeImports: true, pattern: { ts: 'never', tsx: 'never' } },
+          ],
+          'typescript/explicit-module-boundary-types': 'error',
+          'typescript/no-non-null-assertion': 'error',
+          'product-architecture/use-composition': 'error',
+        },
+      },
       {
         files: ['test/**', 'scripts/**/*.test.ts'],
         rules: {
