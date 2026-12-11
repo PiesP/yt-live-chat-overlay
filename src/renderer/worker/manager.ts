@@ -73,6 +73,8 @@ interface RetainedWorkerMessage extends WorkerRecoveryMessage {
   batchSequence: number;
   epoch: number;
   locallyDeferred?: boolean;
+  /** Latest translation text posted for this payload, used to remeasure on resize. */
+  translatedText?: string;
 }
 
 interface DeferredWorkerMessage extends WorkerRecoveryMessage {
@@ -237,13 +239,11 @@ export class RenderWorkerManager {
   private lastWorkerActiveMessageIds = new Set<string>();
   private lastWorkerPendingMessageIds = new Set<string>();
   private readonly deps: WorkerManagerDeps;
-  /** Original message and accounting state retained while the Worker owns rendering. */
+  /** Latest retained payload and accounting state, including locally staged messages. */
   private readonly sentMessages = new Map<string, RetainedWorkerMessage>();
-  /** Latest accepted translation text for resize-sensitive geometry estimation. */
-  private readonly translatedMessages = new Map<string, string>();
   private nextBatchSequence = 0;
   private pendingBatchSequence = 0;
-  /** State to restore if the currently pending batch cannot be posted. */
+  /** Posted owners shadowed by the pending batch, or null for an unposted ID. */
   private readonly pendingBatchPreviousStates = new Map<string, RetainedWorkerMessage | null>();
   private snapshotSequence = 0;
   private readonly unacknowledgedBatches = new Map<
@@ -334,7 +334,12 @@ export class RenderWorkerManager {
 
   /** Whether a message is still the latest same-ID value owned by the Worker. */
   isCurrentMessage(id: string, message: ChatMessage): boolean {
-    return this.sentMessages.get(id)?.message === message;
+    return this.getPostedMessage(id)?.message === message;
+  }
+
+  private getPostedMessage(id: string): RetainedWorkerMessage | null | undefined {
+    const previous = this.pendingBatchPreviousStates.get(id);
+    return previous === undefined ? this.sentMessages.get(id) : previous;
   }
 
   /**
@@ -704,25 +709,25 @@ export class RenderWorkerManager {
     queueMicrotask(() => {
       this.resizeRemeasureScheduled = false;
       if (!this.active || this.worker !== worker) return;
-      const retained = [...this.sentMessages.entries()].filter(
-        ([, entry]) => entry.epoch === this.currentEpoch
-      );
-      const geometries: WorkerMessageGeometry[] = retained.map(([id, entry]) => {
-        const translatedText = this.translatedMessages.get(id);
+      const geometries: WorkerMessageGeometry[] = [];
+      for (const id of this.sentMessages.keys()) {
+        const entry = this.getPostedMessage(id);
+        if (!entry || entry.epoch !== this.currentEpoch) continue;
+        const { translatedText } = entry;
         const translatedGeometry =
           translatedText !== undefined
             ? this.deps.estimateTranslatedDimensions?.(entry.message, translatedText)
             : undefined;
         const geometry = translatedGeometry ?? this.deps.estimateDimensions(entry.message);
-        return {
+        geometries.push({
           id,
           width: geometry.width,
           height: geometry.height,
           ...(translatedGeometry !== undefined
             ? { translationHeight: translatedGeometry.translationHeight }
             : {}),
-        };
-      });
+        });
+      }
       worker.postMessage({ type: 'updateMessageGeometries', geometries });
     });
   }
@@ -815,7 +820,6 @@ export class RenderWorkerManager {
     replaceIndex = -1
   ): boolean {
     if (!this.active || !this.worker) return false;
-    if (message.actionType === 'replace') this.translatedMessages.delete(id);
 
     if (replaceIndex < 0 && this.pendingBatch.length >= MAX_ADD_MESSAGES_PER_BATCH) {
       this.flushBatch();
@@ -826,11 +830,12 @@ export class RenderWorkerManager {
       this.nextBatchSequence = Math.min(Number.MAX_SAFE_INTEGER, this.nextBatchSequence + 1);
       this.pendingBatchSequence = this.nextBatchSequence;
     }
-    if (!this.pendingBatchPreviousStates.has(id)) {
-      this.pendingBatchPreviousStates.set(id, this.sentMessages.get(id) ?? null);
-    }
     const previous = this.sentMessages.get(id);
-    if (previous && previous.message !== message) {
+    const posted = this.getPostedMessage(id);
+    if (!this.pendingBatchPreviousStates.has(id)) {
+      this.pendingBatchPreviousStates.set(id, posted ?? null);
+    }
+    if (previous && previous.message !== posted?.message && previous.message !== message) {
       this.deps.onMessageReleased?.(previous.message, id);
     }
     this.sentMessages.set(id, {
@@ -1081,7 +1086,18 @@ export class RenderWorkerManager {
     }
 
     // The Worker owns the posted batch. A notification cannot undo the transfer.
+    for (const [id, previous] of previousStates) {
+      if (!previous) continue;
+      try {
+        this.deps.onMessageReleased?.(previous.message, id);
+      } catch (error) {
+        log.warn('renderer.worker.release-notification-failed', { error: getErrorMessage(error) });
+      }
+    }
     for (const entry of batch) {
+      if (!this.active || this.worker !== worker || this.currentEpoch !== entry.epoch) break;
+      const posted = this.getPostedMessage(entry.id);
+      if (posted?.batchSequence !== sequence || posted.message !== entry.sourceMessage) continue;
       try {
         this.deps.onMessageDispatched?.(entry.sourceMessage, entry.id);
       } catch (error) {
@@ -1108,13 +1124,13 @@ export class RenderWorkerManager {
       for (const [id, previous] of previousStates) {
         const current = this.sentMessages.get(id);
         if (current?.batchSequence !== failedBatchSequence) continue;
-        if (current && current.message !== previous?.message) {
-          this.deps.onMessageReleased?.(current.message, id);
-        }
         if (previous) {
           this.sentMessages.set(id, previous);
         } else {
           this.sentMessages.delete(id);
+        }
+        if (current.message !== previous?.message) {
+          this.deps.onMessageReleased?.(current.message, id);
         }
       }
     }
@@ -1127,9 +1143,8 @@ export class RenderWorkerManager {
     geometry: { width: number; height: number; translationHeight: number },
     translationGeneration = 0
   ): void {
-    if (!this.worker) return;
-    if (translatedText === null) this.translatedMessages.delete(msgId);
-    else this.translatedMessages.set(msgId, translatedText);
+    const posted = this.getPostedMessage(msgId);
+    if (!this.worker || !posted) return;
     this.worker.postMessage({
       type: 'updateTranslation',
       id: msgId,
@@ -1139,6 +1154,8 @@ export class RenderWorkerManager {
       translationHeight: geometry.translationHeight,
       translationGeneration,
     });
+    if (translatedText === null) delete posted.translatedText;
+    else posted.translatedText = translatedText;
   }
 
   /** Restore Worker-owned messages to their untranslated card geometry. */
@@ -1151,8 +1168,11 @@ export class RenderWorkerManager {
     translationGeneration = 0
   ): void {
     if (!this.worker) return;
-    for (const [id, retained] of this.sentMessages) {
-      this.sendTranslation(id, null, estimateGeometry(retained.message), translationGeneration);
+    for (const id of this.sentMessages.keys()) {
+      const posted = this.getPostedMessage(id);
+      if (posted) {
+        this.sendTranslation(id, null, estimateGeometry(posted.message), translationGeneration);
+      }
     }
   }
 
@@ -1250,7 +1270,6 @@ export class RenderWorkerManager {
     this.deferredIngress.length = 0;
     this.higherPriorityIngressDispatches = 0;
     this.releaseAllSentMessages();
-    this.translatedMessages.clear();
     this.currentEpoch = Math.min(Number.MAX_SAFE_INTEGER, this.currentEpoch + 1);
     sendClearStateToWorker({ worker: this.worker }, this.currentEpoch);
   }
@@ -1323,10 +1342,21 @@ export class RenderWorkerManager {
 
   /** Destroy the render worker. */
   private releaseAllSentMessages(): void {
-    for (const [id, retained] of this.sentMessages) {
+    const retainedMessages = [...this.sentMessages];
+    this.sentMessages.clear();
+    for (const [id, retained] of retainedMessages) {
       this.deps.onMessageReleased?.(retained.message, id);
     }
-    this.sentMessages.clear();
+  }
+
+  private releaseRetainedMessage(id: string, retained: RetainedWorkerMessage): void {
+    const posted = this.getPostedMessage(id);
+    this.sentMessages.delete(id);
+    if (this.pendingBatchPreviousStates.has(id)) this.pendingBatchPreviousStates.set(id, null);
+    if (posted && posted.message !== retained.message) {
+      this.deps.onMessageReleased?.(posted.message, id);
+    }
+    this.deps.onMessageReleased?.(retained.message, id);
   }
 
   destroy(): void {
@@ -1357,7 +1387,6 @@ export class RenderWorkerManager {
     this.stopPingPong();
     if (!this.worker) {
       this.releaseAllSentMessages();
-      this.translatedMessages.clear();
       this.nextBatchSequence = 0;
       this.pendingBatchSequence = 0;
       return;
@@ -1397,7 +1426,6 @@ export class RenderWorkerManager {
     terminationTimeout = setTimeout(finalizeWorkerTermination, 500);
 
     this.releaseAllSentMessages();
-    this.translatedMessages.clear();
     this.nextBatchSequence = 0;
     this.pendingBatchSequence = 0;
   }
@@ -1519,9 +1547,7 @@ export class RenderWorkerManager {
     }
     for (const [id, retained] of this.sentMessages) {
       if (retained.epoch < epoch) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
-        this.translatedMessages.delete(id);
+        this.releaseRetainedMessage(id, retained);
       }
     }
     this.deps.observability.updateActiveMessages(0);
@@ -1557,11 +1583,11 @@ export class RenderWorkerManager {
   ): void {
     const currentIds = new Set([...activeIds, ...pendingIds]);
     for (const [id, retained] of this.sentMessages) {
-      if (retained.batchSequence <= processedBatchSequence && !currentIds.has(id)) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
-        this.translatedMessages.delete(id);
-      }
+      const posted = this.getPostedMessage(id);
+      if (!posted || posted.batchSequence > processedBatchSequence || currentIds.has(id)) continue;
+      if (posted === retained) this.sentMessages.delete(id);
+      else this.pendingBatchPreviousStates.set(id, null);
+      this.deps.onMessageReleased?.(posted.message, id);
     }
   }
 
@@ -1661,8 +1687,7 @@ export class RenderWorkerManager {
         });
       }
       if (this.sentMessages.get(id) === retained) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
+        this.releaseRetainedMessage(id, retained);
       }
     }
     return messages;
@@ -1700,8 +1725,7 @@ export class RenderWorkerManager {
       const wasPending = hasEpochStats && this.lastWorkerPendingMessageIds.has(id);
       const isUnacknowledged = retained.batchSequence > this.lastWorkerProcessedBatchSequence;
       if (!wasActive && !wasPending && !isUnacknowledged) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
+        this.releaseRetainedMessage(id, retained);
         continue;
       }
       messages.push({
@@ -1715,8 +1739,7 @@ export class RenderWorkerManager {
             ? {}
             : { presentationAccounting: 'unknown' }),
       });
-      this.sentMessages.delete(id);
-      this.deps.onMessageReleased?.(retained.message, id);
+      this.releaseRetainedMessage(id, retained);
     }
     return messages;
   }
