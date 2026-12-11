@@ -28,6 +28,7 @@ import {
 import { serializeWorkerMessage } from './message-serializer';
 import {
   isValidWorkerBatchReceipt,
+  isValidWorkerCapacityUpdate,
   isValidWorkerClearStateAck,
   isValidWorkerErrorMessage,
   isValidWorkerMessageSnapshot,
@@ -38,6 +39,7 @@ import {
   WORKER_DROP_REASONS,
   type WorkerActiveMotion,
   type WorkerBatchReceipt,
+  type WorkerCapacityUpdate,
   type WorkerConfig,
   type WorkerDropReasonCounts,
   type WorkerMessageGeometry,
@@ -72,6 +74,8 @@ interface RetainedWorkerMessage extends WorkerRecoveryMessage {
   batchSequence: number;
   epoch: number;
   locallyDeferred?: boolean;
+  batchIndex?: number;
+  admitted?: boolean;
 }
 
 interface DeferredWorkerMessage extends WorkerRecoveryMessage {
@@ -527,6 +531,9 @@ export class RenderWorkerManager {
             }
             this.applyBatchReceipt(data);
             break;
+          case 'capacityUpdate':
+            if (isValidWorkerCapacityUpdate(data)) this.applyQueueCapacity(data);
+            break;
           case 'clearStateAck':
             if (!isValidWorkerClearStateAck(data)) {
               log.debug('renderer.worker.malformed-clear-state-ack');
@@ -835,6 +842,7 @@ export class RenderWorkerManager {
     this.sentMessages.set(id, {
       message,
       batchSequence: this.pendingBatchSequence,
+      batchIndex: replaceIndex >= 0 ? replaceIndex : this.pendingBatch.length,
       epoch: this.currentEpoch,
       trackDrops,
       ...(presentationAccounting ? { presentationAccounting } : {}),
@@ -1103,7 +1111,7 @@ export class RenderWorkerManager {
         if (current && current.message !== previous?.message) {
           this.deps.onMessageReleased?.(current.message, id);
         }
-        if (previous) {
+        if (previous && previous.admitted !== false) {
           this.sentMessages.set(id, previous);
         } else {
           this.sentMessages.delete(id);
@@ -1479,6 +1487,45 @@ export class RenderWorkerManager {
   private applyBatchReceipt(receipt: WorkerBatchReceipt): void {
     if (
       receipt.epoch !== this.currentEpoch ||
+      receipt.batchSequence > this.nextBatchSequence ||
+      receipt.batchSequence === this.pendingBatchSequence
+    )
+      return;
+
+    const snapshotMessages = this.messageSnapshotRequest?.knownMessages;
+    for (const [index, outcome] of receipt.outcomes.entries()) {
+      const { id, accepted } = outcome;
+      const current = this.sentMessages.get(id);
+      for (const retained of [
+        current,
+        this.pendingBatchPreviousStates.get(id),
+        snapshotMessages?.get(id),
+      ]) {
+        if (
+          retained?.epoch !== receipt.epoch ||
+          retained.batchSequence !== receipt.batchSequence ||
+          retained.batchIndex !== index ||
+          retained.admitted !== undefined
+        )
+          continue;
+        retained.admitted = accepted;
+        if (!accepted && retained === current) {
+          this.sentMessages.delete(id);
+          this.translatedMessages.delete(id);
+          this.deps.onMessageReleased?.(retained.message, id);
+        }
+      }
+    }
+    // An initial outcome may arrive after a newer capacity report. Settle
+    // ownership independently without replacing that capacity observation.
+    if (receipt.batchSequence > this.lastWorkerReceiptSequence) {
+      this.applyQueueCapacity(receipt);
+    }
+  }
+
+  private applyQueueCapacity(receipt: WorkerBatchReceipt | WorkerCapacityUpdate): void {
+    if (
+      receipt.epoch !== this.currentEpoch ||
       receipt.batchSequence < this.lastWorkerReceiptSequence ||
       receipt.batchSequence > this.nextBatchSequence
     ) {
@@ -1605,6 +1652,7 @@ export class RenderWorkerManager {
       motionSnapshot?.activeMotions.map((motion) => [motion.id, motion])
     );
     for (const [id, retained] of knownMessages) {
+      if (retained.admitted === false) continue;
       const wasActive = activeIdSet.has(id);
       const wasPending = pendingIdSet.has(id);
       const motion = wasActive ? activeMotionById.get(id) : undefined;

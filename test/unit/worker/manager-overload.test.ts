@@ -178,6 +178,7 @@ describe('WorkerManager saturated ingress', () => {
     const managerState = manager as unknown as {
       worker: Worker | null;
       applyBatchReceipt: (receipt: Record<string, unknown>) => void;
+      applyQueueCapacity: (receipt: Record<string, unknown>) => void;
       deferredIngress: Array<{ id: string }>;
       latestWorkerPendingDepth: number;
       minimumWorkerPendingPriority: number | null;
@@ -198,6 +199,7 @@ describe('WorkerManager saturated ingress', () => {
         while (receipts.length > 0) {
           const receipt = receipts.shift();
           if (receipt?.type === 'batchReceipt') managerState.applyBatchReceipt(receipt);
+          if (receipt?.type === 'capacityUpdate') managerState.applyQueueCapacity(receipt);
         }
         await Promise.resolve();
       }

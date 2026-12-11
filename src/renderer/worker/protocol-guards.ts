@@ -20,6 +20,7 @@ import {
   WORKER_DROP_REASONS,
   type WorkerActiveMotion,
   type WorkerBatchReceipt,
+  type WorkerCapacityUpdate,
   type WorkerClearStateAck,
   type WorkerErrorMessage,
   type WorkerMessageSnapshot,
@@ -171,19 +172,44 @@ export function isValidWorkerErrorMessage(value: unknown): value is WorkerErrorM
   return isRecord(value) && value.type === 'error' && typeof value.error === 'string';
 }
 
-export function isValidWorkerBatchReceipt(value: unknown): value is WorkerBatchReceipt {
+function hasValidWorkerCapacity(value: Record<string, unknown>): boolean {
   return (
-    isRecord(value) &&
-    value.type === 'batchReceipt' &&
     isNonNegativeSafeInteger(value.epoch) &&
     isNonNegativeSafeInteger(value.batchSequence) &&
     value.batchSequence >= 1 &&
     isNonNegativeSafeInteger(value.pendingQueueDepth) &&
     value.pendingQueueDepth <= MAX_ADD_MESSAGES_PER_BATCH &&
-    isNonNegativeSafeInteger(value.admittedMessages) &&
-    value.admittedMessages <= MAX_ADD_MESSAGES_PER_BATCH &&
     (value.minimumPendingPriority === null || isFiniteNumber(value.minimumPendingPriority))
   );
+}
+
+export function isValidWorkerBatchReceipt(value: unknown): value is WorkerBatchReceipt {
+  if (
+    !isRecord(value) ||
+    value.type !== 'batchReceipt' ||
+    !hasValidWorkerCapacity(value) ||
+    !Array.isArray(value.outcomes) ||
+    value.outcomes.length === 0 ||
+    value.outcomes.length > MAX_ADD_MESSAGES_PER_BATCH
+  )
+    return false;
+
+  let admitted = 0;
+  for (const outcome of value.outcomes) {
+    if (
+      !isRecord(outcome) ||
+      typeof outcome.id !== 'string' ||
+      outcome.id.length === 0 ||
+      typeof outcome.accepted !== 'boolean'
+    )
+      return false;
+    if (outcome.accepted) admitted++;
+  }
+  return value.admittedMessages === admitted;
+}
+
+export function isValidWorkerCapacityUpdate(value: unknown): value is WorkerCapacityUpdate {
+  return isRecord(value) && value.type === 'capacityUpdate' && hasValidWorkerCapacity(value);
 }
 
 export function isValidWorkerClearStateAck(value: unknown): value is WorkerClearStateAck {

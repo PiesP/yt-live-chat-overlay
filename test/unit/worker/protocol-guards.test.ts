@@ -819,6 +819,10 @@ describe('renderer worker protocol guards', () => {
       batchSequence: 1,
       pendingQueueDepth: MAX_ADD_MESSAGES_PER_BATCH,
       admittedMessages: MAX_ADD_MESSAGES_PER_BATCH,
+      outcomes: Array.from({ length: MAX_ADD_MESSAGES_PER_BATCH }, (_, index) => ({
+        id: String(index),
+        accepted: true,
+      })),
       minimumPendingPriority: null,
     };
     expect(isValidWorkerBatchReceipt(receipt)).toBe(true);
