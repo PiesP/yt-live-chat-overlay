@@ -975,6 +975,49 @@ describe('ReplayChatSource', () => {
     expect(source.drainPendingMessages()).toEqual([]);
   });
 
+  it.each([0, 1000])(
+    'replays the last continuation offset of %i ms once per seek',
+    async (offsetMs) => {
+      vi.useFakeTimers();
+      const video = installReplayVideo();
+      video.currentTime = offsetMs / 1000;
+      preseedReplay(source);
+      const tokens: string[] = [];
+      vi.spyOn(sessionOf(source), 'requestPayload').mockImplementation(async (_fetch, token) => {
+        tokens.push(token.continuation);
+        const initial = token.continuation === 'initial';
+        return {
+          actions: (initial ? ['a', 'b'] : ['b', 'c']).map((id) => makeReplayAction(id, offsetMs)),
+          continuations: initial
+            ? [{ liveChatReplayContinuationData: { continuation: 'next' } }]
+            : [],
+        };
+      });
+      const received: ChatMessage[] = [];
+      await expect(
+        source.start((messages) => {
+          received.push(...(Array.isArray(messages) ? messages : [messages]));
+        })
+      ).resolves.toBe('started');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(tokens).toEqual(['initial', 'next']);
+      expect(received.map((message) => message.id)).toEqual(['a', 'b', 'c']);
+
+      video.currentTime += 1;
+      video.dispatchEvent(new Event('seeked'));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(tokens).toEqual(['initial', 'next']);
+      expect(source.getLatestMessages(10)).toEqual([]);
+
+      video.currentTime = offsetMs / 1000;
+      video.dispatchEvent(new Event('seeked'));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(tokens).toEqual(['initial', 'next', 'initial', 'next']);
+      expect(received.map((message) => message.id)).toEqual(['a', 'b', 'c', 'a', 'b', 'c']);
+      expect(source.getLatestMessages(10).map((message) => message.id)).toEqual(['a', 'b', 'c']);
+    }
+  );
+
   it('preserves fallback high-water through an empty page before seeking backward', async () => {
     const received: ChatMessage[] = [];
     const initialContinuation = { continuation: 'initial' };
