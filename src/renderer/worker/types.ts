@@ -127,14 +127,34 @@ export interface WorkerConfig {
   isReplayMode: boolean;
 }
 
-/** Immediate acknowledgement that an addMessages batch reached queue admission. */
-export interface WorkerBatchReceipt {
-  type: 'batchReceipt';
+interface WorkerBatchIdentity {
   epoch: number;
   batchSequence: number;
+}
+
+interface WorkerQueueCapacity extends WorkerBatchIdentity {
   pendingQueueDepth: number;
-  admittedMessages: number;
   minimumPendingPriority: number | null;
+}
+
+interface WorkerAdmissionOutcomes extends WorkerBatchIdentity {
+  outcomes: Array<{ id: string; accepted: boolean }>;
+}
+
+/** Initial outcome for each input slot, in the order of the posted batch. */
+export interface WorkerBatchReceipt extends WorkerQueueCapacity, WorkerAdmissionOutcomes {
+  type: 'batchReceipt';
+  admittedMessages: number;
+}
+
+/** Initial outcomes settled before a fatal error interrupted the batch. */
+export interface WorkerBatchAdmissionPrefix extends WorkerAdmissionOutcomes {
+  type: 'batchAdmissionPrefix';
+}
+
+/** Subsequent capacity notification. Its sequence is only a processing watermark. */
+export interface WorkerCapacityUpdate extends WorkerQueueCapacity {
+  type: 'capacityUpdate';
 }
 
 /** Fence acknowledgement for clearState. */
@@ -236,7 +256,7 @@ export interface WorkerStatsMessage {
   totalDrops: number;
   /** Optional cumulative, reason-specific counters; their sum equals totalDrops. */
   dropReasons?: Partial<WorkerDropReasonCounts>;
-  /** Highest addMessages batch fully admitted by this Worker instance. */
+  /** Highest addMessages batch processed by this Worker instance. */
   processedBatchSequence: number;
   laneUtilization: number;
   activeMessageIds: string[];

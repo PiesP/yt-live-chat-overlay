@@ -9,6 +9,7 @@ import {
 import { RenderWorkerManager } from '@renderer/worker/manager';
 import {
   isValidControlMessage,
+  isValidWorkerBatchAdmissionPrefix,
   isValidWorkerBatchReceipt,
   isValidWorkerClearStateAck,
   isValidWorkerErrorMessage,
@@ -819,6 +820,10 @@ describe('renderer worker protocol guards', () => {
       batchSequence: 1,
       pendingQueueDepth: MAX_ADD_MESSAGES_PER_BATCH,
       admittedMessages: MAX_ADD_MESSAGES_PER_BATCH,
+      outcomes: Array.from({ length: MAX_ADD_MESSAGES_PER_BATCH }, (_, index) => ({
+        id: String(index),
+        accepted: true,
+      })),
       minimumPendingPriority: null,
     };
     expect(isValidWorkerBatchReceipt(receipt)).toBe(true);
@@ -834,6 +839,27 @@ describe('renderer worker protocol guards', () => {
       isValidWorkerBatchReceipt({
         ...receipt,
         admittedMessages: MAX_ADD_MESSAGES_PER_BATCH + 1,
+      })
+    ).toBe(false);
+  });
+
+  it('rejects missing input slots in full and partial admission outcomes', () => {
+    const prefix = {
+      type: 'batchAdmissionPrefix',
+      epoch: 0,
+      batchSequence: 1,
+      outcomes: [{ id: 'refused', accepted: false }],
+    };
+    expect(isValidWorkerBatchAdmissionPrefix(prefix)).toBe(true);
+    prefix.outcomes.length = 2;
+    expect(isValidWorkerBatchAdmissionPrefix(prefix)).toBe(false);
+    expect(
+      isValidWorkerBatchReceipt({
+        ...prefix,
+        type: 'batchReceipt',
+        pendingQueueDepth: 1,
+        admittedMessages: 0,
+        minimumPendingPriority: 2,
       })
     ).toBe(false);
   });

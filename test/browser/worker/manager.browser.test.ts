@@ -591,6 +591,7 @@ describe('RenderWorkerManager', () => {
           batchSequence: 1,
           pendingQueueDepth: 0,
           admittedMessages: 1,
+          outcomes: [{ id: original.id, accepted: true }],
           minimumPendingPriority: null,
         },
       } as MessageEvent);

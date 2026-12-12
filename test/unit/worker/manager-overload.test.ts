@@ -197,7 +197,9 @@ describe('WorkerManager saturated ingress', () => {
         }
         while (receipts.length > 0) {
           const receipt = receipts.shift();
-          if (receipt?.type === 'batchReceipt') managerState.applyBatchReceipt(receipt);
+          if (receipt?.type === 'batchReceipt' || receipt?.type === 'capacityUpdate') {
+            managerState.applyBatchReceipt(receipt);
+          }
         }
         await Promise.resolve();
       }

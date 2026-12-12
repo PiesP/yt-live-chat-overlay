@@ -149,6 +149,7 @@ import { DEFAULT_FONT_FAMILY, DEFAULT_TEXT_COLOR, rendererLayout } from '@util/d
 import { isValidControlMessage } from './protocol-guards';
 import type {
   ActiveMessage,
+  WorkerBatchReceipt,
   WorkerConfig,
   WorkerContentSegment,
   WorkerDropReason,
@@ -795,7 +796,12 @@ export class WorkerRenderer {
           }
           case 'addMessages': {
             const epoch = (data.epoch as number | undefined) ?? 0;
-            if (epoch !== this.currentEpoch) break;
+            const sequence = data.batchSequence as number | undefined;
+            if (
+              epoch !== this.currentEpoch ||
+              (sequence !== undefined && sequence <= this.processedBatchSequence)
+            )
+              break;
             const msgs = data.messages as WorkerMessage[];
             const imageData = data.imageData as
               | Array<{ url: string; bitmap: ImageBitmap; target: string }>
@@ -818,18 +824,38 @@ export class WorkerRenderer {
                 }
               }
             }
-            let admittedMessages = 0;
-            for (const m of msgs) {
-              if (this.enqueueMessage(m)) admittedMessages++;
-            }
-            if (typeof data.batchSequence === 'number') {
-              this.processedBatchSequence = Math.max(
-                this.processedBatchSequence,
-                data.batchSequence
-              );
-            }
-            if (typeof data.batchSequence === 'number') {
-              this.postCapacityReceipt(admittedMessages);
+            if (sequence === undefined) {
+              for (const message of msgs) this.enqueueMessage(message);
+            } else {
+              const outcomes: WorkerBatchReceipt['outcomes'] = [];
+              let admittedMessages = 0;
+              try {
+                for (const message of msgs) {
+                  const accepted = this.enqueueMessage(message);
+                  outcomes.push({ id: message.id, accepted });
+                  if (accepted) admittedMessages++;
+                }
+              } catch (error) {
+                // The manager can recover an unknown suffix after the fatal
+                // notification. Settle known refusals before it starts fallback.
+                if (outcomes.length > 0) {
+                  self.postMessage({
+                    type: 'batchAdmissionPrefix',
+                    epoch,
+                    batchSequence: sequence,
+                    outcomes,
+                  });
+                }
+                throw error;
+              }
+              this.processedBatchSequence = sequence;
+              const capacity = this.getQueueCapacity();
+              self.postMessage({
+                type: 'batchReceipt',
+                ...capacity,
+                outcomes,
+                admittedMessages,
+              });
             }
             break;
           }
@@ -1531,8 +1557,7 @@ export class WorkerRenderer {
   }
 
   /** Publish queue capacity immediately instead of waiting for periodic stats. */
-  private postCapacityReceipt(admittedMessages = 0): void {
-    if (this.processedBatchSequence < 1) return;
+  private getQueueCapacity() {
     let minimumPendingPriority: number | null = null;
     for (const pending of this.pendingQueue) {
       minimumPendingPriority =
@@ -1540,14 +1565,17 @@ export class WorkerRenderer {
           ? pending.priority
           : Math.min(minimumPendingPriority, pending.priority);
     }
-    self.postMessage({
-      type: 'batchReceipt',
+    return {
       epoch: this.currentEpoch,
       batchSequence: this.processedBatchSequence,
       pendingQueueDepth: this.pendingQueue.length,
-      admittedMessages,
       minimumPendingPriority,
-    });
+    };
+  }
+
+  private postCapacityReceipt(): void {
+    if (this.processedBatchSequence < 1) return;
+    self.postMessage({ type: 'capacityUpdate', ...this.getQueueCapacity() });
   }
 
   private handleDestroy(): void {
