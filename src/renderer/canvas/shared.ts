@@ -1116,6 +1116,31 @@ export function warmTextBitmapCache(
 
 // ── Content segments (text + emoji) — single-line ────────────────────────────
 
+/** Use the same directional runs for scrolling card reservation and painting. */
+export function resolveScrollingContent(
+  segments: readonly SharedContentSegment[],
+  emojiSize: number,
+  measureTextFn: (text: string, direction?: TextDirection) => number,
+  letterSpacing: string,
+  activeBidiPlans?: ActiveBidiRunPlanCache,
+  messageId?: string
+): VisualInlinePiece<SharedContentSegment>[] {
+  const logicalPieces = segments.map((segment) =>
+    segment.type === 'text'
+      ? { type: 'text' as const, text: segment.content ?? '' }
+      : {
+          type: 'object' as const,
+          value: segment,
+          width: measureEmojiAdvanceWidth(segment, emojiSize, measureTextFn, letterSpacing),
+        }
+  );
+  const measure = (text: string, direction: TextDirection): number =>
+    measureTextAdvanceWidth(text, (value) => measureTextFn(value, direction), letterSpacing);
+  return activeBidiPlans && messageId
+    ? activeBidiPlans.resolve(messageId, logicalPieces, measure)
+    : resolveVisualInlinePieces(logicalPieces, measure);
+}
+
 /**
  * Render content segments (text + emoji) in a single line.
  *
@@ -1164,21 +1189,14 @@ function renderContentSegments(
     ctx
   ).height;
   const emojiY = y - textAbove + Math.round((textHeight - emojiSize) / 2);
-  const logicalPieces = segments.map((segment) =>
-    segment.type === 'text'
-      ? { type: 'text' as const, text: segment.content ?? '' }
-      : {
-          type: 'object' as const,
-          value: segment,
-          width: measureEmojiAdvanceWidth(segment, emojiSize, measureTextFn, letterSpacing),
-        }
+  const visualPieces = resolveScrollingContent(
+    segments,
+    emojiSize,
+    measureTextFn,
+    letterSpacing,
+    activeBidiPlans,
+    messageId
   );
-  const measure = (text: string, direction: TextDirection): number =>
-    measureTextAdvanceWidth(text, (value) => measureTextFn(value, direction), letterSpacing);
-  const visualPieces =
-    activeBidiPlans && messageId
-      ? activeBidiPlans.resolve(messageId, logicalPieces, measure)
-      : resolveVisualInlinePieces(logicalPieces, measure);
 
   for (const piece of visualPieces) {
     if (piece.type === 'text') {

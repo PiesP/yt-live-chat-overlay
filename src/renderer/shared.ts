@@ -12,7 +12,7 @@ import type { ChatMessage, DanmakuMode, FontWeight, TranslationMode } from '@app
 import type { TextDirection } from '@renderer/canvas/bidi-layout';
 import {
   buildWrappedLines,
-  measureEmojiAdvanceWidth,
+  resolveScrollingContent,
   measureTextAdvanceWidth,
   prepareWrappedContent,
   toSharedContentSegments,
@@ -55,23 +55,21 @@ function measureContentWidth(
   letterSpacing: string,
   measurement: DimensionMeasurement
 ): number {
-  let width = 0;
-  const emojiSize = Math.round(fontSize * rendererLayout.emojiSize);
-  const measureText = (text: string): number => measurement.width(text, font);
-
-  if (message.content.length > 0) {
-    for (const seg of message.content) {
-      if (seg.type === 'text') {
-        width += measureTextAdvanceWidth(seg.content, measureText, letterSpacing);
-      } else {
-        width += measureEmojiAdvanceWidth(seg, emojiSize, measureText, letterSpacing);
-      }
-    }
-  } else if (message.text) {
-    width += measureTextAdvanceWidth(message.text, measureText, letterSpacing);
+  const measure = (text: string, direction?: TextDirection): number =>
+    measurement.width(text, font, direction);
+  const [first] = message.content;
+  if (!first || (first.type === 'text' && message.content.length === 1)) {
+    const text = first?.content ?? message.text;
+    return text ? Math.ceil(measureTextAdvanceWidth(text, measure, letterSpacing)) : 0;
   }
-
-  return Math.ceil(width);
+  // Ink bounds and letter spacing are not additive across directional run boundaries.
+  const pieces = resolveScrollingContent(
+    message.content,
+    Math.round(fontSize * rendererLayout.emojiSize),
+    measure,
+    letterSpacing
+  );
+  return Math.ceil(pieces.reduce((width, piece) => width + piece.width, 0));
 }
 
 // ── Dimension estimation ────────────────────────────────────────────────────
