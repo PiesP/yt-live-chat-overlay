@@ -141,10 +141,12 @@ rows with the shared estimate, reservation and drawing code.
 
 Admission checks the candidate's actual Y and height against both safe-zone
 edges. A smaller candidate may fit a partial block that cannot contain a normal
-row. Transient safe-zone capacity failures stay in the bounded pending queue;
-geometry, settings or replacement invalidate their deferral without a retry
-loop. Whole-viewport oversize remains a separate disposition. Zero usable
-capacity does not permanently discard an otherwise fitting row.
+row. When capacity or size prevents admission and the usable height is below
+the baseline row height, the candidate stays in the bounded pending queue.
+Otherwise the size failure counts as oversized. Geometry, settings or replacement
+can invalidate deferral. A burst-driven grid change can wake an idle renderer
+with pending work, including when rate sampling stops after inactivity.
+An unchanged grid requires no polling for deferred rows.
 
 ## Burst rates and Backlog selection
 

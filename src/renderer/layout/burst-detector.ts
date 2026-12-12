@@ -109,7 +109,7 @@ export class BurstDetector {
     this.samplesSinceLastCheck++;
 
     // Update EMA on every message using the inter-message interval for
-    // near-instantaneous speed adaptation — much faster than the 1s
+    // near-instantaneous speed adaptation — much faster than the 500ms
     // sampling interval used by burst level evaluation.
     const now = performance.now();
     if (this.lastMessageTime > 0) {
@@ -138,8 +138,10 @@ export class BurstDetector {
       const now = performance.now();
       // Check for idle timeout — stop sampling if no messages for a while.
       if (now - this.lastMessageTimestamp > BurstDetector.IDLE_STOP_THRESHOLD_MS) {
+        const changed = this.currentLevel !== 'normal';
         this.pause();
         this.emaRate = 0;
+        if (changed) this.observability?.updateBurstLevel(this.currentLevel);
         return;
       }
 

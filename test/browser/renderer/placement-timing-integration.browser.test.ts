@@ -3,10 +3,13 @@
 import type { ChatMessage, OverlaySettings } from '@app-types';
 import { Overlay } from '@app/overlay';
 import { RuntimeManager } from '@app/runtime-manager';
+import { extractChatEvents } from '@chat/message-parser';
 import { ReplayChatSource } from '@chat/source-replay';
 import { CanvasRenderer } from '@renderer/canvas-renderer';
 import type { CanvasMessage } from '@renderer/constants';
 import { motionPlansCollide } from '@renderer/layout/message-schedule';
+import { getRegularRowHeight } from '@renderer/layout/row-geometry';
+import { clearTextMeasurementCaches } from '@renderer/text-measure';
 import { WorkerRenderer } from '@renderer/worker/renderer';
 import type { ActiveMessage } from '@renderer/worker/types';
 import { DEFAULT_SETTINGS } from '@settings/schema';
@@ -185,9 +188,10 @@ function createHarness(
       close(): void {}
     }
   );
+  let nextFrame = 0;
   vi.stubGlobal(
     'requestAnimationFrame',
-    vi.fn(() => 1)
+    vi.fn(() => ++nextFrame)
   );
   vi.stubGlobal('cancelAnimationFrame', vi.fn());
   vi.stubGlobal('Worker', mode === 'worker' ? CoupledWorker : undefined);
@@ -328,11 +332,127 @@ describe('Placement through source, runtime and renderer', () => {
   afterEach(() => {
     harness?.close();
     harness = null;
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.body.replaceChildren();
     CoupledWorker.last = null;
   });
+
+  it.each([
+    ['main', 16],
+    ['main', 32],
+    ['worker', 16],
+    ['worker', 32],
+    ['main', 500],
+    ['worker', 500],
+  ] as const)(
+    'retries the pending paid card when %s density falls after %i arrivals',
+    async (mode, arrivals) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      const nativeContext = document.createElement('canvas').getContext('2d');
+      if (!nativeContext) throw new Error('Native Canvas 2D is needed to measure the row pitch');
+      clearTextMeasurementCaches();
+      try {
+        // A no-body Super Chat with both labels hidden still paints a 40px card.
+        // Select a supported font size using native metrics, since platform
+        // font fallback affects the baseline but not the paid card padding.
+        const fontSize = [36, 38, 40, 42, 44, 46, 48, 50].find((size) => {
+          const baseline = getRegularRowHeight(
+            size,
+            DEFAULT_SETTINGS.fontWeight,
+            DEFAULT_SETTINGS.fontFamily,
+            0,
+            nativeContext
+          );
+          return baseline > 40 && baseline < 60;
+        });
+        if (fontSize === undefined)
+          throw new Error('No supported font yields the required row pitch');
+
+        vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+        const settings: Partial<OverlaySettings> = {
+          fontSize,
+          burstSampleWindow: 60,
+          safeTop: 0.25,
+          safeBottom: 0.5,
+          laneSpacing: 20,
+          danmakuMode: 'top',
+          showAuthor: { ...DEFAULT_SETTINGS.showAuthor, superChat: false },
+          showSuperChatAmount: false,
+        };
+        harness = createHarness(mode, clock, settings);
+        harness.renderer.setReplayMode(false);
+        // Drive the real rate sampler without filling the queue with unrelated rows.
+        const { burstDetector } = harness.renderer as unknown as {
+          burstDetector: { onMessageReceived(): void };
+        };
+        const sample = () => {
+          clock.now += 500;
+          vi.advanceTimersByTime(500);
+        };
+        const frames = vi.mocked(requestAnimationFrame);
+        const render = () => {
+          // Main and Worker can both own a queued callback during initialization.
+          const cancelled = vi.mocked(cancelAnimationFrame).mock.calls;
+          const pending = frames.mock.calls.filter(
+            (_, index) => !cancelled.some(([id]) => id === frames.mock.results[index]?.value)
+          );
+          expect(pending.length).toBeGreaterThan(0);
+          frames.mockClear();
+          for (const [frame] of pending) frame(clock.now);
+        };
+        for (let i = 0; i < arrivals; i++) burstDetector.onMessageReceived();
+        sample();
+        expect(harness.renderer.getLaneDensityFactor()).toBe(0.5);
+
+        const [event] = extractChatEvents(
+          [
+            {
+              addChatItemAction: {
+                item: {
+                  liveChatPaidMessageRenderer: {
+                    id: 'no-body-super-chat',
+                    authorName: { simpleText: 'Viewer' },
+                    purchaseAmountText: { simpleText: '$2.00' },
+                  },
+                },
+              },
+            },
+          ],
+          () => ({ ...DEFAULT_SETTINGS, ...settings })
+        );
+        if (!event) throw new Error('The renderer fixture must be accepted by the chat parser');
+        harness.renderer.addMessage(event.message);
+        await Promise.resolve();
+        render();
+        expect(harness.active()).toEqual([]);
+        sample();
+        if (arrivals > 16) {
+          // The rate still exceeds 30/s at the end of the 500 ms idle grace.
+          expect(harness.renderer.getLaneDensityFactor()).toBe(0.5);
+          render();
+          expect(harness.active()).toEqual([]);
+          expect(frames).not.toHaveBeenCalled();
+          expect(harness.renderer.getQueueLength()).toBe(1);
+          if (arrivals === 500) {
+            // The average stays extreme until sampling stops after 15 s of silence.
+            for (let i = 0; i < 29; i++) sample();
+            expect(harness.renderer.getLaneDensityFactor()).toBe(0.5);
+            expect(frames).not.toHaveBeenCalled();
+          }
+          sample();
+        }
+        expect(harness.renderer.getLaneDensityFactor()).toBe(arrivals === 500 ? 1 : 0.75);
+        render();
+        expect(harness.active()).toEqual([
+          expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
+        ]);
+      } finally {
+        clearTextMeasurementCaches();
+      }
+    }
+  );
 
   it.each(['main', 'worker'] as const)(
     'keeps future replay offsets out of %s drawing across pause and frame hitches',
