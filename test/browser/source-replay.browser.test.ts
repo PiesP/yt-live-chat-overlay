@@ -1080,11 +1080,16 @@ describe('ReplayChatSource', () => {
 
   it.each([
     { case: 'an advanced chain', oldContinuation: { continuation: 'advanced' } },
+    {
+      case: 'an advanced chain at the exact offset',
+      oldContinuation: { continuation: 'advanced' },
+      lastOffsetMs: 300_000,
+    },
     { case: 'a terminal chain', oldContinuation: null },
     { case: 'a throwing seek callback', oldContinuation: null, throws: true },
   ])(
     'retries the initial continuation after a failed rewind with $case',
-    async ({ oldContinuation, throws }) => {
+    async ({ oldContinuation, throws, lastOffsetMs = 1_800_000 }) => {
       vi.useFakeTimers();
       const internals = (source as unknown as { driver: unknown }).driver as {
         replayMode: 'continuation';
@@ -1102,7 +1107,7 @@ describe('ReplayChatSource', () => {
       });
       internals.replayMode = 'continuation';
       internals.replayContinuation = oldContinuation;
-      internals.replayFallbackLastOffsetMs = 1_800_000;
+      internals.replayFallbackLastOffsetMs = lastOffsetMs;
       if (throws) {
         source.onSeek = () => {
           throw new Error('Seek observer failure');
