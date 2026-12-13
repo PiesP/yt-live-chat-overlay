@@ -427,6 +427,12 @@ describe('Placement through source, runtime and renderer', () => {
         await Promise.resolve();
         render();
         expect(harness.active()).toEqual([]);
+        if (mode === 'main') {
+          expect(harness.renderer.observability.getMetrics()).toMatchObject({
+            activeMessages: 0,
+            queueDepth: 1,
+          });
+        }
         sample();
         if (arrivals > 16) {
           // The rate still exceeds 30/s at the end of the 500 ms idle grace.
@@ -448,6 +454,12 @@ describe('Placement through source, runtime and renderer', () => {
         expect(harness.active()).toEqual([
           expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
         ]);
+        if (mode === 'main') {
+          expect(harness.renderer.observability.getMetrics()).toMatchObject({
+            activeMessages: 1,
+            queueDepth: 0,
+          });
+        }
       } finally {
         clearTextMeasurementCaches();
       }
