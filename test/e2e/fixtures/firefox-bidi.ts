@@ -372,7 +372,7 @@ class FirefoxBidiSessionImpl implements FirefoxBidiSession {
     extensionPath = resolve(process.cwd(), 'dist-extension-firefox')
   ): Promise<string> {
     this.assertHealthy();
-    const extensionId = await this.browser.installExtension(extensionPath);
+    const { id: extensionId } = await this.browser.installExtension(extensionPath);
     this.extensionId = extensionId;
     return extensionId;
   }
