@@ -228,6 +228,12 @@ export class CanvasRenderer implements RuntimeRenderer {
   /** Prevent concurrent Worker recovery attempts from replacing the canvas twice. */
   private fallbackInProgress = false;
   private fallbackSnapshot: Promise<WorkerRecoveryMessage[]> | null = null;
+  /** Only a pause already in effect at handoff can have frozen the snapshot early. */
+  private fallbackPause: {
+    startedAt: number;
+    elapsedMs?: number;
+    interval?: PauseInterval;
+  } | null = null;
   private retiringForRestart = false;
   /** A transferred canvas could not yet be replaced with a usable main-thread canvas. */
   private fallbackRecoveryFailed = false;
@@ -2869,9 +2875,24 @@ export class CanvasRenderer implements RuntimeRenderer {
     // Epoch clocks cross the Worker boundary; animation remains monotonic in
     // this realm. A paused snapshot preserves its frozen progress on receipt.
     const frozenNow = this.pausedAt ?? now;
-    const shift = saved.isPaused
-      ? performance.timeOrigin + frozenNow - saved.effectiveNowEpochMs
-      : 0;
+    let shift = saved.isPaused ? performance.timeOrigin + frozenNow - saved.effectiveNowEpochMs : 0;
+    // A return while waiting may have released a pre-existing pause. Charge only
+    // the part it did not cover, leaving the transfer itself frozen.
+    const pause = this.fallbackPause;
+    if (saved.isPaused && pause?.elapsedMs !== undefined) {
+      const elapsed = saved.effectiveNowEpochMs - saved.startEpochMs;
+      const credit = pause.interval
+        ? messagePauseAdjustment(
+            { startTime: pause.startedAt - elapsed, duration: saved.durationMs, pausedDuration: 0 },
+            pause.interval
+          )
+        : 0;
+      // Frames processed before the Worker observed the pause are already
+      // reflected in the snapshot's elapsed animation time.
+      const frozenAt = saved.effectiveNowEpochMs - performance.timeOrigin;
+      const deliveryLag = Math.max(0, frozenAt - pause.startedAt);
+      shift -= Math.max(0, pause.elapsedMs - deliveryLag - credit);
+    }
     const startTime = saved.startEpochMs - performance.timeOrigin + shift;
     const fadeStartTime = saved.fadeStartEpochMs - performance.timeOrigin + shift;
     if (frozenNow - startTime >= saved.durationMs) return true;
@@ -2987,10 +3008,9 @@ export class CanvasRenderer implements RuntimeRenderer {
     // Atomically stop routing new ingress to the failed Worker. snapshotMessages
     // still uses the retained Worker reference while new messages enter the
     // bounded fallbackIngressQueue.
-    this.workerManager.setActive(false);
+    this.fallbackPause = this.pausedAt === null ? null : { startedAt: this.pausedAt };
+    this.workerManager.freezeForFallback();
     log.info('renderer.fallback.started', { reason });
-
-    this.workerManager.setPaused(true);
     const snapshot = this.workerManager.snapshotMessages();
     this.fallbackSnapshot = snapshot;
     void snapshot
@@ -3038,6 +3058,16 @@ export class CanvasRenderer implements RuntimeRenderer {
 
         const dims = this.overlay.getDimensions();
         const now = performance.now();
+        // A single Worker inventory shares one effective clock. If the original
+        // pause is still open, adopt its actual start before rebuilding lanes.
+        const pause = this.fallbackPause;
+        if (pause && pause.elapsedMs === undefined && this.pausedAt === pause.startedAt) {
+          const frozen = messages.find(({ activeMotion }) => activeMotion?.isPaused)?.activeMotion;
+          if (frozen) {
+            const at = frozen.effectiveNowEpochMs - performance.timeOrigin;
+            if (at > pause.startedAt && at <= now) this.pauseState.pausedAt = at;
+          }
+        }
         this.entryPacing.clear();
         this.drainCursors.clear();
         this.drainResumePriority = undefined;
@@ -3048,7 +3078,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         this.laneAllocator.resetBatch(this.pausedAt ?? now);
 
         for (const entry of this.mergeRecoveredMessages(messages, fallbackIngress)) {
-          if (dims && this.restoreWorkerActiveMessage(entry, now)) continue;
+          if (this.restoreWorkerActiveMessage(entry, now)) continue;
           this.enqueueMessage(entry.message, entry.trackDrops, entry.presentationAccounting);
         }
         if (dims && this.activeMessages.length > 0) this.reflowActiveMessages(dims);
@@ -3078,7 +3108,10 @@ export class CanvasRenderer implements RuntimeRenderer {
         });
       })
       .finally(() => {
-        if (this.fallbackSnapshot === snapshot) this.fallbackSnapshot = null;
+        if (this.fallbackSnapshot === snapshot) {
+          this.fallbackSnapshot = null;
+          this.fallbackPause = null;
+        }
         this.fallbackInProgress = false;
       });
   }
@@ -3469,12 +3502,21 @@ export class CanvasRenderer implements RuntimeRenderer {
   private finishPauseAccounting(): void {
     const interval = this.pauseState.finish(this.settings.maxMessageAgeMs);
     if (!interval) return;
+    this.finishFallbackPause(interval);
     this.applyPausedDuration(interval);
     this.laneAllocator.shiftAll(interval.durationMs);
   }
 
+  private finishFallbackPause(interval?: PauseInterval): void {
+    const pause = this.fallbackPause;
+    if (!pause || pause.elapsedMs !== undefined) return;
+    pause.elapsedMs = interval?.elapsedMs ?? Math.max(0, performance.now() - pause.startedAt);
+    if (interval) pause.interval = interval;
+  }
+
   clearPausedDuration(): void {
     this.pauseState.clearElapsed();
+    if (this.pausedAt === null) this.finishFallbackPause();
     this.workerManager.clearPausedDuration();
   }
   resetAllocator(dims: OverlayDimensions | null): void {

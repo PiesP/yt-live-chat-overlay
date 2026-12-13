@@ -5,6 +5,7 @@ import type { ChatMessage } from '@app-types';
 
 export interface PauseInterval {
   startedAt: number;
+  elapsedMs: number;
   durationMs: number;
   preserveElapsed: boolean;
 }
@@ -17,6 +18,7 @@ export function measurePause(
   const raw = Math.max(0, performance.now() - startedAt);
   return {
     startedAt,
+    elapsedMs: raw,
     durationMs: preserveElapsed ? raw : Math.min(raw, maxMessageAgeMs * 2),
     preserveElapsed,
   };

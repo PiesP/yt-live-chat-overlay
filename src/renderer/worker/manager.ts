@@ -306,7 +306,7 @@ export class RenderWorkerManager {
     return this.active;
   }
 
-  /** Force-set the active state (used by fallback paths after Worker destruction). */
+  /** Stop routing ingress before recovery or resume it after activation. */
   setActive(active: boolean): void {
     this.active = active;
     if (active) {
@@ -620,7 +620,7 @@ export class RenderWorkerManager {
       };
 
       // Structured clone deserialization failures (malformed messages)
-      // indicate a corrupted worker state. After N consecutive failures,
+      // indicate a corrupted worker state. After N failures on this Worker,
       // notify the renderer so it can replace the transferred canvas. If no
       // recovery callback is registered, destroy the worker directly.
       w.onmessageerror = () => {
@@ -1199,13 +1199,25 @@ export class RenderWorkerManager {
     }
   }
 
+  /** Stop routing before the final snapshot. Later playback events belong to Main. */
+  freezeForFallback(): void {
+    this.setActive(false);
+    try {
+      sendSetPausedToWorker({ worker: this.worker }, true);
+    } catch (error) {
+      // Still attempt the inventory and its retained-message fallback.
+      log.warn('renderer.worker.freeze-send-failed', { error: String(error) });
+    }
+  }
+
   /** Inform the render worker of a pause/resume state change (tab visibility or video). */
   setPaused(paused: boolean): void {
-    if (!this.worker) return;
+    if (!this.active || !this.worker) return;
     sendSetPausedToWorker({ worker: this.worker }, paused);
   }
 
   clearPausedDuration(): void {
+    if (!this.active) return;
     this.worker?.postMessage({ type: 'clearPausedDuration' });
   }
 
@@ -1364,9 +1376,6 @@ export class RenderWorkerManager {
     // Detach synchronously. Settings/fallback paths must not treat a worker
     // waiting for its destroy ACK as active or post new work to it.
     this.worker = null;
-    // Ask the worker to clean up realm-local resources before termination.
-    workerToDestroy.postMessage({ type: 'destroy' });
-
     // Listen for the worker's 'ack' before terminating. A 500 ms safety
     // timeout prevents indefinite hangs if the ack never arrives.
     let terminated = false;
@@ -1391,6 +1400,13 @@ export class RenderWorkerManager {
 
     // Safety timeout: if the ack never arrives, force-terminate after 500ms.
     terminationTimeout = setTimeout(finalizeWorkerTermination, 500);
+
+    try {
+      workerToDestroy.postMessage({ type: 'destroy' });
+    } catch {
+      // A failed channel cannot deliver an acknowledgement. Keep Main recovery running.
+      finalizeWorkerTermination();
+    }
 
     this.releaseAllSentMessages();
     this.translatedMessages.clear();

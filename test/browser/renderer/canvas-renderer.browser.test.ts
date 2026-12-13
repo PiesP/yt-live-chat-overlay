@@ -2403,6 +2403,201 @@ describe('CanvasRenderer', () => {
     renderer.destroy();
   });
 
+  it.each(['visibility', 'video', 'overlap', 'failed post'])(
+    'keeps the retiring Worker frozen while fallback awaits its snapshot (%s)',
+    async (cause) => {
+      const renderer = new CanvasRenderer(overlay, makeSettings());
+      const { workerManager } = renderer as unknown as { workerManager: RenderWorkerManager };
+      const postMessage = vi.fn();
+      const worker = { postMessage, terminate: vi.fn() };
+      const { promise, resolve } = Promise.withResolvers<WorkerRecoveryMessage[]>();
+      vi.spyOn(workerManager, 'snapshotMessages').mockReturnValue(promise);
+      Object.assign(workerManager, { worker });
+      workerManager.setActive(true);
+      try {
+        renderer.pause();
+        renderer.clearPausedDuration();
+        renderer.resume();
+        expect(postMessage.mock.calls.map(([message]) => message)).toEqual([
+          { type: 'setPaused', paused: true },
+          { type: 'clearPausedDuration' },
+          { type: 'setPaused', paused: false },
+        ]);
+        postMessage.mockClear();
+        if (cause === 'failed post')
+          postMessage.mockImplementationOnce(() => {
+            throw new Error('freeze unavailable');
+          });
+        renderer.fallbackToMainThread('delayed-snapshot');
+        expect(workerManager.snapshotMessages).toHaveBeenCalledOnce();
+        if (cause === 'overlap') renderer.setUserPaused(true);
+        if (cause === 'video') renderer.pauseForVideo();
+        else renderer.pause();
+        renderer.clearPausedDuration();
+        if (cause === 'video') renderer.resumeForVideo();
+        else renderer.resume();
+        expect(renderer.isPaused).toBe(false);
+        expect(postMessage.mock.calls.map(([message]) => message)).toEqual([
+          { type: 'setPaused', paused: true },
+        ]);
+      } finally {
+        Object.assign(workerManager, { worker: null });
+        renderer.destroy();
+        resolve([]);
+        await promise;
+      }
+    }
+  );
+
+  it('terminates an unreachable Worker and restores retained messages exactly once', async () => {
+    const renderer = new CanvasRenderer(overlay, makeSettings());
+    const state = renderer as unknown as {
+      workerManager: RenderWorkerManager;
+      fallbackInProgress: boolean;
+      replaceCanvas(): boolean;
+      startRenderLoop(): void;
+    };
+    const worker = {
+      postMessage: vi.fn(),
+      terminate: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.spyOn(state, 'replaceCanvas').mockReturnValue(true);
+    vi.spyOn(state, 'startRenderLoop').mockImplementation(() => undefined);
+    Object.assign(state.workerManager, { worker });
+    state.workerManager.setActive(true);
+    try {
+      renderer.addMessage(makeMessage('sent', 'sent'));
+      await Promise.resolve();
+      expect(worker.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'addMessages' })
+      );
+      worker.postMessage.mockClear().mockImplementation(() => {
+        throw new Error('Worker unavailable');
+      });
+      renderer.fallbackToMainThread('unreachable');
+      renderer.addMessage(makeMessage('buffered', 'buffered'));
+      await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+      expect(worker.postMessage.mock.calls.map(([message]) => message.type)).toEqual([
+        'setPaused',
+        'snapshotMessages',
+        'destroy',
+      ]);
+      expect(worker.terminate).toHaveBeenCalledOnce();
+      expect(state.workerManager.workerRef).toBeNull();
+      expect(state.replaceCanvas).toHaveBeenCalledOnce();
+      expect(
+        recoveredMainThreadMessages(renderer)
+          .map(({ id }) => id)
+          .sort()
+      ).toEqual(['buffered', 'sent']);
+    } finally {
+      worker.postMessage.mockReset();
+      renderer.destroy();
+    }
+  });
+
+  it.each([
+    { cause: 'late freeze before return', expected: 0 },
+    { cause: 'late freeze after return', expected: 100 },
+    { cause: 'hidden expired', expected: null },
+    { cause: 'hidden surviving', expected: 100 },
+    { cause: 'backlog return', expected: null },
+    { cause: 'video cap', expected: 20_100 },
+    { cause: 'user overlap', expected: 22_100 },
+    { cause: 'handoff only', expected: 200 },
+  ])(
+    'applies the completed pause once to a delayed frozen snapshot ($cause)',
+    async ({ cause, expected }) => {
+      const before = cause === 'late freeze before return';
+      const delayed = cause.startsWith('late freeze');
+      const hidden = cause.startsWith('hidden');
+      const durationMs = delayed || cause === 'hidden surviving' ? 24_000 : 20_000;
+      let now = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      vi.spyOn(overlay, 'getDimensions').mockReturnValue({ width: 640, height: 360 });
+      const renderer = new CanvasRenderer(
+        overlay,
+        makeSettings({
+          maxMessageAgeMs: 10_000,
+          danmakuMode: 'top',
+          topBottomDurationMs: durationMs,
+        })
+      );
+      const state = renderer as unknown as {
+        workerManager: RenderWorkerManager;
+        activeMessages: CanvasMessage[];
+        fallbackInProgress: boolean;
+        fallbackRecoveryFailed: boolean;
+        replaceCanvas(): boolean;
+        startRenderLoop(): void;
+      };
+      vi.spyOn(state, 'replaceCanvas').mockReturnValue(true);
+      vi.spyOn(state, 'startRenderLoop').mockImplementation(() => undefined);
+      if (hidden) vi.mocked(overlay.getDimensions).mockReturnValue(null);
+      const { promise, resolve } = Promise.withResolvers<WorkerRecoveryMessage[]>();
+      vi.spyOn(state.workerManager, 'snapshotMessages').mockReturnValue(promise);
+      try {
+        if (cause === 'video cap') renderer.pauseForVideo();
+        else if (cause !== 'handoff only') renderer.pause();
+        if (cause === 'user overlap') renderer.setUserPaused(true);
+        if (cause !== 'handoff only') now = 22_900;
+        renderer.fallbackToMainThread('late-frozen-reply');
+        if (cause === 'handoff only') renderer.pause();
+        const requested = now;
+        const resume = () => {
+          now = requested + 100;
+          if (cause === 'video cap') renderer.resumeForVideo();
+          else {
+            renderer.clearPausedDuration();
+            renderer.resume();
+          }
+          if (cause === 'user overlap') renderer.setUserPaused(false);
+        };
+        if (!before) resume();
+        now = requested + (before ? 50 : 200);
+        const origin = performance.timeOrigin;
+        resolve([
+          {
+            message: makeMessage('late', 'late'),
+            trackDrops: false,
+            activeMotion: {
+              id: 'late',
+              mode: 'top',
+              startX: 640,
+              width: 100,
+              height: 20,
+              y: 20,
+              laneIndex: 1,
+              laneSlotCount: 1,
+              durationMs,
+              startEpochMs: origin,
+              fadeStartEpochMs: origin,
+              speedTier: 1,
+              wasPresented: true,
+              epoch: 0,
+              capturedAtEpochMs: origin + requested,
+              effectiveNowEpochMs: origin + (delayed ? 3000 : 1000),
+              isPaused: true,
+              viewportWidthPx: 640,
+              exitPaddingPx: 100,
+            },
+          },
+        ]);
+        await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+        if (before) resume();
+        expect(state.fallbackRecoveryFailed).toBe(false);
+        expect(state.activeMessages.map((m) => m.startTime)).toEqual(
+          expected === null ? [] : [expected]
+        );
+        if (expected === null) expect(recoveredMainThreadMessages(renderer)).toHaveLength(0);
+      } finally {
+        renderer.destroy();
+      }
+    }
+  );
+
   it('restores the newest image URL once through bounded fallback ingress', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
