@@ -135,7 +135,11 @@ import {
   measureTextHeight,
   measureTextWidth,
 } from '@renderer/text-measure';
-import { RenderWorkerManager, type WorkerRecoveryMessage } from '@renderer/worker/manager';
+import {
+  RenderWorkerManager,
+  type WorkerRecoveryMessage,
+  type WorkerRecoveryMotion,
+} from '@renderer/worker/manager';
 import { ChannelLanguageMemory } from '@translation/channel-memory';
 import { LanguageDetectorService } from '@translation/language-detector';
 import { TranslationService, type TranslationRuntimeStatus } from '@translation/service';
@@ -162,12 +166,6 @@ const DISCONNECTED_DOT_ALPHA = 0.15;
  *  when the YouTube API does not provide an id (avoids Math.random() which
  *  makes rendering non-deterministic). */
 let fallbackMessageIdCounter = 0;
-
-interface FallbackIngressEntry {
-  message: ChatMessage;
-  trackDrops: boolean;
-  presentationAccounting?: NonNullable<WorkerRecoveryMessage['presentationAccounting']>;
-}
 
 export class CanvasRenderer implements RuntimeRenderer {
   readonly observability: ObservabilityReporter;
@@ -264,7 +262,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     NonNullable<WorkerRecoveryMessage['presentationAccounting']>
   >();
   /** Bounded ingress retained while Worker state is being recovered. */
-  private readonly fallbackIngressQueue = new HighFirstPriorityBucketQueue<FallbackIngressEntry>();
+  private readonly fallbackIngressQueue = new HighFirstPriorityBucketQueue<WorkerRecoveryMessage>();
 
   /** Cached prefers-reduced-motion media query result. */
   private reducedMotionQuery: MediaQueryList | null = null;
@@ -1221,13 +1219,15 @@ export class CanvasRenderer implements RuntimeRenderer {
   private enqueueFallbackIngress(
     message: ChatMessage,
     trackDrops: boolean,
-    presentationAccounting?: WorkerRecoveryMessage['presentationAccounting']
+    presentationAccounting?: WorkerRecoveryMessage['presentationAccounting'],
+    activeMotion?: WorkerRecoveryMotion
   ): void {
     const priority = CanvasRenderer.getMessagePriority(message);
-    const entry: FallbackIngressEntry = {
+    const entry: WorkerRecoveryMessage = {
       message,
       trackDrops,
       ...(presentationAccounting ? { presentationAccounting } : {}),
+      ...(activeMotion && { activeMotion }),
     };
     if (message.actionType === 'replace' && message.id) {
       const existing = this.fallbackIngressQueue
@@ -1259,8 +1259,8 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.fallbackIngressQueue.enqueue(entry, priority);
   }
 
-  private drainFallbackIngress(): FallbackIngressEntry[] {
-    const entries: FallbackIngressEntry[] = [];
+  private drainFallbackIngress(): WorkerRecoveryMessage[] {
+    const entries: WorkerRecoveryMessage[] = [];
     while (!this.fallbackIngressQueue.isEmpty) {
       const entry = this.fallbackIngressQueue.dequeue();
       if (entry) entries.push(entry);
@@ -1268,10 +1268,11 @@ export class CanvasRenderer implements RuntimeRenderer {
     return entries;
   }
 
-  /** Merge Worker snapshot state with later ingress, keeping the newest value per ID. */
+  /** Merge Worker snapshot state with later ingress, then check the surviving placements. */
   private mergeRecoveredMessages(
     snapshotMessages: readonly WorkerRecoveryMessage[],
-    fallbackIngress: readonly FallbackIngressEntry[]
+    fallbackIngress: readonly WorkerRecoveryMessage[],
+    now: number
   ): WorkerRecoveryMessage[] {
     const merged: WorkerRecoveryMessage[] = [];
     const indexById = new Map<string, number>();
@@ -1292,7 +1293,15 @@ export class CanvasRenderer implements RuntimeRenderer {
         merged.push(entry);
       }
     }
-    return merged;
+    const nowEpochMs = performance.timeOrigin + (this.pausedAt ?? now);
+    const retained: WorkerRecoveryMessage[] = [];
+    for (const entry of merged) {
+      const saved = entry.activeMotion;
+      const motion = saved?.isPaused ? this.rebaseWorkerMotion(saved, nowEpochMs) : saved;
+      if (motion && nowEpochMs >= motion.startEpochMs + motion.durationMs) continue;
+      retained.push(motion && motion !== saved ? { ...entry, activeMotion: motion } : entry);
+    }
+    return retained;
   }
 
   trimBackgroundQueue(): void {
@@ -1356,15 +1365,23 @@ export class CanvasRenderer implements RuntimeRenderer {
 
     const recovered = await (this.fallbackSnapshot ?? this.workerManager.snapshotMessages());
     if (this._destroyed) return [];
+    const now = performance.now();
+    this.adoptWorkerPauseStart(recovered, now);
     const buffered = this.pauseState.takeVideoBuffer().map((message) => ({
       message,
       trackDrops: false,
     }));
-    return this.mergeRecoveredMessages(recovered, [
-      ...queued,
-      ...buffered,
-      ...this.drainFallbackIngress(),
-    ]).filter(({ activeMotion }) => !activeMotion?.wasPresented || activeMotion.hasUndrawnPayload);
+    return this.mergeRecoveredMessages(
+      recovered,
+      [...queued, ...buffered, ...this.drainFallbackIngress()],
+      now
+    )
+      .filter(({ activeMotion }) => !activeMotion?.wasPresented || activeMotion.hasUndrawnPayload)
+      .map(({ message, trackDrops, presentationAccounting }) => ({
+        message,
+        trackDrops,
+        ...(presentationAccounting && { presentationAccounting }),
+      }));
   }
 
   /** Clear all active messages (used by overlay refresh). */
@@ -2710,6 +2727,22 @@ export class CanvasRenderer implements RuntimeRenderer {
     for (const msg of this.activeMessages) {
       msg.pausedDuration += messagePauseAdjustment(msg, interval);
     }
+    if (this.fallbackRecoveryFailed) {
+      // Retained Worker placements follow the same pause clock as Main's active messages.
+      for (const { activeMotion } of this.fallbackIngressQueue.toArray()) {
+        if (!activeMotion) continue;
+        const credit = messagePauseAdjustment(
+          {
+            startTime: activeMotion.startEpochMs - performance.timeOrigin,
+            duration: activeMotion.durationMs,
+            pausedDuration: 0,
+          },
+          interval
+        );
+        activeMotion.startEpochMs += credit;
+        activeMotion.fadeStartEpochMs += credit;
+      }
+    }
   }
 
   private resetState(): void {
@@ -2868,18 +2901,26 @@ export class CanvasRenderer implements RuntimeRenderer {
 
   // ── Worker recovery / fallback ──────────────────────────────────────────
 
-  /** Restore a validated snapshot before rebuilding all current lane reservations. */
-  private restoreWorkerActiveMessage(entry: WorkerRecoveryMessage, now: number): boolean {
-    const saved = entry.activeMotion;
-    if (!saved) return false;
-    // Epoch clocks cross the Worker boundary; animation remains monotonic in
-    // this realm. A paused snapshot preserves its frozen progress on receipt.
-    const frozenNow = this.pausedAt ?? now;
-    let shift = saved.isPaused ? performance.timeOrigin + frozenNow - saved.effectiveNowEpochMs : 0;
+  /** Use the actual Worker freeze time while the original pause is still open. */
+  private adoptWorkerPauseStart(messages: readonly WorkerRecoveryMessage[], now: number): void {
+    const pause = this.fallbackPause;
+    if (!pause || pause.elapsedMs !== undefined || this.pausedAt !== pause.startedAt) return;
+    const frozen = messages.find(({ activeMotion }) => activeMotion?.isPaused)?.activeMotion;
+    if (!frozen) return;
+    const at = frozen.effectiveNowEpochMs - performance.timeOrigin;
+    if (at > pause.startedAt && at <= now) this.pauseState.pausedAt = at;
+  }
+
+  /** Rebase a frozen Worker plan once before restoring it or retaining it for a retry. */
+  private rebaseWorkerMotion(
+    saved: WorkerRecoveryMotion,
+    nowEpochMs: number
+  ): WorkerRecoveryMotion {
+    let shift = nowEpochMs - saved.effectiveNowEpochMs;
     // A return while waiting may have released a pre-existing pause. Charge only
     // the part it did not cover, leaving the transfer itself frozen.
     const pause = this.fallbackPause;
-    if (saved.isPaused && pause?.elapsedMs !== undefined) {
+    if (pause?.elapsedMs !== undefined) {
       const elapsed = saved.effectiveNowEpochMs - saved.startEpochMs;
       const credit = pause.interval
         ? messagePauseAdjustment(
@@ -2893,9 +2934,23 @@ export class CanvasRenderer implements RuntimeRenderer {
       const deliveryLag = Math.max(0, frozenAt - pause.startedAt);
       shift -= Math.max(0, pause.elapsedMs - deliveryLag - credit);
     }
-    const startTime = saved.startEpochMs - performance.timeOrigin + shift;
-    const fadeStartTime = saved.fadeStartEpochMs - performance.timeOrigin + shift;
-    if (frozenNow - startTime >= saved.durationMs) return true;
+    return {
+      ...saved,
+      startEpochMs: saved.startEpochMs + shift,
+      fadeStartEpochMs: saved.fadeStartEpochMs + shift,
+      capturedAtEpochMs: nowEpochMs,
+      effectiveNowEpochMs: nowEpochMs,
+      isPaused: false,
+    };
+  }
+
+  /** Restore a validated snapshot before rebuilding all current lane reservations. */
+  private restoreWorkerActiveMessage(entry: WorkerRecoveryMessage): boolean {
+    const saved = entry.activeMotion;
+    if (!saved) return false;
+    // Epoch clocks cross the Worker boundary; animation remains monotonic in this realm.
+    const startTime = saved.startEpochMs - performance.timeOrigin;
+    const fadeStartTime = saved.fadeStartEpochMs - performance.timeOrigin;
     // The Worker owned the image cache used by this active message.
     this.imageFetchManager.prefetchImages(entry.message);
     const motion = motionPlanFromMessage(
@@ -3021,16 +3076,17 @@ export class CanvasRenderer implements RuntimeRenderer {
         this.workerManager.setActive(false);
         this.imageFetchManager.updateConfig(this.settings, null);
 
-        if (!this.replaceCanvas()) {
-          const retainedIngress = this.mergeRecoveredMessages(
-            messages,
-            this.drainFallbackIngress()
-          );
-          for (const entry of retainedIngress) {
+        const replacedCanvas = this.replaceCanvas();
+        const now = performance.now();
+        this.adoptWorkerPauseStart(messages, now);
+        const recovered = this.mergeRecoveredMessages(messages, this.drainFallbackIngress(), now);
+        if (!replacedCanvas) {
+          for (const entry of recovered) {
             this.enqueueFallbackIngress(
               entry.message,
               entry.trackDrops,
-              entry.presentationAccounting
+              entry.presentationAccounting,
+              entry.activeMotion
             );
           }
           this.fallbackRecoveryFailed = true;
@@ -3041,7 +3097,6 @@ export class CanvasRenderer implements RuntimeRenderer {
         }
         this.fallbackRecoveryFailed = false;
         this.observability.setFrameTimingAvailable(true);
-        const fallbackIngress = this.drainFallbackIngress();
         releasePaidCardPlans(this.activeMessages);
         this.activeBidiPlans.clear();
 
@@ -3057,17 +3112,6 @@ export class CanvasRenderer implements RuntimeRenderer {
         for (const bucket of this.nearOpacityBuckets) bucket.length = 0;
 
         const dims = this.overlay.getDimensions();
-        const now = performance.now();
-        // A single Worker inventory shares one effective clock. If the original
-        // pause is still open, adopt its actual start before rebuilding lanes.
-        const pause = this.fallbackPause;
-        if (pause && pause.elapsedMs === undefined && this.pausedAt === pause.startedAt) {
-          const frozen = messages.find(({ activeMotion }) => activeMotion?.isPaused)?.activeMotion;
-          if (frozen) {
-            const at = frozen.effectiveNowEpochMs - performance.timeOrigin;
-            if (at > pause.startedAt && at <= now) this.pauseState.pausedAt = at;
-          }
-        }
         this.entryPacing.clear();
         this.drainCursors.clear();
         this.drainResumePriority = undefined;
@@ -3077,8 +3121,8 @@ export class CanvasRenderer implements RuntimeRenderer {
         }
         this.laneAllocator.resetBatch(this.pausedAt ?? now);
 
-        for (const entry of this.mergeRecoveredMessages(messages, fallbackIngress)) {
-          if (this.restoreWorkerActiveMessage(entry, now)) continue;
+        for (const entry of recovered) {
+          if (this.restoreWorkerActiveMessage(entry)) continue;
           this.enqueueMessage(entry.message, entry.trackDrops, entry.presentationAccounting);
         }
         if (dims && this.activeMessages.length > 0) this.reflowActiveMessages(dims);

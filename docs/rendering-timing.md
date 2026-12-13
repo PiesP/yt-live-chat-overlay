@@ -282,6 +282,11 @@ that preceded fallback ends before the snapshot arrives, Main applies its
 return policy once. Any time beyond the pause credit still ages the message.
 The snapshot already includes motion before the Worker received the pause.
 Use its freeze time so that delivery delay does not age a message twice.
+When canvas replacement fails, retain validated motion with its payload in the
+bounded fallback queue. Later pauses apply the same credit as for active Main
+messages. A retry restores active progress only while the placement is still
+valid. A restart also checks expiry and transfers surviving undrawn payloads
+with their presentation credit for fresh placement.
 Even without a usable viewport, Main restores active motion and checks expiry.
 Lane reflow waits for valid dimensions. Missing, malformed, timed-out, or
 stale motion data uses the bounded retained-message requeue policy; continuity
