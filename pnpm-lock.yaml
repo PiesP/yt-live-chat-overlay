@@ -20,13 +20,13 @@ catalogs:
       version: 1.10.0
 
 overrides:
-  puppeteer-core@25.19.0>chromium-bidi: '-'
+  puppeteer-core@26.1.0>chromium-bidi: '-'
   postcss-url@10.1.4>minimatch: 11.0.10
   vite@*: npm:@voidzero-dev/vite-plus-core@8.4.2000
   vitest@*: 5.1.2
 
 patchedDependencies:
-  puppeteer-core@25.19.0: ce538fe3e4ad570203812d460fd9429a16821137ee629d871a00c34072cb0795
+  puppeteer-core@26.1.0: ce538fe3e4ad570203812d460fd9429a16821137ee629d871a00c34072cb0795
 
 importers:
 
@@ -58,8 +58,8 @@ importers:
         specifier: 1.66.0
         version: 1.66.0
       puppeteer-core:
-        specifier: 25.19.0
-        version: 25.19.0(patch_hash=ce538fe3e4ad570203812d460fd9429a16821137ee629d871a00c34072cb0795)
+        specifier: 26.1.0
+        version: 26.1.0(patch_hash=ce538fe3e4ad570203812d460fd9429a16821137ee629d871a00c34072cb0795)
       vite:
         specifier: 'catalog:'
         version: '@voidzero-dev/vite-plus-core@8.4.2000(@types/node@26.6.11)'
@@ -393,8 +393,8 @@ packages:
   '@polka/url@1.0.0-next.29':
     resolution: {integrity: sha512-wwQAWhWSuHaag8c4q/KN/vCoeOJYshAIvMQwD4GpSb3OiZklFfvAgmj0VCBBImRpuF/aFgIRzllXlVX93Jevww==}
 
-  '@puppeteer/browsers@3.3.0':
-    resolution: {integrity: sha512-ZiOVHQ5KmsinwZJMwRc/a3xsGHbi9dRuAyf2gq4i9J5vRaI4r7SSIaJUniF1JVClG+qNoVdtBBWfL08N9Oib6g==}
+  '@puppeteer/browsers@3.3.2':
+    resolution: {integrity: sha512-1rWoNCQQycUgZX0Wtn3yQBO58zxFaQa6DXMXLHZC4lNPpS5SJ1FDEzdl5iNf6d4TXERXdAl9j7aw1h8it8VqFA==}
     engines: {node: '>=22.12.0'}
     hasBin: true
     peerDependencies:
@@ -927,8 +927,8 @@ packages:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
 
-  devtools-protocol@0.0.1724436:
-    resolution: {integrity: sha512-GcO1782pvzpmY4pQO1zjr8WZ95Wv8GodOs0v5J9QWwLGulTzfYIYECEd9iUsnqJmcehu+VMKxZquvjY8T2jhAA==}
+  devtools-protocol@0.0.1734725:
+    resolution: {integrity: sha512-MR4wa1X950I/Xah+jSm5WyquFKm/7vWX1tzTCxqDlu2Oxb7sGHkZ3kMk/xKpCbJt1iwSvKTxwV6PSnJNw73Xqg==}
 
   dom-accessibility-api@0.5.16:
     resolution: {integrity: sha512-X7BJ2yElsnOJ30pZF4uIIDfBEVgF4XEBxL9Bxhy6dnrm5hkzqmsWHGTiHqRiITNhMyFLyAiWndIJP7Z1NTteDg==}
@@ -1234,8 +1234,8 @@ packages:
     resolution: {integrity: sha512-Qb1gy5OrP5+zDf2Bvnzdl3jsTf1qXVMazbvCoKhtKqVs4/YK4ozX4gKQJJVyNe+cajNPn0KoC0MC3FUmaHWEmQ==}
     engines: {node: ^10.13.0 || ^12.13.0 || ^14.15.0 || >=15.0.0}
 
-  puppeteer-core@25.19.0:
-    resolution: {integrity: sha512-F4pw8kpSczJS3TCHBw7/qskDxv4cMj09oOv7BwhHGYOerxLF1Sk2t4tpWlLvy6Vx/mM6TuqkDj4j0j3PRN1FiA==}
+  puppeteer-core@26.1.0:
+    resolution: {integrity: sha512-zDIIi8ja5hGSg4uujrrUELLe2neNDSwRIdmzRCjVMGyUJyf72cpMxYvVZUW8PG1mjQSaflcBM++4aZe4ZRIOrA==}
     engines: {node: '>=22.12.0'}
 
   react-is@17.0.2:
@@ -1620,7 +1620,7 @@ snapshots:
 
   '@polka/url@1.0.0-next.29': {}
 
-  '@puppeteer/browsers@3.3.0':
+  '@puppeteer/browsers@3.3.2':
     dependencies:
       modern-tar: 0.8.7
       yargs: 18.2.0
@@ -1996,7 +1996,7 @@ snapshots:
 
   detect-libc@2.1.2: {}
 
-  devtools-protocol@0.0.1724436: {}
+  devtools-protocol@0.0.1734725: {}
 
   dom-accessibility-api@0.5.16: {}
 
@@ -2256,10 +2256,10 @@ snapshots:
       ansi-styles: 5.2.0
       react-is: 17.0.2
 
-  puppeteer-core@25.19.0(patch_hash=ce538fe3e4ad570203812d460fd9429a16821137ee629d871a00c34072cb0795):
+  puppeteer-core@26.1.0(patch_hash=ce538fe3e4ad570203812d460fd9429a16821137ee629d871a00c34072cb0795):
     dependencies:
-      '@puppeteer/browsers': 3.3.0
-      devtools-protocol: 0.0.1724436
+      '@puppeteer/browsers': 3.3.2
+      devtools-protocol: 0.0.1734725
       typed-query-selector: 2.12.4
       webdriver-bidi-protocol: 1.0.2
       ws: 8.23.1
