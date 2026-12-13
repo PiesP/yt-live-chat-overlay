@@ -336,6 +336,56 @@ describe('Placement through source, runtime and renderer', () => {
     CoupledWorker.last = null;
   });
 
+  it('reports the Main queue and active counts without waiting for an expiration', () => {
+    vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    harness = createHarness('main', clock, { showDebugOverlay: true });
+    const { renderer } = harness;
+    renderer.setReplayMode(false);
+    const hud = () => document.querySelector('#yt-chat-overlay-debug')?.textContent;
+
+    harness.frame(10_000);
+    expect(hud()).toContain('Active: 0 |');
+    renderer.addMessage(makeLiveMessage('first'));
+    harness.frame(10_016);
+    expect(harness.active().map(({ id }) => id)).toEqual(['first']);
+    expect(renderer.observability.getMetrics().activeMessages).toBe(1);
+    expect(hud()).toContain('Active: 0 |'); // The 250 ms display interval still applies.
+    harness.frame(10_250);
+    expect(hud()).toContain('Active: 1 |');
+
+    for (let i = 0; i < 40; i++) renderer.addMessage(makeLiveMessage('queued-' + i));
+    harness.frame(10_500);
+    const active = harness.active().length;
+    const pending = renderer.getQueueLength();
+    expect(active).toBeGreaterThan(1);
+    expect(pending).toBeGreaterThan(0);
+    expect(renderer.observability.getMetrics()).toMatchObject({
+      activeMessages: active,
+      queueDepth: pending,
+    });
+    expect(hud()).toContain(`Active: ${active} |`);
+    expect(hud()).toContain(`Queue: ${pending} |`);
+  });
+
+  it('publishes empty Main counts on the frame that expires the last message', () => {
+    vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    harness = createHarness('main', clock, { showDebugOverlay: true });
+    const { renderer } = harness;
+    renderer.setReplayMode(false);
+    renderer.addMessage(makeLiveMessage('last'));
+    harness.frame(10_000);
+    const [last] = harness.active();
+    expect(last).toBeDefined();
+    const deadline = last!.startTime + last!.duration;
+    harness.frame(deadline - 250);
+    expect(harness.active()).toHaveLength(1);
+    expect(document.querySelector('#yt-chat-overlay-debug')?.textContent).toContain('Active: 1 |');
+    harness.frame(deadline);
+    expect(harness.active()).toHaveLength(0);
+    expect(renderer.observability.getMetrics()).toMatchObject({ activeMessages: 0, queueDepth: 0 });
+    expect(document.querySelector('#yt-chat-overlay-debug')?.textContent).toContain('Active: 0 |');
+  });
+
   it.each(['main', 'worker'] as const)(
     'admits the first %s comment after refreshing a long-hidden overlay',
     async (mode) => {
