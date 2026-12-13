@@ -1031,6 +1031,8 @@ export class WorkerRenderer {
             break;
           }
           case 'updateTranslation': {
+            // A skipped replacement may still send a translation for this ID.
+            if (this.currentEpoch === this.interruptedBatchEpoch) break;
             const msgId = data.id as string;
             const translatedText = data.translatedText as string | null;
             const translationGeneration = (data.translationGeneration as number | undefined) ?? 0;

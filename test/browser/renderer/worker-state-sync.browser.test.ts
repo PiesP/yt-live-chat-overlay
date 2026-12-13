@@ -2180,6 +2180,100 @@ describe('Worker renderer state synchronization', () => {
     }
   );
 
+  it('keeps a skipped replacement translation off the old Worker message after interruption', async () => {
+    const settings = { ...DEFAULT_SETTINGS, translationEnabled: true };
+    const { manager, worker } = initializedManager(settings);
+    const renderer = initializedRenderer(settings);
+    const state = renderer as unknown as {
+      messageById: Map<string, WorkerMessage>;
+      renderFrame(): void;
+      measureMessageGeometry(
+        message: WorkerMessage,
+        translatedText?: string | null
+      ): { width: number; height: number; translationHeight: number };
+    };
+    const measure = state.measureMessageGeometry.bind(renderer);
+    const geometry = vi
+      .spyOn(state, 'measureMessageGeometry')
+      .mockImplementation((message, translatedText) => {
+        if (message.id === 'failed-batch') throw new Error('geometry unavailable');
+        return measure(message, translatedText);
+      });
+    const original = {
+      id: 'shared-id',
+      text: 'original text',
+      content: [{ type: 'text', content: 'original text' }],
+      timestamp: 1,
+      kind: 'text',
+      authorType: 'normal',
+    } satisfies ChatMessage;
+    const replacement = {
+      ...original,
+      text: 'replacement text',
+      content: [{ type: 'text', content: 'replacement text' }],
+      actionType: 'replace',
+    } satisfies ChatMessage;
+    const translationGeometry = { width: 160, height: 40, translationHeight: 20 };
+    const replies: unknown[] = [];
+    postMessage.mockImplementation((reply: unknown) => replies.push(reply));
+    worker.postMessage.mockImplementation((data: unknown) => {
+      renderer.handleMessage({ data } as MessageEvent);
+    });
+    const deliverReplies = () => {
+      for (const reply of replies.splice(0)) worker.emitMessage(reply);
+    };
+    manager.setFatalErrorCallback(() => manager.setActive(false));
+
+    try {
+      expect(manager.sendToWorker(original)).toBe(true);
+      await flushMicrotasks();
+      state.renderFrame();
+      deliverReplies();
+      const oldOwner = state.messageById.get(original.id);
+      expect(oldOwner).toHaveProperty('laneArrayIndices');
+      manager.sendTranslation(original.id, 'original translation', translationGeometry);
+
+      expect(manager.sendToWorker({ ...original, id: 'failed-batch' })).toBe(true);
+      await flushMicrotasks();
+      expect(replies).toContainEqual({ type: 'error', error: 'geometry unavailable' });
+
+      // Keep the fatal reply in transit while the dispatcher posts a same-ID edit
+      // and its translation. The manager still owns the edit at this point.
+      expect(manager.sendToWorker(replacement)).toBe(true);
+      await flushMicrotasks();
+      expect(manager.isCurrentMessage(replacement.id, replacement)).toBe(true);
+      manager.sendTranslation(replacement.id, 'replacement translation', translationGeometry);
+      state.renderFrame();
+      expect(state.messageById.get(original.id)).toBe(oldOwner);
+      expect(oldOwner).toMatchObject({
+        text: original.text,
+        translatedText: 'original translation',
+      });
+
+      deliverReplies();
+      expect(manager.isActive).toBe(false);
+      manager.clearState();
+      deliverReplies();
+      manager.setActive(true);
+      const newOwner = { ...original, text: 'after clear', content: replacement.content };
+      expect(manager.sendToWorker(newOwner)).toBe(true);
+      await flushMicrotasks();
+      manager.sendTranslation(newOwner.id, 'fresh translation', translationGeometry);
+      state.renderFrame();
+      expect(state.messageById.get(newOwner.id)).toMatchObject({
+        text: newOwner.text,
+        translatedText: 'fresh translation',
+      });
+      const recovery = manager.snapshotMessages(1_000);
+      deliverReplies();
+      expect((await recovery).map(({ message }) => message)).toEqual([newOwner]);
+    } finally {
+      geometry.mockRestore();
+      manager.destroy();
+      worker.acknowledgeDestroy();
+    }
+  });
+
   it('fences delayed outcomes by epoch and input slot when an ID is reused', async () => {
     const { manager, worker, onMessageReleased } = initializedManager();
     const original: ChatMessage = {
