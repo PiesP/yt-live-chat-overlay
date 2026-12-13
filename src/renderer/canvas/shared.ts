@@ -100,7 +100,7 @@ export interface SharedContentSegment {
   emojiUrl?: string;
   /** Worker: direct field. Main: seg.emoji.alt */
   emojiAlt?: string;
-  /** Main only: seg.emoji.fallbackText. Worker: not needed. */
+  /** Flattened fallback text used by both renderers. */
   emojiFallbackText?: string;
   /** Main only: seg.emoji.url, seg.emoji.fallbackText, seg.emoji.alt. Worker: not used. */
   emoji?: {
@@ -110,22 +110,11 @@ export interface SharedContentSegment {
   };
 }
 
-/** Normalize emoji fields from either the main-thread or Worker shape. */
-function resolveEmojiFields(seg: SharedContentSegment): {
-  emojiUrl: string;
-  emojiAlt: string | undefined;
-  emojiFallbackText: string | undefined;
-} {
-  const emojiUrl = seg.emojiUrl || seg.emoji?.url || '';
-  const emojiAlt = seg.emojiAlt || seg.emoji?.alt;
-  const emojiFallbackText = seg.emojiFallbackText || seg.emoji?.fallbackText;
-  return { emojiUrl, emojiAlt, emojiFallbackText };
-}
-
 /** Return only fallback text that the renderer will actually draw. */
 function getRenderableEmojiFallbackText(seg: SharedContentSegment): string {
-  const { emojiAlt, emojiFallbackText } = resolveEmojiFields(seg);
-  if (emojiFallbackText) return emojiFallbackText;
+  const fallbackText = seg.emojiFallbackText || seg.emoji?.fallbackText;
+  if (fallbackText) return fallbackText;
+  const emojiAlt = seg.emojiAlt || seg.emoji?.alt;
   return emojiAlt && !EMOJI_ALIAS_PATTERN.test(emojiAlt) ? emojiAlt : '';
 }
 
@@ -248,7 +237,20 @@ export function measureEmojiAdvanceWidth(
   measureTextFn: (value: string, direction?: TextDirection) => number,
   letterSpacing = '0px'
 ): number {
-  const fallbackText = getRenderableEmojiFallbackText(segment);
+  return measureEmojiFallbackAdvanceWidth(
+    getRenderableEmojiFallbackText(segment),
+    emojiSize,
+    measureTextFn,
+    letterSpacing
+  );
+}
+
+function measureEmojiFallbackAdvanceWidth(
+  fallbackText: string,
+  emojiSize: number,
+  measureTextFn: (value: string, direction?: TextDirection) => number,
+  letterSpacing: string
+): number {
   const fallbackWidth = fallbackText
     ? measureTextAdvanceWidth(
         fallbackText,
@@ -1116,14 +1118,15 @@ export function warmTextBitmapCache(
 
 // ── Content segments (text + emoji) — single-line ────────────────────────────
 
-/** Use the same directional runs for scrolling card reservation and painting. */
+/** Use the same directional runs for scrolling reservation and painting, with the requested object widths. */
 export function resolveScrollingContent(
   segments: readonly SharedContentSegment[],
   emojiSize: number,
   measureTextFn: (text: string, direction?: TextDirection) => number,
   letterSpacing: string,
   activeBidiPlans?: ActiveBidiRunPlanCache,
-  messageId?: string
+  messageId?: string,
+  objectWidthMode: 'reserve-fallback' | 'image-only' = 'reserve-fallback'
 ): VisualInlinePiece<SharedContentSegment>[] {
   const logicalPieces = segments.map((segment) =>
     segment.type === 'text'
@@ -1131,7 +1134,10 @@ export function resolveScrollingContent(
       : {
           type: 'object' as const,
           value: segment,
-          width: measureEmojiAdvanceWidth(segment, emojiSize, measureTextFn, letterSpacing),
+          width:
+            objectWidthMode === 'image-only'
+              ? emojiSize + spacing.xs
+              : measureEmojiAdvanceWidth(segment, emojiSize, measureTextFn, letterSpacing),
         }
   );
   const measure = (text: string, direction: TextDirection): number =>
@@ -1195,7 +1201,8 @@ function renderContentSegments(
     measureTextFn,
     letterSpacing,
     activeBidiPlans,
-    messageId
+    messageId,
+    'image-only'
   );
 
   for (const piece of visualPieces) {
@@ -1217,27 +1224,34 @@ function renderContentSegments(
       cursorX += piece.width;
     } else {
       const seg = piece.value;
-      const { emojiUrl } = resolveEmojiFields(seg);
-      const fallbackText = getRenderableEmojiFallbackText(seg);
+      const emojiUrl = seg.emojiUrl || seg.emoji?.url;
       const img = emojiUrl ? emojiCache.get(emojiUrl) : null;
-      let advanceWidth = emojiSize + spacing.xs;
+      let advanceWidth = piece.width;
       if (img != null && isValidEmoji(img)) {
         ctx.drawImage(img as CanvasImageSource, cursorX, emojiY, emojiSize, emojiSize);
-      } else if (fallbackText) {
-        renderSegment(
-          ctx,
-          fallbackText,
-          cursorX,
-          y,
-          color,
-          fontSize,
-          outlineWidthPx,
-          outlineOpacity,
-          textBitmapCache,
-          getFontFn,
-          letterSpacing
-        );
-        advanceWidth = piece.width;
+      } else {
+        const fallbackText = getRenderableEmojiFallbackText(seg);
+        if (fallbackText) {
+          advanceWidth = measureEmojiFallbackAdvanceWidth(
+            fallbackText,
+            emojiSize,
+            measureTextFn,
+            letterSpacing
+          );
+          renderSegment(
+            ctx,
+            fallbackText,
+            cursorX,
+            y,
+            color,
+            fontSize,
+            outlineWidthPx,
+            outlineOpacity,
+            textBitmapCache,
+            getFontFn,
+            letterSpacing
+          );
+        }
       }
       cursorX += advanceWidth;
     }

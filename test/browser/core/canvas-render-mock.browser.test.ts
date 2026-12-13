@@ -999,6 +999,87 @@ describe('renderRegularMessage mixed content layout', () => {
     );
   });
 
+  it('measures a scrolling emoji fallback only when it paints across image readiness changes', () => {
+    const activePlans = new ActiveBidiRunPlanCache();
+    const image = {} as CanvasImageSource;
+    const emojiUrl = 'emoji://changing';
+    const fallbackText = 'ابتسامة';
+    const leadingRun = ' بكم';
+    const trailingRun = 'مرحبا ';
+    const message: RegularMessageLike = {
+      id: 'emoji-readiness',
+      text: `${trailingRun}${fallbackText}${leadingRun}`,
+      content: [
+        { type: 'text', content: trailingRun },
+        { type: 'emoji', emojiUrl, emojiFallbackText: fallbackText },
+        { type: 'text', content: leadingRun },
+      ],
+    };
+
+    function draw(cachedImage?: CanvasImageSource) {
+      const { ctx } = createMockContext();
+      const measureText = vi.fn((text: string) => text.length * 10);
+      const getImage = vi.fn(() => cachedImage);
+      renderRegularMessage(
+        ctx,
+        message,
+        startX,
+        20,
+        config,
+        textBitmapCache,
+        { get: getImage },
+        (candidate) => candidate === image,
+        noAuthorPhotos,
+        () => false,
+        () => 'bold 32px system-ui',
+        measureText,
+        undefined,
+        '1px',
+        activePlans
+      );
+      expect(getImage.mock.calls).toEqual([[emojiUrl]]);
+      return {
+        fallbackMeasurements: measureText.mock.calls.filter(([text]) => text === fallbackText),
+        textPositions: (ctx.fillText as ReturnType<typeof vi.fn>).mock.calls.map(([text, x]) => [
+          text,
+          x,
+        ]),
+        imagePositions: (ctx.drawImage as ReturnType<typeof vi.fn>).mock.calls.map(
+          ([source, x]) => [source, x]
+        ),
+      };
+    }
+
+    const emojiX = contentX + leadingRun.length * 11 - 1;
+    const fallbackWidth = fallbackText.length * 11 - 1;
+    const emojiSize = Math.round(config.fontSize * rendererLayout.emojiSize);
+    const missingFrame = {
+      fallbackMeasurements: [[fallbackText, 'rtl']],
+      textPositions: [
+        [leadingRun, contentX],
+        [fallbackText, emojiX],
+        [trailingRun, emojiX + fallbackWidth + spacing.xs],
+      ],
+      imagePositions: [],
+    };
+    expect(draw()).toEqual(missingFrame);
+    const retained = activePlans.getUsage();
+    expect(retained.entries).toBe(1);
+
+    expect(draw(image)).toEqual({
+      fallbackMeasurements: [],
+      textPositions: [
+        [leadingRun, contentX],
+        [trailingRun, emojiX + emojiSize + spacing.xs],
+      ],
+      imagePositions: [[image, emojiX]],
+    });
+    // A cached image can lose readiness without being evicted.
+    expect(draw({} as CanvasImageSource)).toEqual(missingFrame);
+    expect(draw()).toEqual(missingFrame);
+    expect(activePlans.getUsage()).toEqual(retained);
+  });
+
   it('keeps a missing custom emoji fallback atomic in resolved RTL order', () => {
     const { ctx } = createMockContext();
 
