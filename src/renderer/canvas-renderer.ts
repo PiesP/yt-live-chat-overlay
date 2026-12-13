@@ -110,7 +110,11 @@ import {
   rowsNeedVerticalClearance,
 } from '@renderer/layout/row-geometry';
 import { getMessagePriority } from '@renderer/message-priority';
-import { RenderPauseState } from '@renderer/render-pause-state';
+import {
+  messagePauseAdjustment,
+  type PauseInterval,
+  RenderPauseState,
+} from '@renderer/render-pause-state';
 import type {
   ConnectionStatus,
   RendererPendingAccounting,
@@ -2695,30 +2699,10 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.imageFetchManager.resume();
   }
 
-  /**
-   * B-1: Per-message paused duration clamping.
-   *
-   * Instead of blindly adding the full paused duration (which can push
-   * already-expired messages beyond their display window), each message
-   * gets at most its remaining display time + 1s grace window. Messages
-   * that would already be expired by now are left to expire naturally on
-   * the next render frame via the merged cleanup pass.
-   */
-  private applyPausedDuration(pausedMs: number, preserveElapsed = false): void {
-    this.entryPacing.shift(pausedMs);
-    const now = performance.now();
+  private applyPausedDuration(interval: PauseInterval): void {
+    this.entryPacing.shift(interval.durationMs);
     for (const msg of this.activeMessages) {
-      if (preserveElapsed) {
-        msg.pausedDuration += pausedMs;
-        continue;
-      }
-      const elapsedBeforePause = now - pausedMs - msg.startTime;
-      const remainingDisplay = msg.duration - elapsedBeforePause;
-      // Clamp per-message: never push pausedDuration beyond what the
-      // message could have possibly displayed. 1s grace prevents
-      // messages from expiring mid-flight on the first post-resume frame.
-      const capped = Math.max(0, Math.min(pausedMs, Math.max(0, remainingDisplay) + 1000));
-      msg.pausedDuration += capped;
+      msg.pausedDuration += messagePauseAdjustment(msg, interval);
     }
   }
 
@@ -3485,15 +3469,16 @@ export class CanvasRenderer implements RuntimeRenderer {
   private finishPauseAccounting(): void {
     const interval = this.pauseState.finish(this.settings.maxMessageAgeMs);
     if (!interval) return;
-    this.applyPausedDuration(interval.durationMs, interval.preserveElapsed);
+    this.applyPausedDuration(interval);
     this.laneAllocator.shiftAll(interval.durationMs);
   }
 
   clearPausedDuration(): void {
     this.pauseState.clearElapsed();
+    this.workerManager.clearPausedDuration();
   }
   resetAllocator(dims: OverlayDimensions | null): void {
-    this.laneAllocator.reset(dims);
+    this.laneAllocator.reset(dims, this.pausedAt ?? performance.now());
   }
   resetBurstDetector(): void {
     this.burstDetector.resume();

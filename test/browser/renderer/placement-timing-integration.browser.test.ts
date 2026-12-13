@@ -337,6 +337,91 @@ describe('Placement through source, runtime and renderer', () => {
   });
 
   it.each(['main', 'worker'] as const)(
+    'admits the first %s comment after refreshing a long-hidden overlay',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock);
+      harness.renderer.pause();
+      clock.now = 70_000;
+      harness.renderer.prepareForRefresh();
+      harness.renderer.resetAllocator(dimensions);
+      harness.renderer.resetBurstDetector();
+      harness.renderer.resume();
+      harness.insert('fresh', 10_000);
+      await harness.flush();
+      harness.frame(70_016);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['fresh']);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'ages fixed %s comments across a backlog-only return',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, { danmakuMode: 'top', topBottomDurationMs: 15_000 });
+      harness.insert('aged', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      expect(harness.active()[0]?.duration).toBe(15_000);
+      clock.now = 11_000;
+      harness.renderer.pause();
+      clock.now = 33_000;
+      harness.renderer.clearPausedDuration();
+      harness.renderer.resume();
+      harness.frame(33_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'preserves an explicit pause released before a backlog-only %s return',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, { danmakuMode: 'top', topBottomDurationMs: 15_000 });
+      harness.insert('paused', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      clock.now = 11_000;
+      harness.renderer.pause();
+      clock.now = 12_000;
+      harness.overlay.toggleUserPause();
+      clock.now = 32_000;
+      harness.overlay.toggleUserPause();
+      clock.now = 33_000;
+      harness.renderer.clearPausedDuration();
+      harness.renderer.resume();
+      harness.frame(46_999);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['paused']);
+      harness.frame(47_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'applies the maximum %s system pause once against pre-pause progress',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, {
+        danmakuMode: 'top',
+        topBottomDurationMs: 20_000,
+        maxMessageAgeMs: 10_000,
+      });
+      harness.insert('capped', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      expect(harness.active()[0]?.duration).toBe(20_000);
+      clock.now = 11_000;
+      harness.renderer.pauseForVideo();
+      clock.now = 36_000;
+      harness.renderer.resumeForVideo();
+      harness.frame(49_999);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['capped']);
+      harness.frame(50_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
     'resumes %s after visibility returns before video and user release their pauses',
     async (mode) => {
       vi.spyOn(performance, 'now').mockImplementation(() => clock.now);

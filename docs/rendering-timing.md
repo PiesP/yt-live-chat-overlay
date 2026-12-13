@@ -61,6 +61,15 @@ body text, matching its label.
 Visibility, video and user pauses share a logical animation clock. Resume
 applies the paused time once, on release of the final cause. Video pause retains
 a bounded message buffer. Backlog can pause delivery while the renderer drains.
+Each system pause uses the message's remaining animation time after earlier
+pause adjustments, with one second of grace and an overall limit of twice
+the maximum message age. On ordinary tab returns outside standby and
+video pause, an absence of at least 20 seconds but less than 60 seconds
+lets existing messages age on both renderers.
+An overlapping user pause still freezes the entire interval. At 60 seconds
+the runtime refreshes the overlay. A refresh or seek during a pause
+initializes empty lanes on the frozen clock so resume cannot postpone
+the first new message by the time already spent paused.
 
 When the main renderer yields during resume, it commits completed placements
 before handing control back to the browser. If any animation pause is active

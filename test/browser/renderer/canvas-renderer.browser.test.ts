@@ -1322,7 +1322,7 @@ describe('CanvasRenderer', () => {
     renderer.destroy();
   });
 
-  it('preserves active message elapsed time across a long user pause', () => {
+  it('preserves active message elapsed time across successive user and system pauses', () => {
     const nowSpy = vi.spyOn(performance, 'now').mockReturnValue(1_000);
     const renderer = new CanvasRenderer(overlay, makeSettings({ maxMessageAgeMs: 30_000 }));
     const message = makeMessage('long-user-pause', 'long user pause');
@@ -1354,6 +1354,13 @@ describe('CanvasRenderer', () => {
 
     expect(active.pausedDuration).toBe(120_000);
     expect(121_000 - active.startTime - active.pausedDuration).toBe(1_000);
+
+    nowSpy.mockReturnValue(121_200);
+    renderer.pause();
+    nowSpy.mockReturnValue(124_700);
+    renderer.resume();
+    expect(active.pausedDuration).toBe(123_500);
+    expect(125_100 - active.startTime - active.pausedDuration).toBe(1_600);
     renderer.destroy();
   });
 

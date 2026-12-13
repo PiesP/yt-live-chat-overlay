@@ -3,6 +3,35 @@
 
 import type { ChatMessage } from '@app-types';
 
+export interface PauseInterval {
+  startedAt: number;
+  durationMs: number;
+  preserveElapsed: boolean;
+}
+
+export function measurePause(
+  startedAt: number,
+  maxMessageAgeMs: number,
+  preserveElapsed: boolean
+): PauseInterval {
+  const raw = Math.max(0, performance.now() - startedAt);
+  return {
+    startedAt,
+    durationMs: preserveElapsed ? raw : Math.min(raw, maxMessageAgeMs * 2),
+    preserveElapsed,
+  };
+}
+
+export function messagePauseAdjustment(
+  message: { startTime: number; duration: number; pausedDuration: number },
+  interval: PauseInterval
+): number {
+  if (interval.preserveElapsed) return interval.durationMs;
+  // Use the actual start so time beyond the global cap only ages the message once.
+  const elapsed = interval.startedAt - message.startTime - message.pausedDuration;
+  return Math.min(interval.durationMs, Math.max(0, message.duration - elapsed) + 1000);
+}
+
 /** One freeze interval shared by visibility, video and explicit user pauses. */
 export class RenderPauseState {
   isPaused = false;
@@ -73,14 +102,12 @@ export class RenderPauseState {
     return this.videoBuffer.splice(0);
   }
 
-  finish(maxMessageAgeMs: number): { durationMs: number; preserveElapsed: boolean } | null {
+  finish(maxMessageAgeMs: number): PauseInterval | null {
     if (this.pausedAt === null) return null;
-    const raw = Math.max(0, performance.now() - this.pausedAt);
-    const preserveElapsed = this.includesUserPause;
-    const durationMs = preserveElapsed ? raw : Math.min(raw, maxMessageAgeMs * 2);
+    const interval = measurePause(this.pausedAt, maxMessageAgeMs, this.includesUserPause);
     this.pausedAt = null;
     this.includesUserPause = false;
-    return { durationMs, preserveElapsed };
+    return interval;
   }
 
   clearElapsed(): void {
