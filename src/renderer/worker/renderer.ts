@@ -597,6 +597,7 @@ export class WorkerRenderer {
     reflow_capacity: 0,
   };
   private processedBatchSequence = 0;
+  private interruptedBatchEpoch: number | undefined;
   private currentEpoch = 0;
   private readonly pendingTranslations = new Map<
     string,
@@ -799,6 +800,7 @@ export class WorkerRenderer {
             const sequence = data.batchSequence as number | undefined;
             if (
               epoch !== this.currentEpoch ||
+              epoch === this.interruptedBatchEpoch ||
               (sequence !== undefined && sequence <= this.processedBatchSequence)
             )
               break;
@@ -806,38 +808,38 @@ export class WorkerRenderer {
             const imageData = data.imageData as
               | Array<{ url: string; bitmap: ImageBitmap; target: string }>
               | undefined;
-            if (imageData) {
-              for (const item of imageData) {
-                const { url, bitmap, target } = item;
-                if (!url || !bitmap) continue;
-                const cache =
-                  target === 'author'
-                    ? this.authorPhotoCache
-                    : target === 'sticker'
-                      ? this.stickerCache
-                      : this.emojiCache;
-                if (cache.set(url, bitmap)) {
-                  // A main-thread transfer proves the URL is healthy. Remove
-                  // any earlier Worker self-fetch failure so a later cache
-                  // eviction can retry immediately instead of waiting for TTL.
-                  this.failedImageFetches.delete(url);
+            const outcomes: WorkerBatchReceipt['outcomes'] = [];
+            let admittedMessages = 0;
+            try {
+              if (imageData) {
+                for (const item of imageData) {
+                  const { url, bitmap, target } = item;
+                  if (!url || !bitmap) continue;
+                  const cache =
+                    target === 'author'
+                      ? this.authorPhotoCache
+                      : target === 'sticker'
+                        ? this.stickerCache
+                        : this.emojiCache;
+                  if (cache.set(url, bitmap)) {
+                    // A main-thread transfer proves the URL is healthy. Remove
+                    // any earlier Worker self-fetch failure so a later cache
+                    // eviction can retry immediately instead of waiting for TTL.
+                    this.failedImageFetches.delete(url);
+                  }
                 }
               }
-            }
-            if (sequence === undefined) {
-              for (const message of msgs) this.enqueueMessage(message);
-            } else {
-              const outcomes: WorkerBatchReceipt['outcomes'] = [];
-              let admittedMessages = 0;
-              try {
-                for (const message of msgs) {
-                  const accepted = this.enqueueMessage(message);
-                  outcomes.push({ id: message.id, accepted });
-                  if (accepted) admittedMessages++;
-                }
-              } catch (error) {
-                // The manager can recover an unknown suffix after the fatal
-                // notification. Settle known refusals before it starts fallback.
+              for (const message of msgs) {
+                const accepted = this.enqueueMessage(message);
+                if (sequence === undefined) continue;
+                outcomes.push({ id: message.id, accepted });
+                if (accepted) admittedMessages++;
+              }
+            } catch (error) {
+              if (sequence !== undefined) {
+                // Keep the snapshot watermark below the unknown suffix, even
+                // when more batches from this epoch are already in flight.
+                this.interruptedBatchEpoch = epoch;
                 if (outcomes.length > 0) {
                   self.postMessage({
                     type: 'batchAdmissionPrefix',
@@ -846,8 +848,10 @@ export class WorkerRenderer {
                     outcomes,
                   });
                 }
-                throw error;
               }
+              throw error;
+            }
+            if (sequence !== undefined) {
               this.processedBatchSequence = sequence;
               const capacity = this.getQueueCapacity();
               self.postMessage({

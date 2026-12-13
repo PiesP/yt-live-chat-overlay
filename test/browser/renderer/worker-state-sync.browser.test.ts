@@ -2060,6 +2060,126 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
+  it.each(['first slot', 'mixed prefix'] as const)(
+    'recovers in-flight batches after interrupted Worker admission (%s)',
+    async (interruption) => {
+      const { manager, worker, onMessageReleased } = initializedManager(DEFAULT_SETTINGS, () => 1);
+      const renderer = initializedRenderer();
+      const deliver = (data: unknown) => renderer.handleMessage({ data } as MessageEvent);
+      deliver({
+        type: 'addMessages',
+        messages: Array.from({ length: 49 }, (_, index) => ({
+          ...makeWorkerMessage(`existing-${index}`),
+          priority: 100,
+        })),
+      });
+
+      const seed = {
+        text: 'message',
+        content: [{ type: 'text', content: 'message' }],
+        timestamp: 1,
+        kind: 'text',
+        authorType: 'normal',
+      } satisfies ChatMessage;
+      const accepted = { ...seed, id: 'accepted' };
+      const refused = { ...seed, id: 'refused' };
+      const interrupted = { ...seed, id: 'interrupted' };
+      const unevaluated = { ...seed, id: 'unevaluated' };
+      const next = { ...seed, id: 'next-batch' };
+      const geometry = vi.spyOn(
+        renderer as unknown as { measureMessageGeometry: (message: WorkerMessage) => object },
+        'measureMessageGeometry'
+      );
+      geometry.mockImplementation((message) => {
+        if (message.id === interrupted.id) throw new Error('geometry unavailable');
+        return { width: 100, height: 20 };
+      });
+
+      const replies: unknown[] = [];
+      postMessage.mockImplementation((reply: unknown) => replies.push(reply));
+      let recovery: ReturnType<RenderWorkerManager['snapshotMessages']> | undefined;
+      manager.setFatalErrorCallback(() => {
+        manager.setActive(false);
+        recovery = manager.snapshotMessages(1_000);
+      });
+
+      try {
+        const hasPrefix = interruption === 'mixed prefix';
+        if (hasPrefix) {
+          expect(manager.sendToWorker(accepted)).toBe(true);
+          expect(manager.sendToWorker(refused)).toBe(true);
+        }
+        expect(manager.sendToWorker(interrupted)).toBe(true);
+        expect(manager.sendToWorker(unevaluated)).toBe(true);
+        await flushMicrotasks();
+        expect(manager.sendToWorker(next)).toBe(true);
+        await flushMicrotasks();
+
+        // The second batch has left Main before it receives the first failure.
+        const batchPosts = () =>
+          worker.postMessage.mock.calls
+            .map(([data]) => data as { type: string; batchSequence: number })
+            .filter((data) => data.type === 'addMessages');
+        const batches = batchPosts();
+        expect(batches.map(({ batchSequence }) => batchSequence)).toEqual([1, 2]);
+        for (const batch of batches) deliver(batch);
+        worker.postMessage.mockImplementation(deliver);
+        for (const reply of replies) worker.emitMessage(reply);
+
+        expect(recovery).toBeDefined();
+        const expected = hasPrefix
+          ? [accepted, interrupted, unevaluated, next]
+          : [interrupted, unevaluated, next];
+        expect((await recovery)?.map(({ message }) => message)).toEqual(expected);
+        expect(replies).toEqual([
+          ...(hasPrefix
+            ? [
+                {
+                  type: 'batchAdmissionPrefix',
+                  batchSequence: 1,
+                  epoch: 0,
+                  outcomes: [
+                    { id: accepted.id, accepted: true },
+                    { id: refused.id, accepted: false },
+                  ],
+                },
+              ]
+            : []),
+          { type: 'error', error: 'geometry unavailable' },
+          expect.objectContaining({ type: 'messageSnapshot', processedBatchSequence: 0 }),
+        ]);
+        for (const message of hasPrefix ? [refused, ...expected] : expected) {
+          expect(onMessageReleased.mock.calls.filter(([released]) => released === message)).toEqual(
+            [[message, message.id]]
+          );
+        }
+        await expect(manager.snapshotMessages(0)).resolves.toEqual([]);
+        replies.length = 0;
+
+        manager.clearState();
+        for (const reply of replies.splice(0)) worker.emitMessage(reply);
+        manager.setActive(true);
+        deliver(batches[1]); // A stale in-flight batch cannot enter the new epoch.
+        expect(manager.sendToWorker({ ...seed, id: 'after-clear' })).toBe(true);
+        await flushMicrotasks();
+        deliver(batchPosts().at(-1)); // A repeated, completed batch cannot admit a second copy.
+        expect(replies).toEqual([
+          expect.objectContaining({
+            type: 'batchReceipt',
+            epoch: 1,
+            batchSequence: 3,
+            pendingQueueDepth: 1,
+            outcomes: [{ id: 'after-clear', accepted: true }],
+          }),
+        ]);
+      } finally {
+        geometry.mockRestore();
+        manager.destroy();
+        worker.acknowledgeDestroy();
+      }
+    }
+  );
+
   it('fences delayed outcomes by epoch and input slot when an ID is reused', async () => {
     const { manager, worker, onMessageReleased } = initializedManager();
     const original: ChatMessage = {
