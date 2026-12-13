@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Pause during resume** — Keep queued comments pending when the main renderer pauses again while processing a backlog. Placement resumes after the last pause ends.
+
 ## [0.47.0] - 2026-11-11
 
 ### Fixed

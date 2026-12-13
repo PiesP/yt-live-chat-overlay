@@ -62,6 +62,12 @@ Visibility, video and user pauses share a logical animation clock. Resume
 applies the paused time once, on release of the final cause. Video pause retains
 a bounded message buffer. Backlog can pause delivery while the renderer drains.
 
+When the main renderer yields during resume, it commits completed placements
+before handing control back to the browser. If any animation pause is active
+when the renderer regains control, the unattempted messages stay queued.
+A pause that ends during the yield allows the same scan to continue if its
+queue and renderer are still current.
+
 
 Canvas and OffscreenCanvas Worker rendering use the shared motion planner in
 `src/renderer/layout/message-schedule.ts`. Each candidate's effective mode,

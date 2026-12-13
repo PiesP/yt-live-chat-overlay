@@ -3031,6 +3031,15 @@ describe('CanvasRenderer', () => {
   );
 
   it.each([
+    {
+      change: 'resume before continuation',
+      expectedAttempts: ['prime', 'old shared'],
+      expectedPending: [],
+    },
+    { change: 'visibility pause', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
+    { change: 'video pause', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
+    { change: 'user pause', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
+    { change: 'overlapping pauses', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
     { change: 'replacement', expectedAttempts: ['prime'], expectedPending: ['edited shared'] },
     { change: 'replacement and retirement', expectedAttempts: ['prime'], expectedPending: [] },
     { change: 'clear and re-enqueue', expectedAttempts: ['prime'], expectedPending: ['prime'] },
@@ -3071,6 +3080,7 @@ describe('CanvasRenderer', () => {
       renderer.pause();
       const state = renderer as unknown as {
         activeMessages: CanvasMessage[];
+        drainQueue(now: number): void;
         drainQueueAsync(now: number): Promise<void>;
         startRenderLoop(): void;
         placeQueuedMessage(
@@ -3138,6 +3148,25 @@ describe('CanvasRenderer', () => {
           ]);
         }
 
+        if (change === 'resume before continuation') {
+          renderer.setUserPaused(true);
+          clock = 159;
+          renderer.setUserPaused(false);
+        }
+        if (change === 'visibility pause') renderer.pause();
+        if (change === 'user pause') renderer.setUserPaused(true);
+        if (change === 'video pause' || change === 'overlapping pauses') {
+          renderer.pauseForVideo();
+          renderer.resume(); // Visibility returns while the video remains paused.
+          if (change === 'overlapping pauses') renderer.setUserPaused(true);
+        }
+        const heldPause =
+          change === 'visibility pause' ||
+          change === 'video pause' ||
+          change === 'user pause' ||
+          change === 'overlapping pauses';
+        if (heldPause) clock = 159;
+
         continueDrain();
         await drain;
         expect(attempts).toEqual(expectedAttempts);
@@ -3146,6 +3175,28 @@ describe('CanvasRenderer', () => {
         expect(state.activeMessages.map(({ message }) => message.text)).toEqual(
           change === 'clear and re-enqueue' ? [] : expectedAttempts
         );
+        if (change === 'resume before continuation') {
+          expect(state.activeMessages.map((entry) => entry.pausedDuration)).toEqual([50, 0]);
+        }
+        if (heldPause) {
+          clock = 209;
+          if (change === 'visibility pause') renderer.resume();
+          if (change === 'video pause' || change === 'overlapping pauses') {
+            renderer.resumeForVideo();
+          }
+          if (change === 'overlapping pauses') {
+            expect(state.activeMessages[0]?.pausedDuration).toBe(0);
+            expect(attempts).toEqual(['prime']);
+          }
+          if (change === 'user pause' || change === 'overlapping pauses') {
+            renderer.setUserPaused(false);
+            state.drainQueue(clock);
+          }
+          await drain;
+          expect(attempts).toEqual(['prime', 'old shared']);
+          expect(renderer.getPendingQueueMessages()).toHaveLength(0);
+          expect(state.activeMessages.map((entry) => entry.pausedDuration)).toEqual([100, 0]);
+        }
         if (change === 'clear and re-enqueue') expect(pending[0]).toBe(prime);
         if (expectedStaggerMs !== undefined) {
           expect(state.activeMessages[1]?.motion).toMatchObject({

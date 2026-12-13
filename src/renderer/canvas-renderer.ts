@@ -197,6 +197,9 @@ export class CanvasRenderer implements RuntimeRenderer {
   private get isUserPaused(): boolean {
     return this.pauseState.isUserPaused;
   }
+  private get isAnimationPaused(): boolean {
+    return this.isPaused || this.isVideoPaused || this.isUserPaused;
+  }
   private get pausedAt(): number | null {
     return this.pauseState.pausedAt;
   }
@@ -667,7 +670,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.startRenderLoop();
     this.imageFetchManager.updateConfig(settings, this.workerManager.workerRef);
     this.imageFetchManager.setOnImageReady(() => {
-      if (!this.isPaused && !this.isVideoPaused && !this.isUserPaused && !this.needsRerender) {
+      if (!this.isAnimationPaused && !this.needsRerender) {
         if (this.animFrameId !== null) {
           this.animFrameId = clearSafeAnimationFrame(this.animFrameId);
         }
@@ -1419,8 +1422,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   private startRenderLoop(): void {
-    if (this.animFrameId !== null || this.isPaused || this.isVideoPaused || this.isUserPaused)
-      return;
+    if (this.animFrameId !== null || this.isAnimationPaused) return;
     // Reset grace period on restart — fresh cycle, no prior idle state.
     this.idleSince = null;
     const loop = (): void => {
@@ -1539,9 +1541,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     const canvas = this.canvas;
     if (!ctx || !canvas) return;
     if (!canvas.isConnected) return;
-    if (this.isPaused) return;
-    if (this.isVideoPaused) return;
-    if (this.isUserPaused) return;
+    if (this.isAnimationPaused) return;
     // Burst-driven lane density also controls the Worker allocator, so update
     // it before the main-thread canvas path exits for OffscreenCanvas mode.
     this.applyLaneDensityIfChanged();
@@ -1961,11 +1961,12 @@ export class CanvasRenderer implements RuntimeRenderer {
         const revision = this.pendingQueue.mutationRevision;
         lastYield = await yieldIfOverBudgetAsync(yieldNow, lastYield, ASYNC_DRAIN_WORK_BUDGET_MS);
 
-        // Edits invalidate the snapshot, and a retiring renderer transfers
-        // ownership of the remaining queue before it is destroyed.
+        // A pause can stop animation without changing the queue revision.
+        // Leave the unattempted tail for the next drain after the final resume.
         if (
           this._destroyed ||
           this.retiringForRestart ||
+          this.isAnimationPaused ||
           this.pendingQueue.mutationRevision !== revision
         ) {
           return;
