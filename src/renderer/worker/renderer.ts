@@ -1458,8 +1458,8 @@ export class WorkerRenderer {
         if (this.idleSince === null) {
           this.idleSince = now;
         } else if (now - this.idleSince >= IDLE_GRACE_PERIOD_MS) {
-          // Publish the final empty state even when the regular stats cadence
-          // has not elapsed, otherwise main-thread health state can stay stale.
+          // Report idle immediately so Main sees both zero active messages
+          // and any pending messages that still need capacity.
           this.postStats(true);
           this.idleSince = null;
           return;

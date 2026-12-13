@@ -5,8 +5,8 @@
  * VideoPauseController
  *
  * Manages video pause/play event listeners for the overlay runtime.
- * Handles element rebinding (SPA navigation, ad transitions) and
- * periodic polling as a safety net for missed events.
+ * Synchronizes playback state on bind. When a player container is
+ * available, its DOM mutations schedule a debounced check for a new video.
  *
  * Also handles 'waiting' (buffering) and 'playing' (resume from buffer)
  * events to prevent message accumulation during network stalls.
