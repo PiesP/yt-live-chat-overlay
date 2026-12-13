@@ -8,21 +8,13 @@
  * DOM observation, API polling, and translation; the worker runs its own rAF
  * loop for rendering, lane allocation, and message lifecycle.
  *
- * ## Protocol
+ * ## Batch admission
  *
- * Main → Worker:
- *   { type: 'init', canvas: OffscreenCanvas, config: WorkerConfig }
- *   { type: 'resize', width: number, height: number, dpr: number }
- *   { type: 'addMessages', messages: WorkerMessage[] }
- *   { type: 'updateConfig', config: Partial<WorkerConfig> }
- *   { type: 'setPaused', paused: boolean }
- *   { type: 'snapshotMessages', requestId: number }
- *   { type: 'destroy' }
- *
- * Worker → Main:
- *   { type: 'stats', activeMessages, pendingQueueDepth, totalRendered,
- *     totalDrops, processedBatchSequence, laneUtilization, activeMessageIds,
- *     pendingMessageIds }
+ * The posted batch sequence and clear epoch identify the ordered input slots.
+ * A batchReceipt reports all outcomes. If processing stops partway through,
+ * batchAdmissionPrefix reports the nonempty evaluated prefix before the error.
+ * Capacity updates cannot establish which messages were accepted. See types.ts
+ * for the protocol and protocol-guards.ts for receipt validation.
  *
  * ## WorkerConfig
  *

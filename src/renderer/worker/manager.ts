@@ -337,7 +337,7 @@ export class RenderWorkerManager {
     return this._laneUtilization;
   }
 
-  /** Whether a message is still the latest same-ID value owned by the Worker. */
+  /** Checks the latest object registered on Main, even before the Worker replies. */
   isCurrentMessage(id: string, message: ChatMessage): boolean {
     return this.sentMessages.get(id)?.message === message;
   }
