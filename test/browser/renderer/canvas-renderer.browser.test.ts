@@ -2809,6 +2809,13 @@ describe('CanvasRenderer', () => {
     { destination: 'retry', release: 'before failure', duration: 'long', survives: false },
     { destination: 'retry', release: 'after failure', duration: 'long', survives: false },
     { destination: 'retry', release: 'after failure', duration: 'short', survives: true },
+    {
+      destination: 'retry',
+      release: 'after failure',
+      duration: 'pre-expiry restart',
+      survives: true,
+    },
+    { destination: 'retry', release: 'after failure', duration: 'expiry restart', survives: true },
     { destination: 'retry', release: 'after failure', duration: 'user overlap', survives: true },
     { destination: 'restart', release: 'before failure', duration: 'long', survives: false },
     { destination: 'restart', release: 'after failure', duration: 'long', survives: false },
@@ -2842,7 +2849,8 @@ describe('CanvasRenderer', () => {
       state.offscreenObserver.disconnect();
       const edited = makeMessage('active', 'undrawn Worker edit');
       const pending = makeMessage('pending', 'already queued');
-      const short = duration === 'short' || duration === 'then ages';
+      const short =
+        duration === 'short' || duration === 'then ages' || duration.endsWith(' restart');
       const overlap = duration === 'user overlap';
       const resume = () => {
         now = short ? 3500 : 10_000;
@@ -2908,12 +2916,32 @@ describe('CanvasRenderer', () => {
           expect(recoveredMainThreadMessages(renderer)).toEqual(
             survives ? [pending, edited] : [pending]
           );
+          if (duration.endsWith(' restart')) {
+            // No render frame retired the placement between the retry and this handoff.
+            const expires = duration === 'expiry restart';
+            now = expectedStart + 4000 - (expires ? 0 : 1);
+            const transferred = await renderer.takePendingForRestart();
+            expect(transferred.map(({ message }) => message.id)).toEqual(
+              expires ? [pending.id] : [pending.id, edited.id]
+            );
+          }
         } else {
           const transferred = await (retiring ?? renderer.takePendingForRestart());
           expect(transferred).toEqual(
             survives
               ? [
-                  { message: edited, trackDrops: false, presentationAccounting: 'reported' },
+                  {
+                    message: edited,
+                    trackDrops: false,
+                    presentationAccounting: 'reported',
+                    activeMotion: expect.objectContaining({
+                      wasPresented: true,
+                      hasUndrawnPayload: true,
+                      isPaused: false,
+                      startEpochMs: epoch + 500,
+                      durationMs: 4000,
+                    }),
+                  },
                   { message: pending, trackDrops: true },
                 ]
               : [{ message: pending, trackDrops: true }]

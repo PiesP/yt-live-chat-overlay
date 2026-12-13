@@ -1349,8 +1349,11 @@ export class CanvasRenderer implements RuntimeRenderer {
 
     const active = new Set(this.activeMessages.map(({ message }) => message));
     const queued = this.drainPendingQueue().filter(({ message }) => !active.has(message));
+    // The last animation frame may predate expiry, including after a canvas retry.
+    const handoffTime = this.pausedAt ?? performance.now();
     for (const entry of this.activeMessages) {
       if (entry.wasPresented && !entry.hasUndrawnPayload) continue;
+      if (handoffTime - entry.startTime - entry.pausedDuration >= entry.duration) continue;
       const presentationAccounting = entry.wasPresented
         ? 'reported'
         : entry.presentationAccountingUnknown
@@ -1375,13 +1378,7 @@ export class CanvasRenderer implements RuntimeRenderer {
       recovered,
       [...queued, ...buffered, ...this.drainFallbackIngress()],
       now
-    )
-      .filter(({ activeMotion }) => !activeMotion?.wasPresented || activeMotion.hasUndrawnPayload)
-      .map(({ message, trackDrops, presentationAccounting }) => ({
-        message,
-        trackDrops,
-        ...(presentationAccounting && { presentationAccounting }),
-      }));
+    ).filter(({ activeMotion }) => !activeMotion?.wasPresented || activeMotion.hasUndrawnPayload);
   }
 
   /** Clear all active messages (used by overlay refresh). */
