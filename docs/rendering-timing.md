@@ -66,7 +66,9 @@ When the main renderer yields during resume, it commits completed placements
 before handing control back to the browser. If any animation pause is active
 when the renderer regains control, the unattempted messages stay queued.
 A pause that ends during the yield allows the same scan to continue if its
-queue and renderer are still current.
+queue and renderer are still current. When visibility and video playback
+return, the renderer releases the system pause in the Worker and restarts
+image cleanup even if the user keeps comments paused.
 
 
 Canvas and OffscreenCanvas Worker rendering use the shared motion planner in

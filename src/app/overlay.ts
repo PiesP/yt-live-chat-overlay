@@ -286,7 +286,7 @@ export class Overlay {
     this.liveRegion.style.cssText = SCREEN_READER_CSS;
     this.container.appendChild(this.liveRegion);
 
-    // Attach keyboard handler for Space-key pause toggle
+    // Ctrl+Space toggles the overlay while Space remains available to the player.
     this.attachKeyboardHandler();
 
     log.info('app.overlay.created');

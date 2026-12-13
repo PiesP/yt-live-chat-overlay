@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- **Pause during resume** — Keep queued comments pending when the main renderer pauses again while processing a backlog. Placement resumes after the last pause ends.
+- **Pause during resume** — Keep queued comments pending when the main renderer pauses again while processing a backlog. If the video resumes while comments are still paused, restart image cleanup and let the Worker draw again once you resume comments.
 
 ## [0.47.0] - 2026-11-11
 

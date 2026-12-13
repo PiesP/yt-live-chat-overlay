@@ -3245,7 +3245,6 @@ export class CanvasRenderer implements RuntimeRenderer {
     return this.settings.fontSize;
   }
 
-  /** Set user-initiated pause state (Space key toggle). */
   private updateSharedSettings(
     settings: OverlaySettings,
     options: { resetState?: boolean } = {}
@@ -3446,7 +3445,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     if (!this.pauseState.beginVisibilityPause()) return;
     this.burstDetector.pause();
     this.pauseEffects();
-    log.debug('renderer.paused', { reason: 'user' });
+    log.debug('renderer.paused', { reason: this.isVideoPaused ? 'video' : 'visibility' });
   }
 
   resume(): void {
@@ -3455,7 +3454,10 @@ export class CanvasRenderer implements RuntimeRenderer {
     if (intervals.length > 0) this.burstDetector.resumeWithSamples(intervals);
     else this.burstDetector.resume();
     this.pauseState.endVisibilityPause();
-    if (this.isVideoPaused) return;
+    if (!this.isVideoPaused) this.resumeAfterSystemPause();
+  }
+
+  private resumeAfterSystemPause(): void {
     if (this.isUserPaused) {
       this.systemResumeWhileUserPausedEffects();
       return;
@@ -3474,11 +3476,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     if (this.retiringForRestart || !this.pauseState.endVideoPause()) return;
     if (document.visibilityState === 'visible') {
       if (this.isPaused) this.resume();
-      else if (!this.isUserPaused) {
-        this.finishPauseAccounting();
-        this.resumeEffects();
-        log.debug('renderer.resumed');
-      }
+      else this.resumeAfterSystemPause();
     }
     const buffered = this.pauseState.takeVideoBuffer();
     if (buffered.length > 0) this.flushVideoMessages(buffered);

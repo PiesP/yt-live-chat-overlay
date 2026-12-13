@@ -1205,7 +1205,7 @@ export class RenderWorkerManager {
     sendSetPausedToWorker({ worker: this.worker }, paused);
   }
 
-  /** Inform the render worker of a user-initiated pause (Space key). */
+  /** Inform the render worker of a user-initiated pause from settings or Ctrl+Space. */
   setUserPaused(paused: boolean): void {
     this.worker?.postMessage({ type: 'setUserPaused', paused });
   }

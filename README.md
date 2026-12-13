@@ -11,12 +11,12 @@ Chrome and temporary Firefox extension builds.
 - Right-to-left, left-to-right, top-fixed, and bottom-fixed comment modes
 - Text, emoji, Super Chat, sticker, membership, and author badge rendering
 - Backlog injection for recent or replayed messages
-- Pause and resume comments independently of video playback
 - Speed, font, opacity, outline, safe-zone, lane, and depth controls
 - Six interface languages with automatic or manual selection
 - Optional in-browser chat translation when the browser provides the Translator API
 - Settings import, export, and cross-tab synchronization
 - Main-thread Canvas2D rendering with an OffscreenCanvas worker when available
+  ([pause and resume behavior](docs/rendering-timing.md#motion-and-geometry))
 
 ## Install
 

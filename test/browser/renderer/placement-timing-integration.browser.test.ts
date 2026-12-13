@@ -128,6 +128,7 @@ function makeLiveMessage(id: string): ChatMessage {
 }
 
 interface Harness {
+  readonly overlay: Overlay;
   readonly source: ReplayChatSource;
   readonly renderer: CanvasRenderer;
   readonly mainContext: TestContext;
@@ -238,6 +239,7 @@ function createHarness(
     getPlaybackSnapshot(): { offsetMs: number; paused: boolean };
   };
   const harness: Harness = {
+    overlay,
     source,
     renderer,
     mainContext,
@@ -333,6 +335,45 @@ describe('Placement through source, runtime and renderer', () => {
     document.body.replaceChildren();
     CoupledWorker.last = null;
   });
+
+  it.each(['main', 'worker'] as const)(
+    'resumes %s after visibility returns before video and user release their pauses',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock);
+      harness.insert('frozen', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      harness.frame(10_100);
+      expect(harness.active().map((entry) => entry.id)).toEqual(['frozen']);
+      const drawn = harness.worker
+        ? (harness.worker.backend as unknown as { ctx: TestContext }).ctx
+        : harness.mainContext;
+      const draws = () => drawn.fillText.mock.calls.length + drawn.drawImage.mock.calls.length;
+      const initial = draws();
+      expect(initial).toBeGreaterThan(0);
+      const { imageFetchManager } = harness.renderer as unknown as {
+        imageFetchManager: { emojiCleanupIntervalId: number | null };
+      };
+      harness.renderer.pauseForVideo();
+      harness.renderer.resume();
+      expect(harness.renderer.isPaused).toBe(false);
+      expect(harness.renderer.isVideoPaused).toBe(true);
+      expect(imageFetchManager.emojiCleanupIntervalId).toBeNull();
+
+      clock.now = 10_200;
+      harness.overlay.toggleUserPause();
+      harness.renderer.resumeForVideo();
+      expect.soft(imageFetchManager.emojiCleanupIntervalId).not.toBeNull();
+      harness.frame(20_000);
+      expect(draws()).toBe(initial);
+
+      harness.overlay.toggleUserPause();
+      harness.frame(20_016);
+      expect(draws()).toBeGreaterThan(initial);
+      expect(harness.active().map((entry) => entry.id)).toEqual(['frozen']);
+    }
+  );
 
   it.each(['main', 'worker'] as const)(
     'keeps future replay offsets out of %s drawing across pause and frame hitches',
