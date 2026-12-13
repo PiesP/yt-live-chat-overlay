@@ -66,10 +66,13 @@ Development and release checks should use a currently supported Firefox release.
 
 `pnpm test:e2e` builds both extension packages and runs installed-extension tests
 in Chromium and Firefox. The Firefox fixture uses the Firefox binary pinned by
-Playwright and its native WebDriver BiDi endpoint to install the temporary add-on.
+Playwright and connects Puppeteer to its native WebDriver BiDi endpoint. The
+fixture keeps the temporary add-on's ID for removal when the session ends.
 It checks content-script injection, settings storage across reload, API chat
-rendering, Worker failure recovery, and SPA cleanup on a deterministic YouTube
-fixture. A separate Firefox userscript smoke test covers the userscript path.
+rendering and SPA cleanup on a deterministic YouTube fixture. After reload it
+accepts either Worker startup or a handled Worker load failure. A successful
+Worker start leaves the fallback path untested in that run. A separate Firefox
+userscript smoke test covers the userscript path.
 The Windows Firefox installed-extension check also admits a public YouTube ad
 before its content and rendering checks: it may use one native pointer action on
 a visible, hit-tested Skip button for the expected watch video, then waits for
