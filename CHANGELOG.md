@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Replay** — Restore chat messages when seeking to the exact time of the last message fetched through sequential replay pages.
+
 ## [0.47.0] - 2026-11-11
 
 ### Fixed
