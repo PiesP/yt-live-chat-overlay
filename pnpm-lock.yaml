@@ -21,7 +21,7 @@ catalogs:
 
 overrides:
   puppeteer-core@26.1.0>chromium-bidi: '-'
-  postcss-url@10.1.4>minimatch: 11.0.10
+  postcss-url@10.1.4>minimatch: 11.0.13
   vite@*: npm:@voidzero-dev/vite-plus-core@8.4.2000
   vitest@*: 5.1.2
 
@@ -1132,8 +1132,8 @@ packages:
     engines: {node: '>=4.0.0'}
     hasBin: true
 
-  minimatch@11.0.10:
-    resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
+  minimatch@11.0.13:
+    resolution: {integrity: sha512-TWcAlkmh2ownNpGJH476QHAIPg4OOf/tp1RsGS6xsvdc9xmrhRvImOZamqTrcW6z22e/DAuMnGwGPS0loIE88w==}
     engines: {node: 20 || >=22}
 
   modern-tar@0.8.7:
@@ -2151,7 +2151,7 @@ snapshots:
 
   mime@2.5.2: {}
 
-  minimatch@11.0.10:
+  minimatch@11.0.13:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.0
       brace-expansion: 5.1.4
@@ -2244,7 +2244,7 @@ snapshots:
     dependencies:
       make-dir: 3.1.0
       mime: 2.5.2
-      minimatch: 11.0.10
+      minimatch: 11.0.13
       postcss: 8.5.35
       xxhashjs: 0.2.2
 
