@@ -1241,6 +1241,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         !entry.activeMotion && {
           activeMotion: {
             ...motion,
+            replacedAfterSnapshot: true,
             ...(accounting === 'reported' && { wasPresented: true, hasUndrawnPayload: true }),
           },
         }),
@@ -1405,7 +1406,12 @@ export class CanvasRenderer implements RuntimeRenderer {
       recovered,
       [...queued, ...buffered, ...this.drainFallbackIngress()],
       now
-    ).filter(({ activeMotion }) => !activeMotion?.wasPresented || activeMotion.hasUndrawnPayload);
+    ).flatMap<RendererPendingMessage>((entry) => {
+      const { activeMotion, ...pending } = entry;
+      if (activeMotion?.wasPresented && !activeMotion.hasUndrawnPayload) return [];
+      // The old plan was only valid for checking expiry in this renderer.
+      return activeMotion?.replacedAfterSnapshot ? pending : entry;
+    });
   }
 
   /** Clear all active messages (used by overlay refresh). */
@@ -2990,10 +2996,9 @@ export class CanvasRenderer implements RuntimeRenderer {
     );
     const translationGeneration = this.translationConfigurationGeneration;
     // Reflow from the old motion plan using the current edit's actual dimensions.
-    const geometry =
-      entry.message.actionType === 'replace'
-        ? this.estimateTranslatedDimensions(entry.message, null)
-        : saved;
+    const geometry = saved.replacedAfterSnapshot
+      ? this.estimateTranslatedDimensions(entry.message, null)
+      : saved;
     this.messageActivator.activate(
       entry.message,
       startTime,

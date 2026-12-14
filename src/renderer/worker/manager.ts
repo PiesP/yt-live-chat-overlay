@@ -69,6 +69,8 @@ export interface WorkerRecoveryMessage {
 export interface WorkerRecoveryMotion
   extends WorkerActiveMotion, Omit<WorkerMotionSnapshot, 'activeMotions'> {
   epoch: number;
+  /** Local edits can reuse the deadline but were never laid out by the Worker. */
+  replacedAfterSnapshot?: true;
 }
 
 interface RetainedWorkerMessage extends WorkerRecoveryMessage {

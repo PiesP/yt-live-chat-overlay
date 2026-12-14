@@ -294,7 +294,9 @@ cannot be recovered from IDs alone. A same-ID edit received during the snapshot
 wait or a failed canvas replacement supersedes the payload. Main measures
 the new payload and reflows it from the validated motion plan, keeping its
 original expiry and first-presentation credit. The edit remains undrawn
-until it paints. Expired validated active messages are not reactivated.
+until it paints. On a session restart the old plan still governs expiry,
+but its dimensions do not transfer to a payload the Worker never measured.
+Expired validated active messages are not reactivated.
 
 Replay prefetch is independent of display eligibility. `ReplayBuffer.flushUpTo`
 emits reached video offsets only, accepts the existing bounded late tolerance,

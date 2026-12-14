@@ -2837,14 +2837,16 @@ describe('CanvasRenderer', () => {
     { destination: 'restart', release: 'after failure', duration: 'then ages', survives: false },
     { destination: 'restart', release: 'during restart', duration: 'long', survives: false },
     ...['snapshot', 'failed canvas'].flatMap((edit) =>
-      [4499, 4500].map((retryAt) => ({
-        destination: 'retry',
-        release: 'after failure',
-        duration: `edit during ${edit} at ${retryAt}`,
-        edit,
-        retryAt,
-        survives: retryAt < 4500,
-      }))
+      ['retry', 'restart'].flatMap((destination) =>
+        [4499, 4500].map((retryAt) => ({
+          destination,
+          release: 'after failure',
+          duration: `edit during ${edit} at ${retryAt}`,
+          edit,
+          retryAt,
+          survives: retryAt < 4500,
+        }))
+      )
     ),
   ])(
     'preserves Replay expiry across a canvas recovery $destination ($release, $duration)',
@@ -2976,12 +2978,14 @@ describe('CanvasRenderer', () => {
                     message: edited,
                     trackDrops: false,
                     presentationAccounting: 'reported',
-                    activeMotion: expect.objectContaining({
-                      wasPresented: true,
-                      hasUndrawnPayload: true,
-                      isPaused: false,
-                      startEpochMs: epoch + 500,
-                      durationMs: 4000,
+                    ...(!edit && {
+                      activeMotion: expect.objectContaining({
+                        wasPresented: true,
+                        hasUndrawnPayload: true,
+                        isPaused: false,
+                        startEpochMs: epoch + 500,
+                        durationMs: 4000,
+                      }),
                     }),
                   },
                   { message: pending, trackDrops: true },
