@@ -115,11 +115,12 @@ import {
   type PauseInterval,
   RenderPauseState,
 } from '@renderer/render-pause-state';
-import type {
-  ConnectionStatus,
-  RendererPendingAccounting,
-  RendererPendingMessage,
-  RuntimeRenderer,
+import {
+  type ConnectionStatus,
+  mergePresentationAccounting,
+  type RendererPendingAccounting,
+  type RendererPendingMessage,
+  type RuntimeRenderer,
 } from '@renderer/renderer-contracts';
 import {
   computeAgeFadeRate,
@@ -1037,8 +1038,10 @@ export class CanvasRenderer implements RuntimeRenderer {
 
     const pending = this.pendingQueue.toArray().find((entry) => entry.id === id);
     if (pending) {
-      const presentationAccounting =
-        this.recoveredPresentationAccounting.get(pending) ?? previousPresentation;
+      const presentationAccounting = mergePresentationAccounting(
+        this.recoveredPresentationAccounting.get(pending),
+        previousPresentation
+      );
       this.recoveredPresentationAccounting.delete(pending);
       this.pendingQueue.removeAll([pending]);
       this.dimensionCache.delete(id);
@@ -1065,7 +1068,13 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.activeBidiPlans.delete(id);
     active.message = message;
     active.renderMessage = message;
-    if (active.wasPresented) active.hasUndrawnPayload = true;
+    if (previousPresentation === 'reported') active.wasPresented = true;
+    if (active.wasPresented) {
+      active.hasUndrawnPayload = true;
+      delete active.presentationAccountingUnknown;
+    } else if (previousPresentation === 'unknown') {
+      active.presentationAccountingUnknown = true;
+    }
     active.ghostText = getDisplayText(message.content);
     active.translatedText = null;
     delete active.translatedRenderMessage;
@@ -1215,6 +1224,29 @@ export class CanvasRenderer implements RuntimeRenderer {
     }
   }
 
+  /** A later edit changes the payload without restarting a validated placement. */
+  private static inheritPlacement(
+    entry: WorkerRecoveryMessage,
+    previous: WorkerRecoveryMessage
+  ): WorkerRecoveryMessage {
+    const motion = previous.activeMotion;
+    const accounting = mergePresentationAccounting(
+      motion?.wasPresented ? 'reported' : previous.presentationAccounting,
+      entry.presentationAccounting
+    );
+    return {
+      ...entry,
+      ...(accounting && { presentationAccounting: accounting }),
+      ...(motion &&
+        !entry.activeMotion && {
+          activeMotion: {
+            ...motion,
+            ...(accounting === 'reported' && { wasPresented: true, hasUndrawnPayload: true }),
+          },
+        }),
+    };
+  }
+
   /** Retain ingress during asynchronous Worker recovery without exceeding queue policy. */
   private enqueueFallbackIngress(
     message: ChatMessage,
@@ -1223,7 +1255,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     activeMotion?: WorkerRecoveryMotion
   ): void {
     const priority = CanvasRenderer.getMessagePriority(message);
-    const entry: WorkerRecoveryMessage = {
+    let entry: WorkerRecoveryMessage = {
       message,
       trackDrops,
       ...(presentationAccounting ? { presentationAccounting } : {}),
@@ -1234,9 +1266,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         .toArray()
         .find((entry) => entry.message.id === message.id);
       if (existing) {
-        if (!entry.presentationAccounting && existing.presentationAccounting) {
-          entry.presentationAccounting = existing.presentationAccounting;
-        }
+        entry = CanvasRenderer.inheritPlacement(entry, existing);
         this.fallbackIngressQueue.removeAll([existing]);
       }
       if (this.fallbackIngressQueue.size >= this.settings.queueMaxSize) {
@@ -1281,12 +1311,9 @@ export class CanvasRenderer implements RuntimeRenderer {
       const existingIndex = id ? indexById.get(id) : undefined;
       if (existingIndex !== undefined) {
         const previous = merged[existingIndex];
-        const inheritedAccounting =
-          previous?.presentationAccounting ??
-          (previous?.activeMotion?.wasPresented ? 'reported' : undefined);
         merged[existingIndex] =
-          entry.message.actionType === 'replace' && inheritedAccounting
-            ? { ...entry, presentationAccounting: inheritedAccounting }
+          previous && entry.message.actionType === 'replace'
+            ? CanvasRenderer.inheritPlacement(entry, previous)
             : entry;
       } else {
         if (id) indexById.set(id, merged.length);
@@ -2962,11 +2989,16 @@ export class CanvasRenderer implements RuntimeRenderer {
       saved.exitPaddingPx
     );
     const translationGeneration = this.translationConfigurationGeneration;
+    // Reflow from the old motion plan using the current edit's actual dimensions.
+    const geometry =
+      entry.message.actionType === 'replace'
+        ? this.estimateTranslatedDimensions(entry.message, null)
+        : saved;
     this.messageActivator.activate(
       entry.message,
       startTime,
-      saved.width,
-      saved.height,
+      geometry.width,
+      geometry.height,
       saved.y,
       {
         onActivated: (message) => {

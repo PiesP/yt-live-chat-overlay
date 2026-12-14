@@ -290,8 +290,11 @@ with their presentation credit for fresh placement.
 Even without a usable viewport, Main restores active motion and checks expiry.
 Lane reflow waits for valid dimensions. Missing, malformed, timed-out, or
 stale motion data uses the bounded retained-message requeue policy; continuity
-cannot be recovered from IDs alone. New replacement ingress supersedes the
-older snapshot entry. Expired validated active messages are not reactivated.
+cannot be recovered from IDs alone. A same-ID edit received during the snapshot
+wait or a failed canvas replacement supersedes the payload. Main measures
+the new payload and reflows it from the validated motion plan, keeping its
+original expiry and first-presentation credit. The edit remains undrawn
+until it paints. Expired validated active messages are not reactivated.
 
 Replay prefetch is independent of display eligibility. `ReplayBuffer.flushUpTo`
 emits reached video offsets only, accepts the existing bounded late tolerance,

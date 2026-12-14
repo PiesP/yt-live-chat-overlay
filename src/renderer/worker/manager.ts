@@ -15,7 +15,10 @@
 import type { AccessibleChatMessage, ChatMessage, OverlaySettings } from '@app-types';
 import type { Overlay } from '@app/overlay';
 import { createWorkerUrl, workerSupported } from '@platform/worker-factory';
-import type { PresentationAccounting } from '@renderer/renderer-contracts';
+import {
+  mergePresentationAccounting,
+  type PresentationAccounting,
+} from '@renderer/renderer-contracts';
 import { createLogger } from '@util/logging';
 import type { ObservabilityReporter } from '@util/observability';
 
@@ -748,10 +751,10 @@ export class RenderWorkerManager {
     const retainedPresentation = isKnownReplacement
       ? (deferredForId?.presentationAccounting ?? this.sentMessages.get(id)?.presentationAccounting)
       : undefined;
-    const presentationAccounting =
-      retainedPresentation === 'reported'
-        ? 'reported'
-        : (previousPresentation ?? retainedPresentation);
+    const presentationAccounting = mergePresentationAccounting(
+      retainedPresentation,
+      previousPresentation
+    );
 
     // A replacement still in the current local batch consumes the same queue
     // slot. Keep only its latest value before doing another cross-thread send.

@@ -133,6 +133,7 @@ import {
 import { accessiblePresentationText, isPresentableFrame } from '@renderer/presentation';
 import { resolveRequiredRenderAssets } from '@renderer/render-assets';
 import { measurePause, messagePauseAdjustment } from '@renderer/render-pause-state';
+import { mergePresentationAccounting } from '@renderer/renderer-contracts';
 import {
   computeAgeFadeRate,
   computeInvFadeDuration,
@@ -1357,10 +1358,10 @@ export class WorkerRenderer {
     if (!('laneArrayIndices' in existing)) {
       const pendingIndex = this.pendingQueue.indexOf(existing);
       if (pendingIndex < 0) return false;
-      const accounting =
-        existing.presentationAccounting === 'reported'
-          ? 'reported'
-          : (msg.presentationAccounting ?? existing.presentationAccounting);
+      const accounting = mergePresentationAccounting(
+        existing.presentationAccounting,
+        msg.presentationAccounting
+      );
       const replacement = accounting ? { ...msg, presentationAccounting: accounting } : msg;
       this.pendingQueue[pendingIndex] = replacement;
       this.messageById.set(msg.id, replacement);

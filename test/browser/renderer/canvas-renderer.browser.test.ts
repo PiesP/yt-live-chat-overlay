@@ -1284,6 +1284,20 @@ describe('CanvasRenderer', () => {
     expect(active.ghostText).toBe('updated active content');
     expect(active.translatedText).toBeNull();
     expect(active.width).toBeGreaterThan(24);
+
+    const edit = {
+      ...makeMessage('replace-active', 'restored edit'),
+      actionType: 'replace' as const,
+    };
+    renderer.requeueAdmittedMessage(edit, { trackDrops: false, presentationAccounting: 'unknown' });
+    expect(active.presentationAccountingUnknown).toBe(true);
+    renderer.requeueAdmittedMessage(edit, {
+      trackDrops: false,
+      presentationAccounting: 'reported',
+    });
+    expect(active.wasPresented).toBe(true);
+    expect(active.hasUndrawnPayload).toBe(true);
+    expect(active.presentationAccountingUnknown).toBeUndefined();
     renderer.destroy();
   });
 
@@ -2822,9 +2836,21 @@ describe('CanvasRenderer', () => {
     { destination: 'restart', release: 'after failure', duration: 'short', survives: true },
     { destination: 'restart', release: 'after failure', duration: 'then ages', survives: false },
     { destination: 'restart', release: 'during restart', duration: 'long', survives: false },
+    ...['snapshot', 'failed canvas'].flatMap((edit) =>
+      [4499, 4500].map((retryAt) => ({
+        destination: 'retry',
+        release: 'after failure',
+        duration: `edit during ${edit} at ${retryAt}`,
+        edit,
+        retryAt,
+        survives: retryAt < 4500,
+      }))
+    ),
   ])(
     'preserves Replay expiry across a canvas recovery $destination ($release, $duration)',
-    async ({ destination, release, duration, survives }) => {
+    async (scenario) => {
+      const { destination, release, duration, survives } = scenario;
+      const edit = 'edit' in scenario ? scenario.edit : undefined;
       let now = 3000;
       const epoch = performance.timeOrigin;
       vi.spyOn(performance, 'now').mockImplementation(() => now);
@@ -2847,10 +2873,16 @@ describe('CanvasRenderer', () => {
         .mockReturnValueOnce(promise);
       // Drive the visibility pause explicitly for the mocked clock.
       state.offscreenObserver.disconnect();
-      const edited = makeMessage('active', 'undrawn Worker edit');
+      const original = makeMessage('active', 'undrawn Worker edit');
+      const edited = edit
+        ? {
+            ...makeMessage('active', 'A much longer replacement during fallback'),
+            actionType: 'replace' as const,
+          }
+        : original;
       const pending = makeMessage('pending', 'already queued');
       const short =
-        duration === 'short' || duration === 'then ages' || duration.endsWith(' restart');
+        !!edit || duration === 'short' || duration === 'then ages' || duration.endsWith(' restart');
       const overlap = duration === 'user overlap';
       const resume = () => {
         now = short ? 3500 : 10_000;
@@ -2866,9 +2898,10 @@ describe('CanvasRenderer', () => {
         renderer.fallbackToMainThread('test-canvas-unavailable');
         if (release !== 'after failure') resume();
         const retiring = release === 'during restart' ? renderer.takePendingForRestart() : null;
+        if (edit === 'snapshot') renderer.addMessage(edited);
         resolve([
           {
-            message: edited,
+            message: original,
             trackDrops: false,
             presentationAccounting: 'reported',
             activeMotion: {
@@ -2885,7 +2918,7 @@ describe('CanvasRenderer', () => {
               fadeStartEpochMs: epoch + 100,
               speedTier: 1,
               wasPresented: true,
-              hasUndrawnPayload: true,
+              hasUndrawnPayload: !edit,
               epoch: 0,
               capturedAtEpochMs: epoch + capturedAt,
               effectiveNowEpochMs: epoch + 3000,
@@ -2899,6 +2932,8 @@ describe('CanvasRenderer', () => {
         await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
         expect(state.fallbackRecoveryFailed).toBe(!retiring);
         if (release === 'after failure') resume();
+        if (edit === 'failed canvas') renderer.addMessage(edited);
+        if ('retryAt' in scenario) now = scenario.retryAt;
         if (duration === 'then ages') now += 1100;
 
         if (destination === 'retry') {
@@ -2916,6 +2951,13 @@ describe('CanvasRenderer', () => {
           expect(recoveredMainThreadMessages(renderer)).toEqual(
             survives ? [pending, edited] : [pending]
           );
+          if (edit && survives) {
+            expect(state.activeMessages[0]).toMatchObject({
+              wasPresented: true,
+              hasUndrawnPayload: true,
+            });
+            expect(state.activeMessages[0]?.width).toBeGreaterThan(100);
+          }
           if (duration.endsWith(' restart')) {
             // No render frame retired the placement between the retry and this handoff.
             const expires = duration === 'expiry restart';
@@ -3607,6 +3649,48 @@ describe('CanvasRenderer', () => {
     expect(internals.placeQueuedMessage.mock.calls[3]?.[0].id).toBe('paid-2');
     renderer.destroy();
   });
+
+  it.each(['pending', 'fallback', 'snapshot'])(
+    'keeps confirmed presentation credit across %s replacements',
+    async (stage) => {
+      const renderer = new CanvasRenderer(overlay, makeSettings());
+      const state = renderer as unknown as {
+        fallbackInProgress: boolean;
+        workerManager: RenderWorkerManager;
+        replaceCanvas(): boolean;
+        startRenderLoop(): void;
+      };
+      vi.spyOn(state, 'startRenderLoop').mockImplementation(() => undefined);
+      vi.spyOn(state, 'replaceCanvas').mockReturnValue(true);
+      const snapshot: WorkerRecoveryMessage[] = [];
+      vi.spyOn(state.workerManager, 'snapshotMessages').mockResolvedValue(snapshot);
+      try {
+        if (stage !== 'pending') renderer.fallbackToMainThread('presentation-credit');
+        for (const first of ['reported', 'unknown'] as const) {
+          const original = makeMessage(first, 'original');
+          const prior = { trackDrops: false, presentationAccounting: first };
+          if (stage === 'snapshot') snapshot.push({ message: original, ...prior });
+          else renderer.requeueAdmittedMessage(original, prior);
+          renderer.requeueAdmittedMessage(
+            { ...makeMessage(first, 'edited'), actionType: 'replace' },
+            {
+              trackDrops: false,
+              presentationAccounting: first === 'reported' ? 'unknown' : 'reported',
+            }
+          );
+        }
+        await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+        const entries = renderer.drainPendingQueue();
+        expect(entries).toHaveLength(2);
+        for (const entry of entries) {
+          expect(entry.message.text).toBe('edited');
+          expect(entry.presentationAccounting).toBe('reported');
+        }
+      } finally {
+        renderer.destroy();
+      }
+    }
+  );
 
   it('keeps FIFO ordinary ingress and coalesces same-id replacement during Worker fallback', () => {
     const renderer = new CanvasRenderer(overlay, makeSettings({ queueMaxSize: 2 }));
