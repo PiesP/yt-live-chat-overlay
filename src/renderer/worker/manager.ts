@@ -14,6 +14,7 @@
 
 import type { AccessibleChatMessage, ChatMessage, OverlaySettings } from '@app-types';
 import type { Overlay } from '@app/overlay';
+import { getErrorMessage } from '@piesp/browser-core/error';
 import { createWorkerUrl, workerSupported } from '@platform/worker-factory';
 import type { PresentationAccounting } from '@renderer/renderer-contracts';
 import { createLogger } from '@util/logging';
@@ -78,12 +79,15 @@ interface RetainedWorkerMessage extends WorkerRecoveryMessage {
   locallyDeferred?: boolean;
   batchIndex?: number;
   admitted?: boolean;
+  /** Keep the older accepted input recoverable until this edit posts. */
+  supersedes?: DeferredWorkerMessage;
+  /** Latest translation text posted for this payload, used to remeasure on resize. */
+  translatedText?: string;
 }
 
 interface DeferredWorkerMessage extends WorkerRecoveryMessage {
   id: string;
   priority: number;
-  knownReplacement: boolean;
   epoch: number;
 }
 
@@ -242,13 +246,11 @@ export class RenderWorkerManager {
   private lastWorkerActiveMessageIds = new Set<string>();
   private lastWorkerPendingMessageIds = new Set<string>();
   private readonly deps: WorkerManagerDeps;
-  /** Original message and accounting state retained while the Worker owns rendering. */
+  /** Latest retained payload and accounting state, including locally staged messages. */
   private readonly sentMessages = new Map<string, RetainedWorkerMessage>();
-  /** Latest accepted translation text for resize-sensitive geometry estimation. */
-  private readonly translatedMessages = new Map<string, string>();
   private nextBatchSequence = 0;
   private pendingBatchSequence = 0;
-  /** State to restore if the currently pending batch cannot be posted. */
+  /** Posted owners shadowed by the pending batch, or null for an unposted ID. */
   private readonly pendingBatchPreviousStates = new Map<string, RetainedWorkerMessage | null>();
   private snapshotSequence = 0;
   private readonly unacknowledgedBatches = new Map<
@@ -337,9 +339,14 @@ export class RenderWorkerManager {
     return this._laneUtilization;
   }
 
-  /** Checks the latest object registered on Main, even before the Worker replies. */
+  /** Whether this is the current posted payload, pending or accepted by the Worker. */
   isCurrentMessage(id: string, message: ChatMessage): boolean {
-    return this.sentMessages.get(id)?.message === message;
+    return this.getPostedMessage(id)?.message === message;
+  }
+
+  private getPostedMessage(id: string): RetainedWorkerMessage | null | undefined {
+    const previous = this.pendingBatchPreviousStates.get(id);
+    return previous === undefined ? this.sentMessages.get(id) : previous;
   }
 
   /**
@@ -712,25 +719,25 @@ export class RenderWorkerManager {
     queueMicrotask(() => {
       this.resizeRemeasureScheduled = false;
       if (!this.active || this.worker !== worker) return;
-      const retained = [...this.sentMessages.entries()].filter(
-        ([, entry]) => entry.epoch === this.currentEpoch
-      );
-      const geometries: WorkerMessageGeometry[] = retained.map(([id, entry]) => {
-        const translatedText = this.translatedMessages.get(id);
+      const geometries: WorkerMessageGeometry[] = [];
+      for (const id of this.sentMessages.keys()) {
+        const entry = this.getPostedMessage(id);
+        if (!entry || entry.epoch !== this.currentEpoch) continue;
+        const { translatedText } = entry;
         const translatedGeometry =
           translatedText !== undefined
             ? this.deps.estimateTranslatedDimensions?.(entry.message, translatedText)
             : undefined;
         const geometry = translatedGeometry ?? this.deps.estimateDimensions(entry.message);
-        return {
+        geometries.push({
           id,
           width: geometry.width,
           height: geometry.height,
           ...(translatedGeometry !== undefined
             ? { translationHeight: translatedGeometry.translationHeight }
             : {}),
-        };
-      });
+        });
+      }
       worker.postMessage({ type: 'updateMessageGeometries', geometries });
     });
   }
@@ -749,45 +756,36 @@ export class RenderWorkerManager {
 
     const priority = this.deps.getMessagePriority(message);
     const id = msgId ?? message.id ?? `${message.timestamp}-${Math.random()}`;
-    const deferredForId = this.deferredIngress.find((entry) => entry.id === id);
-    const isKnownReplacement =
-      message.actionType === 'replace' &&
-      (this.sentMessages.has(id) || deferredForId !== undefined);
-
-    const retainedPresentation = isKnownReplacement
-      ? (deferredForId?.presentationAccounting ?? this.sentMessages.get(id)?.presentationAccounting)
-      : undefined;
+    const replacing = message.actionType === 'replace';
+    const retained = replacing ? this.sentMessages.get(id) : undefined;
+    const deferredIndex = replacing
+      ? this.deferredIngress.findIndex((entry) => entry.id === id)
+      : -1;
+    const deferredForId = this.deferredIngress[deferredIndex];
+    const isKnownReplacement = retained !== undefined || deferredForId !== undefined;
     const presentationAccounting =
-      retainedPresentation === 'reported'
+      retained?.presentationAccounting === 'reported' ||
+      deferredForId?.presentationAccounting === 'reported'
         ? 'reported'
-        : (previousPresentation ?? retainedPresentation);
+        : (previousPresentation ??
+          retained?.presentationAccounting ??
+          deferredForId?.presentationAccounting);
 
-    // A replacement still in the current local batch consumes the same queue
-    // slot. Keep only its latest value before doing another cross-thread send.
-    if (isKnownReplacement) {
-      const localIndex = this.pendingBatch.findIndex((entry) => entry.id === id);
-      if (localIndex >= 0) {
-        return this.prepareMessageForBatch(
-          message,
-          id,
-          priority,
-          trackDrops,
-          false,
-          presentationAccounting,
-          localIndex
-        );
-      }
-    }
-
-    const projectedWork = this.getProjectedWorkerWork();
-    if (projectedWork < this.deps.settings.queueMaxSize) {
+    // A staged replacement consumes the same slot. If the queue limit grew,
+    // an older deferred edit must survive a refusal but never overtake this one.
+    const localIndex = isKnownReplacement
+      ? this.pendingBatch.findIndex((entry) => entry.id === id)
+      : -1;
+    if (localIndex >= 0 || this.getProjectedWorkerWork() < this.deps.settings.queueMaxSize) {
       return this.prepareMessageForBatch(
         message,
         id,
         priority,
         trackDrops,
-        false,
-        presentationAccounting
+        localIndex >= 0 && this.pendingBatch[localIndex]?.saturationProbe === true,
+        presentationAccounting,
+        localIndex,
+        deferredForId
       );
     }
 
@@ -796,15 +794,17 @@ export class RenderWorkerManager {
     // ingress. They are serialized only when a receipt proves capacity or the
     // Worker reports that the next priority can displace a queued entry.
     if (isKnownReplacement || priority >= 40 || priority === 0) {
-      const accepted = this.enqueueDeferredIngress({
-        message,
-        id,
-        priority,
-        knownReplacement: isKnownReplacement,
-        trackDrops,
-        ...(presentationAccounting ? { presentationAccounting } : {}),
-        epoch: this.currentEpoch,
-      });
+      const accepted = this.enqueueDeferredIngress(
+        {
+          message,
+          id,
+          priority,
+          trackDrops,
+          ...(presentationAccounting ? { presentationAccounting } : {}),
+          epoch: this.currentEpoch,
+        },
+        deferredIndex
+      );
       this.drainDeferredIngress();
       return accepted;
     }
@@ -820,10 +820,10 @@ export class RenderWorkerManager {
     trackDrops: boolean,
     saturationProbe: boolean,
     presentationAccounting?: PresentationAccounting,
-    replaceIndex = -1
+    replaceIndex = -1,
+    supersedes?: DeferredWorkerMessage
   ): boolean {
     if (!this.active || !this.worker) return false;
-    if (message.actionType === 'replace') this.translatedMessages.delete(id);
 
     if (replaceIndex < 0 && this.pendingBatch.length >= MAX_ADD_MESSAGES_PER_BATCH) {
       this.flushBatch();
@@ -834,12 +834,10 @@ export class RenderWorkerManager {
       this.nextBatchSequence = Math.min(Number.MAX_SAFE_INTEGER, this.nextBatchSequence + 1);
       this.pendingBatchSequence = this.nextBatchSequence;
     }
-    if (!this.pendingBatchPreviousStates.has(id)) {
-      this.pendingBatchPreviousStates.set(id, this.sentMessages.get(id) ?? null);
-    }
     const previous = this.sentMessages.get(id);
-    if (previous && previous.message !== message) {
-      this.deps.onMessageReleased?.(previous.message, id);
+    const posted = this.getPostedMessage(id);
+    if (!this.pendingBatchPreviousStates.has(id)) {
+      this.pendingBatchPreviousStates.set(id, posted ?? null);
     }
     this.sentMessages.set(id, {
       message,
@@ -848,29 +846,10 @@ export class RenderWorkerManager {
       epoch: this.currentEpoch,
       trackDrops,
       ...(presentationAccounting ? { presentationAccounting } : {}),
+      ...(supersedes ? { supersedes } : {}),
     });
 
-    if (replaceIndex >= 0) {
-      const previous = this.pendingBatch[replaceIndex];
-      if (!previous) return false;
-      this.pendingBatch[replaceIndex] = {
-        sourceMessage: message,
-        id,
-        priority,
-        trackDrops,
-        ...(presentationAccounting ? { presentationAccounting } : {}),
-        batchSequence: previous.batchSequence,
-        epoch: previous.epoch,
-        saturationProbe: previous.saturationProbe,
-      };
-      return true;
-    }
-
-    // ── Batch instead of immediate postMessage ──────────────────────
-    // During chat bursts, multiple sendToWorker calls arrive in the same
-    // microtask turn. Batching them into a single postMessage reduces
-    // cross-thread overhead while keeping display latency to one microtask.
-    this.pendingBatch.push({
+    const entry = {
       sourceMessage: message,
       id,
       priority,
@@ -879,9 +858,19 @@ export class RenderWorkerManager {
       batchSequence: this.pendingBatchSequence,
       epoch: this.currentEpoch,
       saturationProbe,
-    });
-    if (this.pendingBatch.length >= MAX_ADD_MESSAGES_PER_BATCH) this.flushBatch();
-    else this.scheduleBatchFlush();
+    };
+    if (replaceIndex >= 0) {
+      this.pendingBatch[replaceIndex] = entry;
+    } else {
+      this.pendingBatch.push(entry);
+      if (this.pendingBatch.length >= MAX_ADD_MESSAGES_PER_BATCH) this.flushBatch();
+      else this.scheduleBatchFlush();
+    }
+
+    // A synchronous release can clear the batch or stage a newer edit.
+    if (previous && previous.message !== posted?.message && previous.message !== message) {
+      this.notifyReleased(previous.message, id);
+    }
     return true;
   }
 
@@ -901,9 +890,14 @@ export class RenderWorkerManager {
     return false;
   }
 
-  private enqueueDeferredIngress(entry: DeferredWorkerMessage): boolean {
-    const existingIndex = this.deferredIngress.findIndex((queued) => queued.id === entry.id);
-    if (entry.knownReplacement && existingIndex >= 0) {
+  // Local edits can coalesce without owning a Worker slot. A posted owner may
+  // also retire while an edit waits for another batch's receipt.
+  private replacesPostedMessage(entry: DeferredWorkerMessage): boolean {
+    return entry.message.actionType === 'replace' && Boolean(this.getPostedMessage(entry.id));
+  }
+
+  private enqueueDeferredIngress(entry: DeferredWorkerMessage, existingIndex: number): boolean {
+    if (existingIndex >= 0) {
       this.deferredIngress[existingIndex] = entry;
       return true;
     }
@@ -917,16 +911,17 @@ export class RenderWorkerManager {
       return true;
     }
 
-    if (entry.priority === 0 && !entry.knownReplacement) {
+    // A deferred predecessor reserves its slot until the staged post succeeds.
+    const canEvict = (candidate: DeferredWorkerMessage): boolean =>
+      !this.replacesPostedMessage(candidate) && !this.isSuperseded(candidate);
+    if (entry.priority === 0 && !this.replacesPostedMessage(entry)) {
       // At equal priority keep the newer source-eligible message. When every deferred
       // entry is paid, reserve one existing slot for ordinary service.
       const ordinaryIndex = this.deferredIngress.findIndex(
-        (candidate) => !candidate.knownReplacement && candidate.priority === 0
+        (candidate) => candidate.priority === 0 && canEvict(candidate)
       );
       const replaceIndex =
-        ordinaryIndex >= 0
-          ? ordinaryIndex
-          : this.deferredIngress.findIndex((candidate) => !candidate.knownReplacement);
+        ordinaryIndex >= 0 ? ordinaryIndex : this.deferredIngress.findIndex(canEvict);
       const replaced = this.deferredIngress[replaceIndex];
       if (replaced) {
         if (replaced.trackDrops) this.deps.observability.onMessageDropped('worker_backpressure');
@@ -937,7 +932,7 @@ export class RenderWorkerManager {
     }
 
     const rank = (candidate: DeferredWorkerMessage): number =>
-      candidate.knownReplacement ? Number.MAX_SAFE_INTEGER : candidate.priority;
+      canEvict(candidate) ? candidate.priority : Number.MAX_SAFE_INTEGER;
     let lowestIndex = 0;
     for (let index = 1; index < this.deferredIngress.length; index++) {
       const candidate = this.deferredIngress[index];
@@ -947,7 +942,9 @@ export class RenderWorkerManager {
     const lowest = this.deferredIngress[lowestIndex];
     const soleOrdinary =
       lowest?.priority === 0 &&
-      this.deferredIngress.filter((candidate) => candidate.priority === 0).length === 1;
+      this.deferredIngress.filter(
+        (candidate) => candidate.priority === 0 && !this.isSuperseded(candidate)
+      ).length === 1;
     if (!lowest || rank(entry) <= rank(lowest) || (soleOrdinary && entry.priority > 0)) {
       if (entry.trackDrops) this.deps.observability.onMessageDropped('worker_backpressure');
       return false;
@@ -958,66 +955,69 @@ export class RenderWorkerManager {
     return true;
   }
 
-  private drainDeferredIngress(): void {
-    if (!this.active || !this.worker || this.deferredIngress.length === 0) return;
-    this.deferredIngress.sort((a, b) => {
-      if (a.knownReplacement !== b.knownReplacement) return a.knownReplacement ? -1 : 1;
-      return b.priority - a.priority;
-    });
+  private isSuperseded(entry: DeferredWorkerMessage): boolean {
+    return this.sentMessages.get(entry.id)?.supersedes === entry;
+  }
 
-    while (this.deferredIngress.length > 0) {
-      const projected = this.getProjectedWorkerWork();
-      const ordinaryIndex = this.deferredIngress.findIndex(
-        (entry) => !entry.knownReplacement && entry.priority === 0
-      );
-      let candidateIndex =
-        ordinaryIndex >= 0 &&
-        this.higherPriorityIngressDispatches >= 2 &&
-        !this.deferredIngress[0]?.knownReplacement
-          ? ordinaryIndex
-          : 0;
-      const candidate = this.deferredIngress[candidateIndex];
-      if (!candidate) return;
-      if (projected < this.deps.settings.queueMaxSize) {
-        this.deferredIngress.splice(candidateIndex, 1);
-        this.prepareMessageForBatch(
-          candidate.message,
-          candidate.id,
-          candidate.priority,
-          candidate.trackDrops,
-          false,
-          candidate.presentationAccounting
-        );
-        this.higherPriorityIngressDispatches =
-          candidate.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
+  private retirePredecessor(owner: RetainedWorkerMessage): void {
+    if (!owner.supersedes) return;
+    const index = this.deferredIngress.indexOf(owner.supersedes);
+    if (index >= 0) this.deferredIngress.splice(index, 1);
+    delete owner.supersedes;
+  }
+
+  /** Pick an eligible row without letting temporary replacement priority reorder the queue. */
+  private nextDeferredIndex(saturated: boolean): number {
+    const minimum = this.minimumWorkerPendingPriority;
+    let best = -1;
+    let bestPriority = -Infinity;
+    let replacing = false;
+    let ordinary = -1;
+    for (let i = 0; i < this.deferredIngress.length; i++) {
+      const entry = this.deferredIngress[i];
+      if (!entry || this.isSuperseded(entry)) continue;
+      const replaces = this.replacesPostedMessage(entry);
+      if (
+        saturated &&
+        !replaces &&
+        minimum !== null &&
+        entry.priority <= minimum &&
+        !(entry.priority === 0 && minimum === 0)
+      )
         continue;
+
+      if (ordinary < 0 && !replaces && entry.priority === 0) ordinary = i;
+      if (replaces !== replacing ? replaces : entry.priority > bestPriority) {
+        best = i;
+        bestPriority = entry.priority;
+        replacing = replaces;
       }
-      if (this.hasSaturationProbeInFlight()) return;
-      const canDisplace = (entry: DeferredWorkerMessage): boolean =>
-        entry.knownReplacement ||
-        this.minimumWorkerPendingPriority === null ||
-        entry.priority > this.minimumWorkerPendingPriority ||
-        (entry.priority === 0 && this.minimumWorkerPendingPriority === 0);
-      if (!canDisplace(candidate)) {
-        // Ordinary gets the next real vacancy, but it must not prevent a paid
-        // entry from displacing lower-priority Worker pending work meanwhile.
-        candidateIndex = this.deferredIngress.findIndex(canDisplace);
-        if (candidateIndex < 0) return;
-      }
-      const dispatch = this.deferredIngress[candidateIndex];
-      if (!dispatch) return;
-      this.deferredIngress.splice(candidateIndex, 1);
+    }
+    return !replacing && ordinary >= 0 && this.higherPriorityIngressDispatches >= 2
+      ? ordinary
+      : best;
+  }
+
+  private drainDeferredIngress(): void {
+    if (!this.active || !this.worker) return;
+    while (this.deferredIngress.length > 0) {
+      const saturated = this.getProjectedWorkerWork() >= this.deps.settings.queueMaxSize;
+      if (saturated && this.hasSaturationProbeInFlight()) return;
+      const index = this.nextDeferredIndex(saturated);
+      if (index < 0) return;
+      const [entry] = this.deferredIngress.splice(index, 1);
+      if (!entry) return;
       this.prepareMessageForBatch(
-        dispatch.message,
-        dispatch.id,
-        dispatch.priority,
-        dispatch.trackDrops,
-        true,
-        dispatch.presentationAccounting
+        entry.message,
+        entry.id,
+        entry.priority,
+        entry.trackDrops,
+        saturated,
+        entry.presentationAccounting
       );
       this.higherPriorityIngressDispatches =
-        dispatch.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
-      return;
+        entry.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
+      if (saturated) return;
     }
   }
 
@@ -1042,84 +1042,99 @@ export class RenderWorkerManager {
     const previousStates = new Map(this.pendingBatchPreviousStates);
     this.pendingBatchPreviousStates.clear();
     this.pendingBatchSequence = 0;
-    if (batch.length === 0) return;
+    const first = batch[0];
+    if (!first) return;
     const worker = this.worker;
     if (!worker) {
-      this.discardPendingBatch(batch, previousStates);
+      this.discardPendingBatch(first.batchSequence, previousStates);
       return;
     }
 
-    const messages = batch.map((entry) => {
-      const dimensions = this.deps.estimateDimensions(entry.sourceMessage);
-      return serializeWorkerMessage({
-        message: entry.sourceMessage,
-        id: entry.id,
-        dimensions,
-        priority: entry.priority,
-        burstSpeedMultiplier: this.computeBurstSpeedMultiplier(),
-        settings: this.deps.settings,
-        trackDrops: entry.trackDrops,
-        ...(entry.presentationAccounting
-          ? { presentationAccounting: entry.presentationAccounting }
-          : {}),
-      });
-    });
-
-    if (messages.length === 0) return;
-
-    const workerMessage: Record<string, unknown> = {
-      type: 'addMessages',
-      messages,
-      batchSequence: batch[0]?.batchSequence,
-      epoch: batch[0]?.epoch,
-    };
-    const sequence = batch[0]?.batchSequence;
-    if (sequence === undefined) return;
-    this.unacknowledgedBatches.set(sequence, {
-      count: messages.length,
-      epoch: batch[0]?.epoch ?? this.currentEpoch,
-      saturationProbe: batch.some((entry) => entry.saturationProbe),
-    });
+    const { batchSequence: sequence, epoch } = first;
     try {
-      worker.postMessage(workerMessage);
-      for (const entry of batch) {
-        this.deps.onMessageDispatched?.(entry.sourceMessage, entry.id);
-      }
+      const messages = batch.map((entry) =>
+        serializeWorkerMessage({
+          message: entry.sourceMessage,
+          id: entry.id,
+          dimensions: this.deps.estimateDimensions(entry.sourceMessage),
+          priority: entry.priority,
+          burstSpeedMultiplier: this.computeBurstSpeedMultiplier(),
+          settings: this.deps.settings,
+          trackDrops: entry.trackDrops,
+          ...(entry.presentationAccounting
+            ? { presentationAccounting: entry.presentationAccounting }
+            : {}),
+        })
+      );
+      this.unacknowledgedBatches.set(sequence, {
+        count: messages.length,
+        epoch,
+        saturationProbe: batch.some((entry) => entry.saturationProbe),
+      });
+      worker.postMessage({ type: 'addMessages', messages, batchSequence: sequence, epoch });
     } catch (error) {
       this.unacknowledgedBatches.delete(sequence);
-      this.discardPendingBatch(batch, previousStates);
-      log.warn('renderer.worker.batch-send-failed', { error: String(error) });
+      this.discardPendingBatch(sequence, previousStates);
+      log.warn('renderer.worker.batch-send-failed', { error: getErrorMessage(error) });
+      return;
+    }
+
+    // Remove superseded inputs before a release can trigger a drain or fallback.
+    if (this.deferredIngress.length > 0) {
+      for (const id of previousStates.keys()) {
+        const owner = this.sentMessages.get(id);
+        if (owner?.batchSequence === sequence) this.retirePredecessor(owner);
+      }
+    }
+
+    // The Worker owns the posted batch. A notification cannot undo the transfer.
+    for (const [id, previous] of previousStates) {
+      if (previous) this.notifyReleased(previous.message, id);
+    }
+    for (const entry of batch) {
+      if (!this.active || this.worker !== worker || this.currentEpoch !== entry.epoch) break;
+      const posted = this.getPostedMessage(entry.id);
+      if (posted?.batchSequence !== sequence || posted.message !== entry.sourceMessage) continue;
+      try {
+        this.deps.onMessageDispatched?.(entry.sourceMessage, entry.id);
+      } catch (error) {
+        log.warn('renderer.worker.dispatch-notification-failed', { error: getErrorMessage(error) });
+      }
     }
   }
 
-  /** Restore retained ownership when a raw batch cannot be posted. */
+  /** Restore every posted owner before any release can reenter the Manager. */
   private discardPendingBatch(
-    batch: Array<{
-      sourceMessage: ChatMessage;
-      id: string;
-      priority: number;
-      trackDrops: boolean;
-      batchSequence: number;
-      epoch: number;
-      saturationProbe: boolean;
-    }>,
+    sequence: number,
     previousStates: ReadonlyMap<string, RetainedWorkerMessage | null>
   ): void {
-    const failedBatchSequence = batch[0]?.batchSequence;
-    if (failedBatchSequence !== undefined) {
-      for (const [id, previous] of previousStates) {
-        const current = this.sentMessages.get(id);
-        if (current?.batchSequence !== failedBatchSequence) continue;
-        if (current && current.message !== previous?.message) {
-          this.deps.onMessageReleased?.(current.message, id);
-        }
-        if (previous && previous.admitted !== false) {
-          this.sentMessages.set(id, previous);
-        } else {
-          this.sentMessages.delete(id);
-        }
-      }
+    const discarded: [string, ChatMessage][] = [];
+    for (const [id, previous] of previousStates) {
+      const current = this.sentMessages.get(id);
+      if (current?.batchSequence !== sequence) continue;
+      if (previous && previous.admitted !== false) this.sentMessages.set(id, previous);
+      else this.sentMessages.delete(id);
+      if (current.message !== previous?.message) discarded.push([id, current.message]);
     }
+    for (const [id, message] of discarded) this.notifyReleased(message, id);
+  }
+
+  private notifyReleased(message: ChatMessage, id: string): void {
+    try {
+      this.deps.onMessageReleased?.(message, id);
+    } catch (error) {
+      log.warn('renderer.worker.release-notification-failed', { error: getErrorMessage(error) });
+    }
+  }
+
+  private cancelPendingBatch(): void {
+    const sequence = this.pendingBatchSequence;
+    const previousStates = new Map(this.pendingBatchPreviousStates);
+    this.pendingBatch.length = 0;
+    this.pendingBatchPreviousStates.clear();
+    this.pendingBatchSequence = 0;
+    this.batchFlushScheduled = false;
+    this.discardPendingBatch(sequence, previousStates);
   }
 
   /** Send a translation result to the render worker. */
@@ -1129,9 +1144,8 @@ export class RenderWorkerManager {
     geometry: { width: number; height: number; translationHeight: number },
     translationGeneration = 0
   ): void {
-    if (!this.worker) return;
-    if (translatedText === null) this.translatedMessages.delete(msgId);
-    else this.translatedMessages.set(msgId, translatedText);
+    const posted = this.getPostedMessage(msgId);
+    if (!this.worker || !posted) return;
     this.worker.postMessage({
       type: 'updateTranslation',
       id: msgId,
@@ -1141,6 +1155,8 @@ export class RenderWorkerManager {
       translationHeight: geometry.translationHeight,
       translationGeneration,
     });
+    if (translatedText === null) delete posted.translatedText;
+    else posted.translatedText = translatedText;
   }
 
   /** Restore Worker-owned messages to their untranslated card geometry. */
@@ -1153,8 +1169,11 @@ export class RenderWorkerManager {
     translationGeneration = 0
   ): void {
     if (!this.worker) return;
-    for (const [id, retained] of this.sentMessages) {
-      this.sendTranslation(id, null, estimateGeometry(retained.message), translationGeneration);
+    for (const id of this.sentMessages.keys()) {
+      const posted = this.getPostedMessage(id);
+      if (posted) {
+        this.sendTranslation(id, null, estimateGeometry(posted.message), translationGeneration);
+      }
     }
   }
 
@@ -1243,16 +1262,10 @@ export class RenderWorkerManager {
    */
   clearState(): void {
     if (!this.worker) return;
-    const pendingBatch = this.pendingBatch.splice(0);
-    const previousStates = new Map(this.pendingBatchPreviousStates);
-    this.pendingBatchPreviousStates.clear();
-    this.pendingBatchSequence = 0;
-    this.batchFlushScheduled = false;
-    if (pendingBatch.length > 0) this.discardPendingBatch(pendingBatch, previousStates);
+    this.cancelPendingBatch();
     this.deferredIngress.length = 0;
     this.higherPriorityIngressDispatches = 0;
     this.releaseAllSentMessages();
-    this.translatedMessages.clear();
     this.currentEpoch = Math.min(Number.MAX_SAFE_INTEGER, this.currentEpoch + 1);
     sendClearStateToWorker({ worker: this.worker }, this.currentEpoch);
   }
@@ -1308,7 +1321,7 @@ export class RenderWorkerManager {
       if (retained.epoch === this.currentEpoch) messages.set(id, retained);
     }
     for (const deferred of this.deferredIngress) {
-      if (deferred.epoch !== this.currentEpoch) continue;
+      if (deferred.epoch !== this.currentEpoch || this.isSuperseded(deferred)) continue;
       messages.set(deferred.id, {
         message: deferred.message,
         trackDrops: deferred.trackDrops,
@@ -1323,14 +1336,26 @@ export class RenderWorkerManager {
     return messages;
   }
 
-  /** Destroy the render worker. */
   private releaseAllSentMessages(): void {
-    for (const [id, retained] of this.sentMessages) {
-      this.deps.onMessageReleased?.(retained.message, id);
-    }
+    const retainedMessages = [...this.sentMessages];
     this.sentMessages.clear();
+    for (const [id, retained] of retainedMessages) {
+      this.notifyReleased(retained.message, id);
+    }
   }
 
+  private releaseRetainedMessage(id: string, retained: RetainedWorkerMessage): void {
+    this.retirePredecessor(retained);
+    const posted = this.getPostedMessage(id);
+    this.sentMessages.delete(id);
+    if (this.pendingBatchPreviousStates.has(id)) this.pendingBatchPreviousStates.set(id, null);
+    if (posted && posted.message !== retained.message) {
+      this.notifyReleased(posted.message, id);
+    }
+    this.notifyReleased(retained.message, id);
+  }
+
+  /** Destroy the render worker. */
   destroy(): void {
     this.active = false;
     this._contextLost = false;
@@ -1344,13 +1369,7 @@ export class RenderWorkerManager {
         request.epoch === this.currentEpoch ? this.takeKnownMessages(request.knownMessages) : []
       );
     }
-    this.batchFlushScheduled = false;
-    const pendingBatch = this.pendingBatch.splice(0);
-    const pendingPreviousStates = new Map(this.pendingBatchPreviousStates);
-    this.pendingBatchPreviousStates.clear();
-    if (pendingBatch.length > 0) {
-      this.discardPendingBatch(pendingBatch, pendingPreviousStates);
-    }
+    this.cancelPendingBatch();
     this.deferredIngress.length = 0;
     this.higherPriorityIngressDispatches = 0;
     this.unacknowledgedBatches.clear();
@@ -1359,7 +1378,6 @@ export class RenderWorkerManager {
     this.stopPingPong();
     if (!this.worker) {
       this.releaseAllSentMessages();
-      this.translatedMessages.clear();
       this.nextBatchSequence = 0;
       this.pendingBatchSequence = 0;
       return;
@@ -1399,7 +1417,6 @@ export class RenderWorkerManager {
     terminationTimeout = setTimeout(finalizeWorkerTermination, 500);
 
     this.releaseAllSentMessages();
-    this.translatedMessages.clear();
     this.nextBatchSequence = 0;
     this.pendingBatchSequence = 0;
   }
@@ -1510,14 +1527,11 @@ export class RenderWorkerManager {
 
   private applyAdmissionOutcomes(receipt: WorkerBatchReceipt | WorkerBatchAdmissionPrefix): void {
     const snapshotMessages = this.messageSnapshotRequest?.knownMessages;
-    for (const [index, outcome] of receipt.outcomes.entries()) {
-      const { id, accepted } = outcome;
-      const current = this.sentMessages.get(id);
-      for (const retained of [
-        current,
-        this.pendingBatchPreviousStates.get(id),
-        snapshotMessages?.get(id),
-      ]) {
+    const refused: [string, ChatMessage][] = [];
+    for (const [index, { id, accepted }] of receipt.outcomes.entries()) {
+      // A newer edit can be staged while the receipt for its predecessor is in flight.
+      const posted = this.getPostedMessage(id);
+      for (const retained of [posted, snapshotMessages?.get(id)]) {
         if (
           retained?.epoch !== receipt.epoch ||
           retained.batchSequence !== receipt.batchSequence ||
@@ -1526,13 +1540,14 @@ export class RenderWorkerManager {
         )
           continue;
         retained.admitted = accepted;
-        if (!accepted && retained === current) {
-          this.sentMessages.delete(id);
-          this.translatedMessages.delete(id);
-          this.deps.onMessageReleased?.(retained.message, id);
-        }
+        if (accepted || retained !== posted) continue;
+        if (this.pendingBatchPreviousStates.has(id)) this.pendingBatchPreviousStates.set(id, null);
+        else this.sentMessages.delete(id);
+        refused.push([id, retained.message]);
       }
     }
+    // A release callback can throw, clear the generation or initiate recovery.
+    for (const [id, message] of refused) this.notifyReleased(message, id);
   }
 
   private applyQueueCapacity(receipt: WorkerBatchReceipt | WorkerCapacityUpdate): void {
@@ -1570,9 +1585,7 @@ export class RenderWorkerManager {
     }
     for (const [id, retained] of this.sentMessages) {
       if (retained.epoch < epoch) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
-        this.translatedMessages.delete(id);
+        this.releaseRetainedMessage(id, retained);
       }
     }
     this.deps.observability.updateActiveMessages(0);
@@ -1608,11 +1621,11 @@ export class RenderWorkerManager {
   ): void {
     const currentIds = new Set([...activeIds, ...pendingIds]);
     for (const [id, retained] of this.sentMessages) {
-      if (retained.batchSequence <= processedBatchSequence && !currentIds.has(id)) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
-        this.translatedMessages.delete(id);
-      }
+      const posted = this.getPostedMessage(id);
+      if (!posted || posted.batchSequence > processedBatchSequence || currentIds.has(id)) continue;
+      if (posted === retained) this.sentMessages.delete(id);
+      else this.pendingBatchPreviousStates.set(id, null);
+      this.notifyReleased(posted.message, id);
     }
   }
 
@@ -1714,8 +1727,7 @@ export class RenderWorkerManager {
         });
       }
       if (this.sentMessages.get(id) === retained) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
+        this.releaseRetainedMessage(id, retained);
       }
     }
     return messages;
@@ -1753,8 +1765,7 @@ export class RenderWorkerManager {
       const wasPending = hasEpochStats && this.lastWorkerPendingMessageIds.has(id);
       const isUnacknowledged = retained.batchSequence > this.lastWorkerProcessedBatchSequence;
       if (!wasActive && !wasPending && !isUnacknowledged) {
-        this.sentMessages.delete(id);
-        this.deps.onMessageReleased?.(retained.message, id);
+        this.releaseRetainedMessage(id, retained);
         continue;
       }
       messages.push({
@@ -1768,8 +1779,7 @@ export class RenderWorkerManager {
             ? {}
             : { presentationAccounting: 'unknown' }),
       });
-      this.sentMessages.delete(id);
-      this.deps.onMessageReleased?.(retained.message, id);
+      this.releaseRetainedMessage(id, retained);
     }
     return messages;
   }

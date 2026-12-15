@@ -336,6 +336,72 @@ describe('Firefox Browser Console observer', () => {
     ]);
   });
 
+  it.each(['paired', 'late', 'missed'] as const)(
+    'keeps public console evidence within watch boundaries (%s)',
+    async (scenario) => {
+      const root = await outputRoot();
+      const row: Row = {
+        source: pageSource,
+        text: `${policyText} page-script.js:2:1`,
+        className: 'message javascript log error',
+        observerId: 7,
+      };
+      const evidence = (timestamp: number) => ({
+        workerPolicyFallback: true,
+        pageLogs: [
+          {
+            level: 'error',
+            type: 'javascript',
+            text: policyText,
+            timestamp,
+            source: { realm: 'watch-' + timestamp, context: 'content-context' },
+          },
+        ],
+      });
+      const previous = scenario === 'late' ? [] : [row];
+      const fake = fakeSession(previous);
+      const observer = await beginFirefoxConsoleObservation(fake.session, root, root);
+      await observer.bindCandidate(candidateId);
+      await observer.capture('public-capture', evidence(100));
+      const next = { ...row, observerId: 8 };
+      const rows = [...previous, next];
+      fake.setCandidateRows(rows);
+      const capture = observer.capture('public-capture', {
+        ...evidence(200),
+        ...(scenario === 'missed' ? { priorPublicCaptureIncomplete: true } : {}),
+      });
+      const reused = previous.map((row) => ({ row, pageEvent: { timestamp: 100 }, reused: true }));
+      if (scenario === 'paired') {
+        await capture;
+        const record = await observer.finish();
+        expect(record.captures).toMatchObject([
+          { allowedPolicyRows: [{ row, reused: false }] },
+          {
+            rows,
+            allowedPolicyRows: [
+              ...reused,
+              { row: next, pageEvent: { timestamp: 200 }, reused: false },
+            ],
+          },
+        ]);
+      } else {
+        // A late row and one emitted during the current watch look identical.
+        await expect(capture).rejects.toThrow('candidate extension error');
+        await expect(observer.finish()).rejects.toThrow('candidate extension error');
+        const record = JSON.parse(
+          await readFile(join(root, 'firefox-console-observation.json'), 'utf8')
+        );
+        expect(record.captures[1]).toMatchObject({
+          rows,
+          allowedPolicyRows: reused,
+          ...(scenario === 'late'
+            ? { priorUnmatchedPolicyEvent: true }
+            : { priorPublicCaptureIncomplete: true }),
+        });
+      }
+    }
+  );
+
   it('rejects an extra identical console row beyond the native page event count', async () => {
     const root = await outputRoot();
     const row: Row = {

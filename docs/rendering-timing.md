@@ -267,10 +267,15 @@ permission or introduce a new playback-rate animation policy.
 
 Main requests translation after activating the original message. For Worker
 rendering, Main can request it as soon as the batch is posted, before the
-Worker admits or displays the message. A queued Worker result belongs to the
-current payload. Eviction, expiry or an oversized drop removes that result
-before another message can reuse the ID. Each request remains tied to its
-owner until replacement, release, pruning, state clear or renderer teardown.
+Worker admits or displays the message. An edit waiting on Main leaves that
+posted owner intact. If the Worker refuses the original while the edit is
+waiting, a failed edit transfer cannot restore the refused original. A
+capacity update alone carries no decision about individual messages.
+
+A queued Worker result belongs to the current payload. Eviction, expiry
+or an oversized drop removes that result before another message can reuse
+the ID. Each request remains tied to its owner until replacement, release,
+pruning, state clear or renderer teardown.
 Pause and replay retain their display clocks. Translation has no separate
 wall-clock expiry. The translation queue holds at most 256
 requests and 64 KiB of UTF-16 text estimates, with an 8 KiB per-request limit.

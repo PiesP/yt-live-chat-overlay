@@ -224,11 +224,44 @@ function initializedManager(
   return { manager, observability, onMessageReleased, onStats, worker };
 }
 
-function coupleWorker(managerWorker: TestWorker, renderer: WorkerRenderer): void {
+function acknowledgeBatch(
+  worker: TestWorker,
+  batchSequence: number,
+  pendingQueueDepth: number,
+  minimumPendingPriority: number
+): void {
+  const batch = worker.postMessage.mock.calls
+    .map(
+      ([packet]) =>
+        packet as { type: string; epoch: number; batchSequence: number; messages: WorkerMessage[] }
+    )
+    .find((packet) => packet.type === 'addMessages' && packet.batchSequence === batchSequence);
+  if (!batch) throw new Error('Missing posted batch');
+  const receipt = {
+    type: 'batchReceipt',
+    epoch: batch.epoch,
+    batchSequence,
+    pendingQueueDepth,
+    minimumPendingPriority,
+    admittedMessages: batch.messages.length,
+    outcomes: batch.messages.map(({ id }) => ({ id, accepted: true })),
+  };
+  expect(isValidWorkerBatchReceipt(receipt)).toBe(true);
+  worker.emitMessage(receipt);
+}
+
+function coupleWorker(
+  managerWorker: TestWorker,
+  renderer: WorkerRenderer,
+  replyTiming: 'inline' | 'after post' = 'inline'
+): void {
   managerWorker.postMessage.mockImplementation((message: unknown) => {
     renderer.handleMessage({ data: message } as MessageEvent);
   });
-  postMessage.mockImplementation((message: unknown) => managerWorker.emitMessage(message));
+  postMessage.mockImplementation((message: unknown) => {
+    if (replyTiming === 'after post') queueMicrotask(() => managerWorker.emitMessage(message));
+    else managerWorker.emitMessage(message);
+  });
 }
 
 async function flushMicrotasks(turns = 4): Promise<void> {
@@ -1131,59 +1164,76 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
-  it('couples receipts to preserve paid priority without unbounded expensive work', async () => {
-    const settings = { ...DEFAULT_SETTINGS, queueMaxSize: 50, maxConcurrentMessages: 30 };
-    const estimateDimensions = vi.fn(() => ({ width: 100, height: 20 }));
-    const dispatched = vi.fn();
-    const { manager, worker } = initializedManager(
-      settings,
-      (message) => (message.kind === 'superchat' ? 100 : 0),
-      dispatched
-    );
-    (
-      manager as unknown as { deps: { estimateDimensions: typeof estimateDimensions } }
-    ).deps.estimateDimensions = estimateDimensions;
-    const renderer = initializedRenderer(settings);
-    coupleWorker(worker, renderer);
-    const makeIngress = (id: string, paid = false): ChatMessage => ({
-      id,
-      text: id,
-      content: [{ type: 'text', content: id }],
-      timestamp: 1,
-      kind: paid ? 'superchat' : 'text',
-      authorType: 'normal',
-      ...(paid ? { superChat: { amount: '$5', tier: 'blue' as const } } : {}),
-    });
+  it.each(['inline', 'after post'] as const)(
+    'couples receipts to preserve paid priority without unbounded expensive work (%s)',
+    async (replyTiming) => {
+      const settings = { ...DEFAULT_SETTINGS, queueMaxSize: 50, maxConcurrentMessages: 30 };
+      const estimateDimensions = vi.fn(() => ({ width: 100, height: 20 }));
+      const dispatched = vi.fn();
+      const { manager, worker, onMessageReleased } = initializedManager(
+        settings,
+        (message) => (message.kind === 'superchat' ? 100 : 0),
+        dispatched
+      );
+      (
+        manager as unknown as { deps: { estimateDimensions: typeof estimateDimensions } }
+      ).deps.estimateDimensions = estimateDimensions;
+      const renderer = initializedRenderer(settings);
+      coupleWorker(worker, renderer, replyTiming);
+      const makeIngress = (id: string, paid = false): ChatMessage => ({
+        id,
+        text: id,
+        content: [{ type: 'text', content: id }],
+        timestamp: 1,
+        kind: paid ? 'superchat' : 'text',
+        authorType: 'normal',
+        ...(paid ? { superChat: { amount: '$5', tier: 'blue' as const } } : {}),
+      });
 
-    for (let index = 0; index < 50; index++) manager.sendToWorker(makeIngress(`normal-${index}`));
-    await flushMicrotasks();
-    for (let index = 0; index < 50; index++)
-      manager.sendToWorker(makeIngress(`paid-${index}`, true));
-    await flushMicrotasks(120);
+      for (let index = 0; index < 50; index++) manager.sendToWorker(makeIngress(`normal-${index}`));
+      await flushMicrotasks();
+      for (let index = 0; index < 50; index++)
+        manager.sendToWorker(makeIngress(`paid-${index}`, true));
+      await flushMicrotasks(120);
 
-    const pending = (
-      renderer as unknown as { pendingQueue: Array<{ id: string; priority: number }> }
-    ).pendingQueue;
-    expect(pending).toHaveLength(50);
-    expect(pending.filter((message) => message.priority === 0)).toHaveLength(1);
-    expect(pending.filter((message) => message.priority === 100)).toHaveLength(49);
-    expect(pending.some((message) => message.id === 'normal-49')).toBe(true);
-    expect(estimateDimensions).toHaveBeenCalledTimes(100);
+      const pending = (
+        renderer as unknown as { pendingQueue: Array<{ id: string; priority: number }> }
+      ).pendingQueue;
+      expect(pending).toHaveLength(50);
+      expect(pending.filter((message) => message.priority === 0)).toHaveLength(1);
+      expect(pending.filter((message) => message.priority === 100)).toHaveLength(49);
+      expect(pending.some((message) => message.id === 'normal-49')).toBe(true);
+      expect(estimateDimensions).toHaveBeenCalledTimes(100);
 
-    for (let index = 0; index < 50; index++)
-      manager.sendToWorker(makeIngress(`extra-${index}`, true));
-    await flushMicrotasks(60);
-    expect(estimateDimensions).toHaveBeenCalledTimes(150);
-    expect(dispatched).toHaveBeenCalledTimes(150);
-    expect(
-      worker.postMessage.mock.calls
-        .map(([message]) => message as { type?: string; messages?: unknown[] })
-        .filter((message) => message.type === 'addMessages')
-        .every((message) => (message.messages?.length ?? 0) <= 1_000)
-    ).toBe(true);
-    manager.destroy();
-    postMessage.mockImplementation(() => undefined);
-  });
+      for (let index = 0; index < 50; index++)
+        manager.sendToWorker(makeIngress(`extra-${index}`, true));
+      await flushMicrotasks(120);
+      expect(estimateDimensions).toHaveBeenCalledTimes(150);
+      const batches = worker.postMessage.mock.calls
+        .map(([message]) => message as { type: string; messages: WorkerMessage[] })
+        .filter(({ type }) => type === 'addMessages');
+      expect(batches.every(({ messages }) => messages.length <= 1_000)).toBe(true);
+      const posted = batches.flatMap(({ messages }) => messages.map(({ id }) => id));
+      const expected = ['normal', 'paid', 'extra'].flatMap((kind) =>
+        Array.from({ length: 50 }, (_, index) => kind + '-' + index)
+      );
+      expect(posted).toEqual(expected);
+
+      const outcomes = postMessage.mock.calls
+        .map(([reply]) => reply)
+        .filter(isValidWorkerBatchReceipt)
+        .flatMap(({ outcomes }) => outcomes);
+      expect(outcomes).toEqual(expected.map((id, index) => ({ id, accepted: index < 99 })));
+      // A real Worker replies after posting. An inline refusal in this test double
+      // retires the owner before dispatch can start a translation.
+      expect(dispatched.mock.calls.map(([, id]) => id)).toEqual(
+        replyTiming === 'after post' ? expected : expected.slice(0, 99)
+      );
+      expect(onMessageReleased.mock.calls.map(([, id]) => id)).toEqual(expected.slice(99));
+      manager.destroy();
+      postMessage.mockImplementation(() => undefined);
+    }
+  );
 
   it('coalesces a same-id replacement flood before dimensions and dispatch', async () => {
     const settings = { ...DEFAULT_SETTINGS, queueMaxSize: 50 };
@@ -1496,7 +1546,7 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
-  it('does not prune a message newer than the Worker stats snapshot', () => {
+  it('does not prune a message newer than the Worker stats snapshot', async () => {
     const { manager, worker } = initializedManager();
     const message = {
       id: 'newer-than-stats',
@@ -1517,6 +1567,8 @@ describe('Worker renderer state synchronization', () => {
       processedBatchSequence: 0,
     });
 
+    expect(manager.isCurrentMessage(message.id, message)).toBe(false);
+    await Promise.resolve();
     expect(manager.isCurrentMessage(message.id, message)).toBe(true);
     manager.destroy();
     worker.acknowledgeDestroy();
@@ -1552,9 +1604,11 @@ describe('Worker renderer state synchronization', () => {
       pendingMessageIds: [],
       processedBatchSequence: 1,
     });
-    expect(manager.isCurrentMessage(replacement.id, replacement)).toBe(true);
+    expect(manager.isCurrentMessage(original.id, original)).toBe(false);
+    expect(manager.isCurrentMessage(replacement.id, replacement)).toBe(false);
 
     await Promise.resolve();
+    expect(manager.isCurrentMessage(replacement.id, replacement)).toBe(true);
     worker.emitMessage({
       ...validStats(),
       activeMessages: 0,
@@ -1840,6 +1894,319 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
+  it.each([
+    'staged timeout',
+    'staged snapshot',
+    'posted timeout',
+    'posted snapshot',
+    'early receipt',
+    'late receipt',
+    'coalesced edit',
+    'coalesced snapshot',
+    'mid-batch receipt',
+    'post refused',
+    'clear',
+  ] as const)('keeps the newest edit across a queue limit increase (%s)', async (path) => {
+    const settings = { ...DEFAULT_SETTINGS, queueMaxSize: 50 };
+    const dispatched = vi.fn();
+    const { manager, worker } = initializedManager(settings, () => 0, dispatched);
+    const original = { ...regularAuthorMessage, id: 'target' };
+    const edit = (text: string) => ({
+      ...original,
+      actionType: 'replace' as const,
+      text,
+      content: [{ type: 'text' as const, content: text }],
+    });
+    const earlier = edit('earlier');
+    const current = edit('current');
+    const newest = path.startsWith('coalesced') ? edit('coalesced') : current;
+    const receipt = (batchSequence: number) => acknowledgeBatch(worker, batchSequence, 50, 0);
+    try {
+      expect(manager.sendToWorker(original)).toBe(true);
+      for (let i = 1; i < 50; i++) {
+        expect(manager.sendToWorker({ ...original, id: 'peer-' + i })).toBe(true);
+      }
+      await flushMicrotasks();
+      receipt(1);
+
+      // A different ID already owns the one outstanding saturation probe.
+      expect(manager.sendToWorker({ ...edit('peer'), id: 'peer-1' })).toBe(true);
+      await flushMicrotasks();
+      dispatched.mockClear();
+      const newCredit = path === 'coalesced snapshot';
+      expect(
+        manager.sendToWorker(earlier, original.id, false, newCredit ? 'unknown' : 'reported')
+      ).toBe(true);
+      await flushMicrotasks();
+      expect(dispatched).not.toHaveBeenCalled();
+      manager.updateSettings({ ...settings, queueMaxSize: 60 });
+      if (path === 'early receipt') receipt(2);
+      if (path === 'post refused') {
+        worker.postMessage.mockImplementationOnce(() => {
+          throw new Error('post refused');
+        });
+      }
+      expect(
+        manager.sendToWorker(current, original.id, false, newCredit ? 'reported' : undefined)
+      ).toBe(true);
+      if (path === 'mid-batch receipt') receipt(2);
+      if (newest !== current) expect(manager.sendToWorker(newest, original.id, false)).toBe(true);
+      expect(manager.isCurrentMessage(original.id, original)).toBe(true);
+      if (path === 'clear') {
+        manager.clearState();
+        await flushMicrotasks();
+        receipt(2);
+        await flushMicrotasks();
+        expect(dispatched).not.toHaveBeenCalled();
+        expect(manager.isCurrentMessage(original.id, original)).toBe(false);
+        return;
+      }
+      const staged = path.startsWith('staged');
+      if (!staged) await flushMicrotasks();
+      if (path.endsWith('snapshot') || path.endsWith('timeout')) {
+        manager.setActive(false);
+        const responds = path.endsWith('snapshot');
+        const result = manager.snapshotMessages(responds ? 1_000 : 0);
+        if (responds) {
+          const request = worker.postMessage.mock.lastCall?.[0] as { requestId: number };
+          worker.emitMessage({
+            type: 'messageSnapshot',
+            requestId: request.requestId,
+            epoch: 0,
+            activeMessageIds: [],
+            pendingMessageIds: [original.id],
+            processedBatchSequence: staged ? 2 : 3,
+          });
+        }
+        const matches = (await result).filter(({ message }) => message.id === original.id);
+        expect(matches).toHaveLength(1);
+        expect(matches[0]?.message).toBe(newest);
+        expect(matches[0]?.presentationAccounting).toBe('reported');
+        expect(matches[0]?.trackDrops).toBe(false);
+        expect(manager.isCurrentMessage(original.id, newest)).toBe(false);
+        return;
+      }
+      if (path === 'post refused') {
+        expect(manager.isCurrentMessage(original.id, original)).toBe(true);
+        expect(dispatched).not.toHaveBeenCalled();
+      }
+      if (path !== 'early receipt' && path !== 'mid-batch receipt') receipt(2);
+      await flushMicrotasks();
+      const expected = path === 'post refused' ? earlier : newest;
+      expect(dispatched.mock.calls).toEqual([[expected, original.id]]);
+      expect(manager.isCurrentMessage(original.id, expected)).toBe(true);
+    } finally {
+      manager.destroy();
+      worker.acknowledgeDestroy();
+    }
+  });
+
+  it.each(['vacancy', 'snapshot', 'timeout', 'retired'] as const)(
+    'holds edits without a Worker slot and preserves local order (%s)',
+    async (path) => {
+      const dispatched = vi.fn();
+      const { manager, worker, observability } = initializedManager(
+        { ...DEFAULT_SETTINGS, queueMaxSize: 50 },
+        (message) => (message.kind === 'superchat' ? 200 : 0),
+        dispatched
+      );
+      const ordinary = { ...regularAuthorMessage, id: 'waiting' };
+      const paid = Array.from({ length: 50 }, (_, i) => ({
+        ...regularAuthorMessage,
+        id: 'paid-' + i,
+        kind: 'superchat' as const,
+      }));
+      const batch = path === 'retired' ? 2 : 1;
+      const capacity = (batchSequence: number, depth: number, minimum: number | null) =>
+        worker.emitMessage({
+          type: 'capacityUpdate',
+          epoch: 0,
+          batchSequence,
+          pendingQueueDepth: depth,
+          minimumPendingPriority: minimum,
+        });
+      const edit = (text: string) => ({
+        ...ordinary,
+        actionType: 'replace' as const,
+        text,
+        content: [{ type: 'text' as const, content: text }],
+      });
+      const newest = edit('second edit');
+      try {
+        if (path === 'retired') {
+          expect(manager.sendToWorker(ordinary, ordinary.id, true, 'reported')).toBe(true);
+          await flushMicrotasks();
+          acknowledgeBatch(worker, 1, 1, 0);
+          capacity(1, 0, null);
+        }
+        for (const row of paid) expect(manager.sendToWorker(row)).toBe(true);
+        await flushMicrotasks();
+        acknowledgeBatch(worker, batch, 50, 200);
+
+        if (path === 'retired') {
+          // A posted paid row owns the only saturation probe until its receipt.
+          const first = paid[0];
+          if (!first) throw new Error('Missing paid row');
+          const paidEdit = { ...first, actionType: 'replace' as const, text: 'paid edit' };
+          expect(manager.sendToWorker(paidEdit, first.id, false)).toBe(true);
+          await flushMicrotasks();
+          expect(dispatched).toHaveBeenLastCalledWith(paidEdit, first.id);
+        } else {
+          expect(manager.sendToWorker(ordinary, ordinary.id, true, 'reported')).toBe(true);
+        }
+        dispatched.mockClear();
+        const postedBeforeEdits = worker.postMessage.mock.calls.length;
+        const peer = { ...ordinary, id: 'other-waiter' };
+        expect(manager.sendToWorker(peer)).toBe(true);
+        expect(manager.sendToWorker(edit('first edit'), ordinary.id, false)).toBe(true);
+        expect(manager.sendToWorker(newest, ordinary.id, false, 'unknown')).toBe(true);
+        await flushMicrotasks();
+        if (path === 'retired') {
+          // The old active row expired while the waiting edit still named its ID.
+          worker.emitMessage({
+            ...validStats(),
+            epoch: 0,
+            totalDrops: 0,
+            activeMessages: 0,
+            activeMessageIds: [],
+            pendingQueueDepth: 50,
+            pendingMessageIds: paid.map((row) => row.id),
+            processedBatchSequence: 2,
+          });
+          // The stats for batch two precede the paid edit's acknowledgement.
+          acknowledgeBatch(worker, 3, 50, 200);
+          await flushMicrotasks();
+          expect(manager.isCurrentMessage(ordinary.id, ordinary)).toBe(false);
+        }
+        expect(dispatched).not.toHaveBeenCalled();
+        expect(worker.postMessage).toHaveBeenCalledTimes(postedBeforeEdits);
+        worker.postMessage.mockClear();
+        expect(observability.onMessageDropped).not.toHaveBeenCalled();
+        if (path === 'vacancy' || path === 'retired') {
+          // Two paid rows leave together. Neither edit gets a reserved slot.
+          const previous = path === 'vacancy' ? 1 : 3;
+          capacity(previous, 48, 200);
+          await flushMicrotasks();
+          const order = path === 'vacancy' ? [newest, peer] : [peer, newest];
+          expect(dispatched.mock.calls).toEqual(order.map((row) => [row, row.id]));
+          const messages = order.map((row) =>
+            expect.objectContaining(
+              row === newest
+                ? {
+                    id: ordinary.id,
+                    text: newest.text,
+                    presentationAccounting: 'reported',
+                    trackDrops: false,
+                  }
+                : { id: peer.id }
+            )
+          );
+          expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ type: 'addMessages', batchSequence: previous + 1, messages })
+          );
+          acknowledgeBatch(worker, previous + 1, 50, 0);
+          capacity(previous + 1, 49, 0);
+          await flushMicrotasks();
+          expect(worker.postMessage).toHaveBeenCalledTimes(1);
+          return;
+        }
+        manager.setActive(false);
+        const result = manager.snapshotMessages(path === 'snapshot' ? 1000 : 0);
+        if (path === 'snapshot') {
+          const request = worker.postMessage.mock.lastCall?.[0] as { requestId: number };
+          worker.emitMessage({
+            type: 'messageSnapshot',
+            requestId: request.requestId,
+            epoch: 0,
+            activeMessageIds: [],
+            pendingMessageIds: paid.map((row) => row.id),
+            processedBatchSequence: 1,
+          });
+        }
+        const local = (await result).filter(
+          ({ message }) => message.id === ordinary.id || message.id === peer.id
+        );
+        expect(local.map(({ message }) => message.id)).toEqual([ordinary.id, peer.id]);
+        expect(local[0]).toEqual({
+          message: newest,
+          presentationAccounting: 'reported',
+          trackDrops: false,
+        });
+      } finally {
+        manager.destroy();
+        worker.acknowledgeDestroy();
+      }
+    }
+  );
+
+  describe.each(['ordinary', 'paid', 'reserve ordinary', 'all paid'] as const)(
+    'overflow during a staged edit (%s)',
+    (pressure) => {
+      it.each([false, true])(
+        'keeps the previous value until transfer (refused = %s)',
+        async (refused) => {
+          const settings = { ...DEFAULT_SETTINGS, queueMaxSize: 50, maxConcurrentMessages: 30 };
+          const { manager, observability, worker } = initializedManager(settings, (message) =>
+            message.kind === 'superchat' ? 200 : 0
+          );
+          const make = (id: string, paid = false): ChatMessage => ({
+            ...regularAuthorMessage,
+            id,
+            kind: paid ? 'superchat' : 'text',
+          });
+          const original = make('original', pressure === 'all paid');
+          const edit = { ...original, actionType: 'replace' as const, text: 'edited' };
+          try {
+            for (let i = 0; i < 50; i++)
+              expect(manager.sendToWorker(make('paid-' + i, true))).toBe(true);
+            await flushMicrotasks();
+            acknowledgeBatch(worker, 1, 50, 200);
+
+            // Fill all 80 deferred slots. The original has never been posted.
+            expect(manager.sendToWorker(original)).toBe(true);
+            const fill = (index: number) => {
+              const paid =
+                pressure === 'all paid' || (pressure === 'reserve ordinary' && index > 1);
+              expect(manager.sendToWorker(make('held-' + index, paid))).toBe(true);
+            };
+            for (let i = 1; i < 80; i++) fill(i);
+            manager.updateSettings({ ...settings, queueMaxSize: 60 });
+            if (refused)
+              worker.postMessage.mockImplementationOnce(() => {
+                throw new Error('post refused');
+              });
+            expect(manager.sendToWorker(edit, original.id, false)).toBe(true);
+            for (let i = 0; i < 9; i++)
+              expect(manager.sendToWorker(make('staged-' + i))).toBe(true);
+            for (let i = 80; i < 90; i++) fill(i);
+            expect(observability.onMessageDropped).not.toHaveBeenCalled();
+            const acceptOverflow = pressure !== 'reserve ordinary';
+            const overflow = make(
+              'overflow',
+              pressure === 'paid' || pressure === 'reserve ordinary'
+            );
+            expect(manager.sendToWorker(overflow)).toBe(acceptOverflow);
+            expect(observability.onMessageDropped.mock.calls).toEqual([['worker_backpressure']]);
+            await flushMicrotasks();
+            manager.setActive(false);
+            const recovered = (await manager.snapshotMessages(0)).map(({ message }) => message);
+            expect(recovered.filter(({ id }) => id === original.id)).toEqual([
+              refused ? original : edit,
+            ]);
+            expect(recovered.includes(overflow)).toBe(acceptOverflow);
+            expect(recovered.some(({ id }) => id === 'held-1')).toBe(!acceptOverflow);
+            expect(recovered.filter(({ id }) => id?.startsWith('held-'))).toHaveLength(
+              acceptOverflow ? 88 : 89
+            );
+          } finally {
+            manager.destroy();
+            worker.acknowledgeDestroy();
+          }
+        }
+      );
+    }
+  );
+
   it('preserves presentation credit for a deferred same-ID replacement', async () => {
     const { manager, worker } = initializedManager({ ...DEFAULT_SETTINGS, queueMaxSize: 1 });
     const id = 'already-presented';
@@ -1999,6 +2366,105 @@ describe('Worker renderer state synchronization', () => {
     ]);
     worker.acknowledgeDestroy();
   });
+
+  it.each(['batchReceipt', 'batchAdmissionPrefix'] as const)(
+    'retires every refused slot before a release can reenter (%s)',
+    async (type) => {
+      const { manager, worker, onMessageReleased } = initializedManager();
+      const first = { ...regularAuthorMessage, id: 'first' };
+      const second = { ...regularAuthorMessage, id: 'second' };
+      const interrupted = { ...regularAuthorMessage, id: 'unevaluated' };
+      const prefix = type === 'batchAdmissionPrefix';
+      const observed: boolean[] = [];
+      const outcomes = [first, second].map(({ id }) => ({ id, accepted: false }));
+      const receipt = {
+        type,
+        epoch: 0,
+        batchSequence: 1,
+        outcomes,
+        ...(prefix
+          ? {}
+          : {
+              admittedMessages: 0,
+              pendingQueueDepth: DEFAULT_SETTINGS.queueMaxSize,
+              minimumPendingPriority: 200,
+            }),
+      };
+      try {
+        manager.sendToWorker(first);
+        manager.sendToWorker(second);
+        if (prefix) manager.sendToWorker(interrupted);
+        await flushMicrotasks();
+        onMessageReleased.mockImplementationOnce(() => {
+          observed.push(
+            manager.isCurrentMessage(first.id, first),
+            manager.isCurrentMessage(second.id, second)
+          );
+          if (prefix) manager.clearState();
+          else throw new Error('release failed');
+        });
+        worker.emitMessage(receipt);
+        worker.emitMessage(receipt);
+        expect(observed).toEqual([false, false]);
+        expect(onMessageReleased.mock.calls).toEqual([
+          [first, first.id],
+          ...(prefix ? [[interrupted, interrupted.id]] : []),
+          [second, second.id],
+        ]);
+        await expect(manager.snapshotMessages(0)).resolves.toEqual([]);
+      } finally {
+        manager.destroy();
+        worker.acknowledgeDestroy();
+      }
+    }
+  );
+
+  it.each(['timeout', 'snapshot'] as const)(
+    'recovers the unsent edit after a late refusal of the original (%s)',
+    async (path) => {
+      const { manager, worker, onMessageReleased } = initializedManager();
+      const original = { ...regularAuthorMessage, id: 'in-flight' };
+      const latest = { ...original, actionType: 'replace' as const, text: 'latest' };
+      try {
+        manager.sendToWorker(original);
+        await flushMicrotasks();
+        manager.sendToWorker(latest, original.id, false);
+        const refuse = () =>
+          worker.emitMessage({
+            type: 'batchReceipt',
+            epoch: 0,
+            batchSequence: 1,
+            outcomes: [{ id: original.id, accepted: false }],
+            admittedMessages: 0,
+            pendingQueueDepth: DEFAULT_SETTINGS.queueMaxSize,
+            minimumPendingPriority: 200,
+          });
+        if (path === 'timeout') refuse();
+        manager.setActive(false);
+        const result = manager.snapshotMessages(path === 'snapshot' ? 1_000 : 0);
+        if (path === 'snapshot') {
+          refuse();
+          const request = worker.postMessage.mock.lastCall?.[0] as { requestId: number };
+          worker.emitMessage({
+            type: 'messageSnapshot',
+            requestId: request.requestId,
+            epoch: 0,
+            activeMessageIds: [],
+            pendingMessageIds: [],
+            processedBatchSequence: 1,
+          });
+        }
+        await expect(result).resolves.toEqual([{ message: latest, trackDrops: false }]);
+        expect(onMessageReleased.mock.calls).toEqual([
+          [original, original.id],
+          [latest, latest.id],
+        ]);
+      } finally {
+        manager.destroy();
+        worker.acknowledgeDestroy();
+      }
+    }
+  );
 
   it('settles evaluated refusals before recovering from an interrupted Worker batch', async () => {
     const { manager, worker, onMessageReleased } = initializedManager(DEFAULT_SETTINGS, () => 1);
