@@ -428,8 +428,10 @@ class ReplayChatDriver implements ScheduledChatSessionDriver {
     // will no-op. Bail out early to avoid unnecessary async work.
     if (!this.session.canDeliver) return;
 
+    // A seek clears delivery history and the buffer. Messages at the last
+    // observed offset are due again, even when the chain has already ended.
     const shouldRestartContinuation =
-      this.replayMode === 'continuation' && offsetMs < this.replayFallbackLastOffsetMs;
+      this.replayMode === 'continuation' && offsetMs <= this.replayFallbackLastOffsetMs;
 
     // Increment seek generation — cancels any in-flight seek from a prior seek.
     const gen = ++this.seekGeneration;
@@ -684,7 +686,7 @@ class ReplayChatDriver implements ScheduledChatSessionDriver {
     }
   }
 
-  /** Restart the sequential fallback chain when seeking behind its current position. */
+  /** Restart the sequential chain for seeks at or before its highest observed offset. */
   private async restartContinuationReplay(
     offsetMs: number,
     signal?: AbortSignal,
