@@ -321,8 +321,6 @@ export function compactRemovedMessages(
       ctx.activeMessagesByLane.delete(lane);
     }
   }
-  ctx.observability.updateActiveMessages(ctx.activeMessages.length);
-  ctx.observability.updateQueueDepth(ctx.pendingQueue.size);
 }
 
 // ── drawStage ───────────────────────────────────────────────────────────
