@@ -2274,6 +2274,57 @@ describe('Worker renderer state synchronization', () => {
     }
   });
 
+  it('discards a queued translation when an evicted ID is admitted again before the next frame', () => {
+    const renderer = initializedRenderer({
+      ...DEFAULT_SETTINGS,
+      queueMaxSize: 50,
+      translationEnabled: true,
+    });
+    const state = renderer as unknown as {
+      applyPendingTranslations(): void;
+      messageById: Map<string, WorkerMessage>;
+    };
+    const original = makeWorkerMessage('reused-after-eviction');
+    const second = makeWorkerMessage('second');
+    const peers = Array.from({ length: 48 }, (_, index) => makeWorkerMessage(`peer-${index}`));
+    const send = (data: Record<string, unknown>) =>
+      renderer.handleMessage({ data } as MessageEvent);
+    const translate = (id: string, translatedText: string) =>
+      send({
+        type: 'updateTranslation',
+        id,
+        translatedText,
+        width: 160,
+        height: 40,
+        translationHeight: 20,
+      });
+
+    send({ type: 'addMessages', messages: [original, second, ...peers] });
+    translate(original.id, 'old translation');
+    translate('peer-0', 'surviving translation');
+
+    send({ type: 'addMessages', messages: [makeWorkerMessage('evict-original')] });
+    expect(state.messageById.has(original.id)).toBe(false);
+
+    const replacement: WorkerMessage = {
+      ...makeWorkerMessage(original.id),
+      text: 'replacement',
+      content: [{ type: 'text', content: 'replacement' }],
+      actionType: 'replace',
+    };
+    send({ type: 'addMessages', messages: [replacement] });
+    expect(state.messageById.has(second.id)).toBe(false);
+    state.applyPendingTranslations();
+
+    expect(state.messageById.get(original.id)).toMatchObject({ text: 'replacement' });
+    expect(state.messageById.get(original.id)?.translatedText).toBeUndefined();
+    expect(state.messageById.get('peer-0')?.translatedText).toBe('surviving translation');
+
+    translate(replacement.id, 'fresh translation');
+    state.applyPendingTranslations();
+    expect(state.messageById.get(replacement.id)?.translatedText).toBe('fresh translation');
+  });
+
   it('fences delayed outcomes by epoch and input slot when an ID is reused', async () => {
     const { manager, worker, onMessageReleased } = initializedManager();
     const original: ChatMessage = {

@@ -265,10 +265,14 @@ session cancellation guard the source boundary. Animation uses monotonic time
 after source ingress; it does not reinterpret the prefetch horizon as display
 permission or introduce a new playback-rate animation policy.
 
-Translation starts after original message activation. Each Main or Worker
-message owns its queued request until replacement, release, pruning, state
-clear, or renderer teardown. Pause and replay retain their display clocks;
-translation has no separate wall-clock expiry. The queue holds at most 256
+Main requests translation after activating the original message. For Worker
+rendering, Main can request it as soon as the batch is posted, before the
+Worker admits or displays the message. A queued Worker result belongs to the
+current payload. Eviction, expiry or an oversized drop removes that result
+before another message can reuse the ID. Each request remains tied to its
+owner until replacement, release, pruning, state clear or renderer teardown.
+Pause and replay retain their display clocks. Translation has no separate
+wall-clock expiry. The translation queue holds at most 256
 requests and 64 KiB of UTF-16 text estimates, with an 8 KiB per-request limit.
 Under backlog, two recent requests (favoring paid messages) precede one oldest
 surviving request. A native translation uses an AbortSignal, but its browser

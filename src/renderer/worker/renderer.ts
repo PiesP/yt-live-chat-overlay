@@ -1332,12 +1332,11 @@ export class WorkerRenderer {
         lowestPriority !== undefined &&
         (replaceOrdinary || (msg.priority > lowestPriority && !soleOrdinary))
       ) {
-        // Replace the lowest-priority entry.  Clean up the evicted
-        // entry from messageById and register the new one so
-        // translation results can be matched.
         const evicted = this.pendingQueue[minIdx];
-        if (evicted) this.recordDrop(evicted, 'queue_replaced');
-        if (evicted) this.messageById.delete(evicted.id);
+        if (evicted) {
+          this.recordDrop(evicted, 'queue_replaced');
+          this.removeMessageLookup(evicted.id);
+        }
         // Append after eviction so equal-priority overflow removes the next
         // oldest pending message instead of repeatedly replacing this newcomer.
         this.pendingQueue.splice(minIdx, 1);
@@ -1357,6 +1356,12 @@ export class WorkerRenderer {
       this.startRenderLoop();
     }
     return true;
+  }
+
+  private removeMessageLookup(id: string): void {
+    // The next payload can reuse this ID before the next translation drain.
+    this.messageById.delete(id);
+    this.pendingTranslations.delete(id);
   }
 
   private recordDrop(message: Pick<WorkerMessage, 'trackDrops'>, reason: WorkerDropReason): void {
@@ -2162,7 +2167,7 @@ export class WorkerRenderer {
       const elapsed = now - msg.startTime - msg.pausedDuration;
       // Expired: remove via skip (don't write to writeIdx position)
       if (elapsed >= msg.duration) {
-        this.messageById.delete(msg.id);
+        this.removeMessageLookup(msg.id);
         this.releaseQueuedAssetsForOwner(msg.id);
         releasePaidCardPlan(msg);
         this.activeBidiPlans.delete(msg.id);
@@ -2710,7 +2715,7 @@ export class WorkerRenderer {
           this.capacityDeferred.add(entry);
         } else {
           this.recordDrop(entry, 'oversized');
-          this.messageById.delete(entry.id);
+          this.removeMessageLookup(entry.id);
           committed.add(entry);
         }
         continue;
