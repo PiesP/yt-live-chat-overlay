@@ -1956,6 +1956,144 @@ describe('Worker renderer state synchronization', () => {
     }
   });
 
+  it.each(['vacancy', 'snapshot', 'timeout', 'retired'] as const)(
+    'holds edits without a Worker slot and preserves local order (%s)',
+    async (path) => {
+      const dispatched = vi.fn();
+      const { manager, worker, observability } = initializedManager(
+        { ...DEFAULT_SETTINGS, queueMaxSize: 50 },
+        (message) => (message.kind === 'superchat' ? 200 : 0),
+        dispatched
+      );
+      const ordinary = { ...regularAuthorMessage, id: 'waiting' };
+      const paid = Array.from({ length: 50 }, (_, i) => ({
+        ...regularAuthorMessage,
+        id: 'paid-' + i,
+        kind: 'superchat' as const,
+      }));
+      const batch = path === 'retired' ? 2 : 1;
+      const receipt = (batchSequence: number, depth: number, admitted: number, minimum = 200) =>
+        worker.emitMessage({
+          type: 'batchReceipt',
+          epoch: 0,
+          batchSequence,
+          pendingQueueDepth: depth,
+          admittedMessages: admitted,
+          minimumPendingPriority: depth === 0 ? null : minimum,
+        });
+      const edit = (text: string) => ({
+        ...ordinary,
+        actionType: 'replace' as const,
+        text,
+        content: [{ type: 'text' as const, content: text }],
+      });
+      const newest = edit('second edit');
+      try {
+        if (path === 'retired') {
+          expect(manager.sendToWorker(ordinary, ordinary.id, true, 'reported')).toBe(true);
+          await flushMicrotasks();
+          receipt(1, 1, 1, 0);
+          receipt(1, 0, 0);
+        }
+        for (const row of paid) expect(manager.sendToWorker(row)).toBe(true);
+        await flushMicrotasks();
+        receipt(batch, 50, 50);
+
+        if (path === 'retired') {
+          // A posted paid row owns the only saturation probe until its receipt.
+          const first = paid[0];
+          if (!first) throw new Error('Missing paid row');
+          const paidEdit = { ...first, actionType: 'replace' as const, text: 'paid edit' };
+          expect(manager.sendToWorker(paidEdit, first.id, false)).toBe(true);
+          await flushMicrotasks();
+          expect(dispatched).toHaveBeenLastCalledWith(paidEdit, first.id);
+        } else {
+          expect(manager.sendToWorker(ordinary, ordinary.id, true, 'reported')).toBe(true);
+        }
+        dispatched.mockClear();
+        worker.postMessage.mockClear();
+        const peer = { ...ordinary, id: 'other-waiter' };
+        expect(manager.sendToWorker(peer)).toBe(true);
+        expect(manager.sendToWorker(edit('first edit'), ordinary.id, false)).toBe(true);
+        expect(manager.sendToWorker(newest, ordinary.id, false, 'unknown')).toBe(true);
+        await flushMicrotasks();
+        if (path === 'retired') {
+          // The old active row expired while the waiting edit still named its ID.
+          worker.emitMessage({
+            ...validStats(),
+            epoch: 0,
+            totalDrops: 0,
+            activeMessages: 0,
+            activeMessageIds: [],
+            pendingQueueDepth: 50,
+            pendingMessageIds: paid.map((row) => row.id),
+            processedBatchSequence: 2,
+          });
+          // The stats for batch two precede the paid edit's acknowledgement.
+          receipt(3, 50, 1);
+          await flushMicrotasks();
+          expect(manager.isCurrentMessage(ordinary.id, ordinary)).toBe(false);
+        }
+        expect(dispatched).not.toHaveBeenCalled();
+        expect(worker.postMessage).not.toHaveBeenCalled();
+        expect(observability.onMessageDropped).not.toHaveBeenCalled();
+        if (path === 'vacancy' || path === 'retired') {
+          // Two paid rows leave together. Neither edit gets a reserved slot.
+          const previous = path === 'vacancy' ? 1 : 3;
+          receipt(previous, 48, 0);
+          await flushMicrotasks();
+          const order = path === 'vacancy' ? [newest, peer] : [peer, newest];
+          expect(dispatched.mock.calls).toEqual(order.map((row) => [row, row.id]));
+          const messages = order.map((row) =>
+            expect.objectContaining(
+              row === newest
+                ? {
+                    id: ordinary.id,
+                    text: newest.text,
+                    presentationAccounting: 'reported',
+                    trackDrops: false,
+                  }
+                : { id: peer.id }
+            )
+          );
+          expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ type: 'addMessages', batchSequence: previous + 1, messages })
+          );
+          receipt(previous + 1, 50, 2, 0);
+          receipt(previous + 1, 49, 0, 0);
+          await flushMicrotasks();
+          expect(worker.postMessage).toHaveBeenCalledTimes(1);
+          return;
+        }
+        manager.setActive(false);
+        const result = manager.snapshotMessages(path === 'snapshot' ? 1000 : 0);
+        if (path === 'snapshot') {
+          const request = worker.postMessage.mock.lastCall?.[0] as { requestId: number };
+          worker.emitMessage({
+            type: 'messageSnapshot',
+            requestId: request.requestId,
+            epoch: 0,
+            activeMessageIds: [],
+            pendingMessageIds: paid.map((row) => row.id),
+            processedBatchSequence: 1,
+          });
+        }
+        const local = (await result).filter(
+          ({ message }) => message.id === ordinary.id || message.id === peer.id
+        );
+        expect(local.map(({ message }) => message.id)).toEqual([ordinary.id, peer.id]);
+        expect(local[0]).toEqual({
+          message: newest,
+          presentationAccounting: 'reported',
+          trackDrops: false,
+        });
+      } finally {
+        manager.destroy();
+        worker.acknowledgeDestroy();
+      }
+    }
+  );
+
   describe.each(['ordinary', 'paid', 'reserve ordinary', 'all paid'] as const)(
     'overflow during a staged edit (%s)',
     (pressure) => {

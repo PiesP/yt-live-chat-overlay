@@ -82,7 +82,6 @@ interface RetainedWorkerMessage extends WorkerRecoveryMessage {
 interface DeferredWorkerMessage extends WorkerRecoveryMessage {
   id: string;
   priority: number;
-  knownReplacement: boolean;
   epoch: number;
 }
 
@@ -750,9 +749,10 @@ export class RenderWorkerManager {
     const id = msgId ?? message.id ?? `${message.timestamp}-${Math.random()}`;
     const replacing = message.actionType === 'replace';
     const retained = replacing ? this.sentMessages.get(id) : undefined;
-    const deferredForId = replacing
-      ? this.deferredIngress.find((entry) => entry.id === id)
-      : undefined;
+    const deferredIndex = replacing
+      ? this.deferredIngress.findIndex((entry) => entry.id === id)
+      : -1;
+    const deferredForId = this.deferredIngress[deferredIndex];
     const isKnownReplacement = retained !== undefined || deferredForId !== undefined;
     const presentationAccounting =
       retained?.presentationAccounting === 'reported' ||
@@ -785,15 +785,17 @@ export class RenderWorkerManager {
     // ingress. They are serialized only when a receipt proves capacity or the
     // Worker reports that the next priority can displace a queued entry.
     if (isKnownReplacement || priority >= 40 || priority === 0) {
-      const accepted = this.enqueueDeferredIngress({
-        message,
-        id,
-        priority,
-        knownReplacement: isKnownReplacement,
-        trackDrops,
-        ...(presentationAccounting ? { presentationAccounting } : {}),
-        epoch: this.currentEpoch,
-      });
+      const accepted = this.enqueueDeferredIngress(
+        {
+          message,
+          id,
+          priority,
+          trackDrops,
+          ...(presentationAccounting ? { presentationAccounting } : {}),
+          epoch: this.currentEpoch,
+        },
+        deferredIndex
+      );
       this.drainDeferredIngress();
       return accepted;
     }
@@ -878,9 +880,14 @@ export class RenderWorkerManager {
     return false;
   }
 
-  private enqueueDeferredIngress(entry: DeferredWorkerMessage): boolean {
-    const existingIndex = this.deferredIngress.findIndex((queued) => queued.id === entry.id);
-    if (entry.knownReplacement && existingIndex >= 0) {
+  // Local edits can coalesce without owning a Worker slot. A posted owner may
+  // also retire while an edit waits for another batch's receipt.
+  private replacesPostedMessage(entry: DeferredWorkerMessage): boolean {
+    return entry.message.actionType === 'replace' && Boolean(this.getPostedMessage(entry.id));
+  }
+
+  private enqueueDeferredIngress(entry: DeferredWorkerMessage, existingIndex: number): boolean {
+    if (existingIndex >= 0) {
       this.deferredIngress[existingIndex] = entry;
       return true;
     }
@@ -896,8 +903,8 @@ export class RenderWorkerManager {
 
     // A deferred predecessor reserves its slot until the staged post succeeds.
     const canEvict = (candidate: DeferredWorkerMessage): boolean =>
-      !candidate.knownReplacement && !this.isSuperseded(candidate);
-    if (entry.priority === 0 && !entry.knownReplacement) {
+      !this.replacesPostedMessage(candidate) && !this.isSuperseded(candidate);
+    if (entry.priority === 0 && !this.replacesPostedMessage(entry)) {
       // At equal priority keep the newer source-eligible message. When every deferred
       // entry is paid, reserve one existing slot for ordinary service.
       const ordinaryIndex = this.deferredIngress.findIndex(
@@ -949,71 +956,58 @@ export class RenderWorkerManager {
     delete owner.supersedes;
   }
 
-  private drainDeferredIngress(): void {
-    if (!this.active || !this.worker || this.deferredIngress.length === 0) return;
-    this.deferredIngress.sort((a, b) => {
-      if (a.knownReplacement !== b.knownReplacement) return a.knownReplacement ? -1 : 1;
-      return b.priority - a.priority;
-    });
-
-    const available = (entry: DeferredWorkerMessage): boolean => !this.isSuperseded(entry);
-    while (this.deferredIngress.length > 0) {
-      const first = this.deferredIngress.findIndex(available);
-      if (first < 0) return;
-      const projected = this.getProjectedWorkerWork();
-      const ordinaryIndex = this.deferredIngress.findIndex(
-        (entry) => !entry.knownReplacement && entry.priority === 0 && available(entry)
-      );
-      let candidateIndex =
-        ordinaryIndex >= 0 &&
-        this.higherPriorityIngressDispatches >= 2 &&
-        !this.deferredIngress[first]?.knownReplacement
-          ? ordinaryIndex
-          : first;
-      const candidate = this.deferredIngress[candidateIndex];
-      if (!candidate) return;
-      if (projected < this.deps.settings.queueMaxSize) {
-        this.deferredIngress.splice(candidateIndex, 1);
-        this.prepareMessageForBatch(
-          candidate.message,
-          candidate.id,
-          candidate.priority,
-          candidate.trackDrops,
-          false,
-          candidate.presentationAccounting
-        );
-        this.higherPriorityIngressDispatches =
-          candidate.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
+  /** Pick an eligible row without letting temporary replacement priority reorder the queue. */
+  private nextDeferredIndex(saturated: boolean): number {
+    const minimum = this.minimumWorkerPendingPriority;
+    let best = -1;
+    let bestPriority = -Infinity;
+    let replacing = false;
+    let ordinary = -1;
+    for (let i = 0; i < this.deferredIngress.length; i++) {
+      const entry = this.deferredIngress[i];
+      if (!entry || this.isSuperseded(entry)) continue;
+      const replaces = this.replacesPostedMessage(entry);
+      if (
+        saturated &&
+        !replaces &&
+        minimum !== null &&
+        entry.priority <= minimum &&
+        !(entry.priority === 0 && minimum === 0)
+      )
         continue;
+
+      if (ordinary < 0 && !replaces && entry.priority === 0) ordinary = i;
+      if (replaces !== replacing ? replaces : entry.priority > bestPriority) {
+        best = i;
+        bestPriority = entry.priority;
+        replacing = replaces;
       }
-      if (this.hasSaturationProbeInFlight()) return;
-      const canDisplace = (entry: DeferredWorkerMessage): boolean =>
-        entry.knownReplacement ||
-        this.minimumWorkerPendingPriority === null ||
-        entry.priority > this.minimumWorkerPendingPriority ||
-        (entry.priority === 0 && this.minimumWorkerPendingPriority === 0);
-      if (!canDisplace(candidate)) {
-        // Ordinary gets the next real vacancy, but it must not prevent a paid
-        // entry from displacing lower-priority Worker pending work meanwhile.
-        candidateIndex = this.deferredIngress.findIndex(
-          (entry) => available(entry) && canDisplace(entry)
-        );
-        if (candidateIndex < 0) return;
-      }
-      const dispatch = this.deferredIngress[candidateIndex];
-      if (!dispatch) return;
-      this.deferredIngress.splice(candidateIndex, 1);
+    }
+    return !replacing && ordinary >= 0 && this.higherPriorityIngressDispatches >= 2
+      ? ordinary
+      : best;
+  }
+
+  private drainDeferredIngress(): void {
+    if (!this.active || !this.worker) return;
+    while (this.deferredIngress.length > 0) {
+      const saturated = this.getProjectedWorkerWork() >= this.deps.settings.queueMaxSize;
+      if (saturated && this.hasSaturationProbeInFlight()) return;
+      const index = this.nextDeferredIndex(saturated);
+      if (index < 0) return;
+      const [entry] = this.deferredIngress.splice(index, 1);
+      if (!entry) return;
       this.prepareMessageForBatch(
-        dispatch.message,
-        dispatch.id,
-        dispatch.priority,
-        dispatch.trackDrops,
-        true,
-        dispatch.presentationAccounting
+        entry.message,
+        entry.id,
+        entry.priority,
+        entry.trackDrops,
+        saturated,
+        entry.presentationAccounting
       );
       this.higherPriorityIngressDispatches =
-        dispatch.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
-      return;
+        entry.priority === 0 ? 0 : Math.min(2, this.higherPriorityIngressDispatches + 1);
+      if (saturated) return;
     }
   }
 

@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - **Replay** — Restore chat messages when seeking to the exact time of the last message fetched through sequential replay pages.
 - **Worker recovery** — Keep comments available for recovery if a notification fails after the batch is sent to the Worker.
+- **Comment edits** — Keep queued edits in order when the renderer is busy. If sending an edit fails, keep the comment and translation already sent to the Worker.
 
 ## [0.47.0] - 2026-11-11
 
