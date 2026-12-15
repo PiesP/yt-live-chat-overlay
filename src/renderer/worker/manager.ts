@@ -14,6 +14,7 @@
 
 import type { AccessibleChatMessage, ChatMessage, OverlaySettings } from '@app-types';
 import type { Overlay } from '@app/overlay';
+import { getErrorMessage } from '@piesp/browser-core/error';
 import { createWorkerUrl, workerSupported } from '@platform/worker-factory';
 import type { PresentationAccounting } from '@renderer/renderer-contracts';
 import { createLogger } from '@util/logging';
@@ -1072,13 +1073,20 @@ export class RenderWorkerManager {
     });
     try {
       worker.postMessage(workerMessage);
-      for (const entry of batch) {
-        this.deps.onMessageDispatched?.(entry.sourceMessage, entry.id);
-      }
     } catch (error) {
       this.unacknowledgedBatches.delete(sequence);
       this.discardPendingBatch(batch, previousStates);
       log.warn('renderer.worker.batch-send-failed', { error: String(error) });
+      return;
+    }
+
+    // The Worker owns the posted batch. A notification cannot undo the transfer.
+    for (const entry of batch) {
+      try {
+        this.deps.onMessageDispatched?.(entry.sourceMessage, entry.id);
+      } catch (error) {
+        log.warn('renderer.worker.dispatch-notification-failed', { error: getErrorMessage(error) });
+      }
     }
   }
 
