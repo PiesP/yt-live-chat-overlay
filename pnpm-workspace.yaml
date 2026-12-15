@@ -29,4 +29,5 @@ overrides:
   vite@*: 'catalog:'
   vitest@*: 'catalog:'
 patchedDependencies:
+  playwright-core@1.66.0: patches/playwright-core@1.66.0.patch
   puppeteer-core@26.1.0: patches/puppeteer-core@26.1.0.patch

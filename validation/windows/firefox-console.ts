@@ -27,11 +27,14 @@ type Capture = {
   capturedUtc: string;
   rows: ConsoleRow[];
   allowedPolicyRows: AllowedPolicyRow[];
+  priorPublicCaptureIncomplete?: true;
+  priorUnmatchedPolicyEvent?: true;
   overflow: boolean;
 };
 export type FirefoxConsolePolicyEvidence = {
   workerPolicyFallback: boolean;
   pageLogs: FirefoxLog[];
+  priorPublicCaptureIncomplete?: true;
 };
 type ExtensionIdentity = { id: string; activeUuid: string; backgroundSources: string[] };
 type CandidateIdentity = ExtensionIdentity & {
@@ -283,7 +286,9 @@ function matchingPageEvents(
   evidence: FirefoxConsolePolicyEvidence | undefined,
   contentContext: string
 ): PolicyPageEvent[] {
-  if (evidence?.workerPolicyFallback !== true) return [];
+  // Browser Console rows accumulate without a document identity. After a missed
+  // capture, a newly seen row cannot be paired with the current watch safely.
+  if (evidence?.workerPolicyFallback !== true || evidence.priorPublicCaptureIncomplete) return [];
   return evidence.pageLogs.flatMap((entry) => {
     if (
       entry.level !== 'error' ||
@@ -330,6 +335,7 @@ export async function beginFirefoxConsoleObservation(
     writeFile(join(output, OUTPUT_FILE), `${JSON.stringify(record, null, 2)}\n`);
   const acceptedPolicyRows = new Map<number, { rowKey: string; pageEvent: PolicyPageEvent }>();
   const consumedPageEvents = new Set<string>();
+  let priorUnmatchedPolicyEvent = false;
   let context: string;
   try {
     context = await browserConsoleContext(session);
@@ -496,7 +502,10 @@ export async function beginFirefoxConsoleObservation(
           )
         );
         const own = classifyFirefoxConsoleRows(snapshot.rows, record.candidate, snapshot.overflow);
-        const pageEvents = matchingPageEvents(policyEvidence, session.context);
+        // An unmatched page event can surface as a late console row in a later watch.
+        const pageEvents = priorUnmatchedPolicyEvent
+          ? []
+          : matchingPageEvents(policyEvidence, session.context);
         const allowedPolicyRows: AllowedPolicyRow[] = [];
         const unexpectedErrors: ConsoleRow[] = [];
         for (const row of own.errors) {
@@ -529,8 +538,15 @@ export async function beginFirefoxConsoleObservation(
           capturedUtc: new Date().toISOString(),
           rows: own.rows,
           allowedPolicyRows,
+          ...(policyEvidence?.priorPublicCaptureIncomplete
+            ? { priorPublicCaptureIncomplete: true }
+            : {}),
+          ...(priorUnmatchedPolicyEvent ? { priorUnmatchedPolicyEvent: true } : {}),
           overflow: own.overflow,
         });
+        priorUnmatchedPolicyEvent ||= pageEvents.some(
+          (event) => !consumedPageEvents.has(policyEventKey(event))
+        );
         if (own.overflow) throw new Error('Firefox Browser Console candidate observation overflow');
         if (unexpectedErrors.length > 0)
           throw new Error('Firefox Browser Console candidate extension error observed');

@@ -11,10 +11,14 @@ import {
   WindowsFirefoxProcessQueryError,
 } from './firefox-bidi.ts';
 import type { FirefoxBidiTimeoutProbe, FirefoxLog } from './firefox-bidi.ts';
-import { beginFirefoxConsoleObservation } from './firefox-console.ts';
+import {
+  beginFirefoxConsoleObservation,
+  type FirefoxConsolePolicyEvidence,
+} from './firefox-console.ts';
 import {
   countUnexpectedLiveErrors,
   countYouTubeHostErrors,
+  isTrustedTypesWorkerBlock,
   isYouTubeReportOnlyImagePolicy,
   readPublicPageBrowserState,
   readPublicSettingsState,
@@ -968,7 +972,7 @@ async function runLivePhase(
   session: FirefoxSession,
   liveEntries: LiveEntry[],
   output: string,
-  captureConsole: (workerPolicyFallback: boolean) => Promise<void>
+  captureConsole: (evidence: FirefoxConsolePolicyEvidence) => Promise<void>
 ) {
   const observations: PublicObservation[] = [];
   let firstTimeout: FirefoxBidiCommandTimeout | undefined;
@@ -976,10 +980,19 @@ async function runLivePhase(
   let admissionUnresponsive = false;
   let previousMarker = null;
   let previousUrl = null;
+  let priorPublicCaptureIncomplete = false;
+  let capturedLogCount: number | undefined;
   for (const [index, entry] of liveEntries.entries()) {
     const url = new URL(entry.url);
     const expectedVideoId =
       entry.kind === 'watch' ? url.searchParams.get('v') : url.pathname.slice(6);
+    // Events arriving during capture still belong to the previous watch.
+    if (index > 0) {
+      priorPublicCaptureIncomplete ||=
+        capturedLogCount === undefined ||
+        session.pageLogs.slice(capturedLogCount).some(isTrustedTypesWorkerBlock);
+    }
+    capturedLogCount = undefined;
     session.clearPageLogs();
     let loaded = false;
     let state:
@@ -1381,7 +1394,13 @@ async function runLivePhase(
       previousUrl = entry.url;
       const screenshot = `firefox-live-${String(index + 1).padStart(2, '0')}.png`;
       await writeFile(join(output, screenshot), await session.captureScreenshot());
-      await captureConsole(rendererResult.workerPolicyFallback);
+      const pageLogs = [...session.pageLogs];
+      await captureConsole({
+        workerPolicyFallback: rendererResult.workerPolicyFallback,
+        pageLogs,
+        ...(priorPublicCaptureIncomplete ? { priorPublicCaptureIncomplete: true } : {}),
+      });
+      capturedLogCount = pageLogs.length;
       assert.equal(
         countUnexpectedLiveErrors(session.pageLogs, rendererResult.workerPolicyFallback),
         0,
@@ -1659,12 +1678,8 @@ export async function runFirefoxInstallation(
 
     await stopMock();
     stopMock = undefined;
-    const activeSession = session;
-    const liveResult = await runLivePhase(session, liveEntries, output, (workerPolicyFallback) =>
-      activeConsoleObservation.capture('public-capture', {
-        workerPolicyFallback,
-        pageLogs: [...activeSession.pageLogs],
-      })
+    const liveResult = await runLivePhase(session, liveEntries, output, (evidence) =>
+      activeConsoleObservation.capture('public-capture', evidence)
     );
     live = liveResult.observations;
     if (liveResult.admissionUnresponsive) {

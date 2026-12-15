@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **Replay** — Restore chat messages when seeking to the exact time of the last message fetched through sequential replay pages.
+- **Worker recovery** — Keep comments available for recovery if a notification fails after the batch is sent to the Worker.
 
 ## [0.47.0] - 2026-11-11
 
