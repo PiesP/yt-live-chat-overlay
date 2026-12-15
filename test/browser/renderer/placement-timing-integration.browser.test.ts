@@ -404,12 +404,13 @@ describe('Placement through source, runtime and renderer', () => {
       frames.mockClear();
       for (const [frame] of pending) frame(clock.now);
     };
-    return { fixture, paidCard: event.message, frames, render };
+    return { fixture, paidCard: event.message, frames, render, settings };
   }
 
   it.each([
     ['main', 1],
     ['worker', 1],
+    ['main', 50],
     ['worker', 50],
   ] as const)('wakes idle %s for a fitting arrival at deferred depth %i', async (mode, count) => {
     const { fixture, paidCard, frames, render } = partialRowFixture(mode, 50);
@@ -438,9 +439,40 @@ describe('Placement through source, runtime and renderer', () => {
     expect(fixture.active()).toEqual([
       expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
     ]);
-    // The full Worker queue replaces its oldest ordinary message.
+    // A full queue replaces its oldest ordinary message.
     expect(pendingIds()).toEqual(count === 50 ? deferred.slice(1) : deferred);
   });
+
+  it.each(['clear', 'capacity'] as const)(
+    'resumes a paused idle Main queue after a %s change and the cooldown',
+    async (change) => {
+      vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+      const { fixture, frames, render, settings } = partialRowFixture('main', 50);
+      const transitions: boolean[] = [];
+      fixture.renderer.onBacklogPauseChange = (paused) => transitions.push(paused);
+      for (let i = 0; i < 50; i++) {
+        fixture.renderer.addMessage(makeMessage('deferred-' + i, 10_000));
+      }
+      await Promise.resolve();
+      for (let i = 0; i < 60 && frames.mock.calls.length; i++) {
+        render();
+        clock.now += 16;
+      }
+      expect(transitions).toEqual([true]);
+      expect(frames).not.toHaveBeenCalled();
+      if (change === 'clear') {
+        fixture.renderer.clearPendingQueue();
+      } else {
+        fixture.renderer.updateSettings({ ...DEFAULT_SETTINGS, ...settings, queueMaxSize: 200 });
+      }
+      render();
+      expect(transitions).toEqual([true]);
+      clock.now += DEFAULT_SETTINGS.backlogToggleCooldownMs;
+      render();
+      expect(transitions).toEqual([true, false]);
+      expect(fixture.renderer.getQueueLength()).toBe(change === 'clear' ? 0 : 50);
+    }
+  );
 
   it.each([
     ['main', 16],

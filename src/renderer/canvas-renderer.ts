@@ -1312,6 +1312,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     void scheduleOverlayTask(
       () => {
         this.pendingQueue.trim(this.settings.backgroundQueueMax);
+        this.wakeForBacklogResume();
       },
       { priority: 'background' }
     ).catch((error: unknown) => {
@@ -1338,6 +1339,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.drainCursors.clear();
     this.drainResumePriority = undefined;
     this.higherPrioritySuccesses = 0;
+    this.wakeForBacklogResume();
     return messages;
   }
 
@@ -1392,6 +1394,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.drainCursors.clear();
     this.drainResumePriority = undefined;
     this.higherPrioritySuccesses = 0;
+    this.wakeForBacklogResume();
   }
 
   /**
@@ -1414,10 +1417,10 @@ export class CanvasRenderer implements RuntimeRenderer {
   prepareForRefresh(): void {
     this.recoveredPresentationAccounting = new WeakMap();
     this.clearActiveMessages();
+    this.backlog.resetVisualState();
     this.clearPendingQueue();
     this.fallbackIngressQueue.clear();
     this.workerManager.clearState();
-    this.backlog.resetVisualState();
     this.dimensionCache.clear();
     resetBidiLayoutCaches();
     for (const bucket of this.farOpacityBuckets) bucket.length = 0;
@@ -1464,8 +1467,8 @@ export class CanvasRenderer implements RuntimeRenderer {
       // before stopping the loop. When the status changes, the loop is
       // restarted via setConnectionStatus.
       if (
-        !this.backlogPaused &&
         this.activeMessages.length === 0 &&
+        !this.needsBacklogResume() &&
         this.pendingQueue.toArray().every((message) => this.capacityDeferred.has(message))
       ) {
         // H2: Allow one extra frame for status bar rendering when idle
@@ -2568,6 +2571,7 @@ export class CanvasRenderer implements RuntimeRenderer {
           this.settings.colors[key as keyof OverlaySettings['colors']]
       );
     this.updateSharedSettings(settings, options);
+    this.wakeForBacklogResume();
     this.translationBatchSize = settings.translationBatchSize;
     if (translationConfigurationChanged) {
       this.translationConfigurationGeneration++;
@@ -3501,6 +3505,15 @@ export class CanvasRenderer implements RuntimeRenderer {
   resetBurstDetector(): void {
     this.burstDetector.resume();
   }
+  // Frames can finish a cooldown, but cannot make an entirely deferred queue smaller.
+  private needsBacklogResume(): boolean {
+    return this.backlogPaused && this.backlog.shouldToggle(this.getQueueLength(), this.settings);
+  }
+
+  private wakeForBacklogResume(): void {
+    if (!this.workerManager.isActive && this.needsBacklogResume()) this.startRenderLoop();
+  }
+
   private updateBacklogPause(): void {
     this.backlog.update(this.getQueueLength(), this.settings);
   }
