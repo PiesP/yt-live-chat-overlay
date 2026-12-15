@@ -931,7 +931,10 @@ errors fail acceptance. The existing native Trusted Types Worker-block report
 is recorded separately only when paired one-to-one with page BiDi evidence
 and the validated Main-renderer fallback. The source link must resolve
 to the packaged Worker constructor; background errors and unmatched policy rows
-still fail. [The Worker constructor contract](https://developer.mozilla.org/en-US/docs/Web/API/Worker/Worker)
+still fail. The Browser Console accumulates rows across watches. After a missed
+watch capture or a matching page event without a console row, later rows cannot
+be attributed to a specific watch. Preserve existing exact matches and reject
+new ambiguous rows. [The Worker constructor contract](https://developer.mozilla.org/en-US/docs/Web/API/Worker/Worker)
 documents the enforced Trusted Types rejection.
 `firefox-console-observation.json` retains the observation window and control/candidate distinction;
 `firefox-page-console.json` retains bounded, redacted page events with their
