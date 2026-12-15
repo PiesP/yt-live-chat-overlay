@@ -331,12 +331,115 @@ describe('Placement through source, runtime and renderer', () => {
 
   afterEach(() => {
     harness?.close();
+    clearTextMeasurementCaches();
     harness = null;
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.body.replaceChildren();
     CoupledWorker.last = null;
+  });
+
+  function partialRowFixture(
+    mode: 'main' | 'worker',
+    queueMaxSize: number = DEFAULT_SETTINGS.queueMaxSize
+  ) {
+    const nativeContext = document.createElement('canvas').getContext('2d');
+    if (!nativeContext) throw new Error('Native Canvas 2D is needed to measure the row pitch');
+    clearTextMeasurementCaches();
+    // A no-body Super Chat with both labels hidden still paints a 40px card.
+    // Select a supported font size using native metrics, since platform
+    // font fallback affects the baseline but not the paid card padding.
+    const fontSize = [36, 38, 40, 42, 44, 46, 48, 50].find((size) => {
+      const baseline = getRegularRowHeight(
+        size,
+        DEFAULT_SETTINGS.fontWeight,
+        DEFAULT_SETTINGS.fontFamily,
+        0,
+        nativeContext
+      );
+      return baseline > 40 && baseline < 60;
+    });
+    if (fontSize === undefined) throw new Error('No supported font yields the required row pitch');
+
+    vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const settings: Partial<OverlaySettings> = {
+      fontSize,
+      queueMaxSize,
+      burstSampleWindow: 60,
+      safeTop: 0.25,
+      safeBottom: 0.5,
+      laneSpacing: 20,
+      danmakuMode: 'top',
+      showAuthor: { ...DEFAULT_SETTINGS.showAuthor, superChat: false },
+      showSuperChatAmount: false,
+    };
+    const fixture = createHarness(mode, clock, settings);
+    harness = fixture;
+    const [event] = extractChatEvents(
+      [
+        {
+          addChatItemAction: {
+            item: {
+              liveChatPaidMessageRenderer: {
+                id: 'no-body-super-chat',
+                authorName: { simpleText: 'Viewer' },
+                purchaseAmountText: { simpleText: '$2.00' },
+              },
+            },
+          },
+        },
+      ],
+      () => ({ ...DEFAULT_SETTINGS, ...settings })
+    );
+    if (!event) throw new Error('The renderer fixture must be accepted by the chat parser');
+    const frames = vi.mocked(requestAnimationFrame);
+    const render = () => {
+      // Main and Worker can both own a queued callback during initialization.
+      const cancelled = vi.mocked(cancelAnimationFrame).mock.calls;
+      const pending = frames.mock.calls.filter(
+        (_, index) => !cancelled.some(([id]) => id === frames.mock.results[index]?.value)
+      );
+      expect(pending.length).toBeGreaterThan(0);
+      frames.mockClear();
+      for (const [frame] of pending) frame(clock.now);
+    };
+    return { fixture, paidCard: event.message, frames, render };
+  }
+
+  it.each([
+    ['main', 1],
+    ['worker', 1],
+    ['worker', 50],
+  ] as const)('wakes idle %s for a fitting arrival at deferred depth %i', async (mode, count) => {
+    const { fixture, paidCard, frames, render } = partialRowFixture(mode, 50);
+    for (let i = 0; i < count; i++) {
+      fixture.renderer.addMessage(makeMessage('regular-' + i, 10_000));
+    }
+    await Promise.resolve();
+    // Let each batch defer and the 500 ms grace period elapse without a resize or burst change.
+    for (let i = 0; i < 60 && frames.mock.calls.length; i++) {
+      render();
+      clock.now += 16;
+    }
+    expect(fixture.renderer.getLaneDensityFactor()).toBe(1);
+    expect(fixture.active()).toEqual([]);
+    const pendingIds = () =>
+      (fixture.worker
+        ? (fixture.worker.backend as unknown as { pendingQueue: { id: string }[] }).pendingQueue
+        : fixture.renderer.getPendingQueueMessages()
+      ).map(({ id }) => id);
+    const deferred = Array.from({ length: count }, (_, index) => 'regular-' + index);
+    expect(pendingIds()).toEqual(deferred);
+    expect(frames).not.toHaveBeenCalled();
+    fixture.renderer.addMessage(paidCard);
+    await Promise.resolve();
+    render();
+    expect(fixture.active()).toEqual([
+      expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
+    ]);
+    // The full Worker queue replaces its oldest ordinary message.
+    expect(pendingIds()).toEqual(count === 50 ? deferred.slice(1) : deferred);
   });
 
   it.each([
@@ -350,118 +453,56 @@ describe('Placement through source, runtime and renderer', () => {
     'retries the pending paid card when %s density falls after %i arrivals',
     async (mode, arrivals) => {
       vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-      const nativeContext = document.createElement('canvas').getContext('2d');
-      if (!nativeContext) throw new Error('Native Canvas 2D is needed to measure the row pitch');
-      clearTextMeasurementCaches();
-      try {
-        // A no-body Super Chat with both labels hidden still paints a 40px card.
-        // Select a supported font size using native metrics, since platform
-        // font fallback affects the baseline but not the paid card padding.
-        const fontSize = [36, 38, 40, 42, 44, 46, 48, 50].find((size) => {
-          const baseline = getRegularRowHeight(
-            size,
-            DEFAULT_SETTINGS.fontWeight,
-            DEFAULT_SETTINGS.fontFamily,
-            0,
-            nativeContext
-          );
-          return baseline > 40 && baseline < 60;
+      const { fixture, paidCard, frames, render } = partialRowFixture(mode);
+      fixture.renderer.setReplayMode(false);
+      // Drive the real rate sampler without filling the queue with unrelated rows.
+      const { burstDetector } = fixture.renderer as unknown as {
+        burstDetector: { onMessageReceived(): void };
+      };
+      const sample = () => {
+        clock.now += 500;
+        vi.advanceTimersByTime(500);
+      };
+      for (let i = 0; i < arrivals; i++) burstDetector.onMessageReceived();
+      sample();
+      expect(fixture.renderer.getLaneDensityFactor()).toBe(0.5);
+
+      fixture.renderer.addMessage(paidCard);
+      await Promise.resolve();
+      render();
+      expect(fixture.active()).toEqual([]);
+      if (mode === 'main') {
+        expect(fixture.renderer.observability.getMetrics()).toMatchObject({
+          activeMessages: 0,
+          queueDepth: 1,
         });
-        if (fontSize === undefined)
-          throw new Error('No supported font yields the required row pitch');
-
-        vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
-        const settings: Partial<OverlaySettings> = {
-          fontSize,
-          burstSampleWindow: 60,
-          safeTop: 0.25,
-          safeBottom: 0.5,
-          laneSpacing: 20,
-          danmakuMode: 'top',
-          showAuthor: { ...DEFAULT_SETTINGS.showAuthor, superChat: false },
-          showSuperChatAmount: false,
-        };
-        harness = createHarness(mode, clock, settings);
-        harness.renderer.setReplayMode(false);
-        // Drive the real rate sampler without filling the queue with unrelated rows.
-        const { burstDetector } = harness.renderer as unknown as {
-          burstDetector: { onMessageReceived(): void };
-        };
-        const sample = () => {
-          clock.now += 500;
-          vi.advanceTimersByTime(500);
-        };
-        const frames = vi.mocked(requestAnimationFrame);
-        const render = () => {
-          // Main and Worker can both own a queued callback during initialization.
-          const cancelled = vi.mocked(cancelAnimationFrame).mock.calls;
-          const pending = frames.mock.calls.filter(
-            (_, index) => !cancelled.some(([id]) => id === frames.mock.results[index]?.value)
-          );
-          expect(pending.length).toBeGreaterThan(0);
-          frames.mockClear();
-          for (const [frame] of pending) frame(clock.now);
-        };
-        for (let i = 0; i < arrivals; i++) burstDetector.onMessageReceived();
-        sample();
-        expect(harness.renderer.getLaneDensityFactor()).toBe(0.5);
-
-        const [event] = extractChatEvents(
-          [
-            {
-              addChatItemAction: {
-                item: {
-                  liveChatPaidMessageRenderer: {
-                    id: 'no-body-super-chat',
-                    authorName: { simpleText: 'Viewer' },
-                    purchaseAmountText: { simpleText: '$2.00' },
-                  },
-                },
-              },
-            },
-          ],
-          () => ({ ...DEFAULT_SETTINGS, ...settings })
-        );
-        if (!event) throw new Error('The renderer fixture must be accepted by the chat parser');
-        harness.renderer.addMessage(event.message);
-        await Promise.resolve();
+      }
+      sample();
+      if (arrivals > 16) {
+        // The rate still exceeds 30/s at the end of the 500 ms idle grace.
+        expect(fixture.renderer.getLaneDensityFactor()).toBe(0.5);
         render();
-        expect(harness.active()).toEqual([]);
-        if (mode === 'main') {
-          expect(harness.renderer.observability.getMetrics()).toMatchObject({
-            activeMessages: 0,
-            queueDepth: 1,
-          });
-        }
-        sample();
-        if (arrivals > 16) {
-          // The rate still exceeds 30/s at the end of the 500 ms idle grace.
-          expect(harness.renderer.getLaneDensityFactor()).toBe(0.5);
-          render();
-          expect(harness.active()).toEqual([]);
+        expect(fixture.active()).toEqual([]);
+        expect(frames).not.toHaveBeenCalled();
+        expect(fixture.renderer.getQueueLength()).toBe(1);
+        if (arrivals === 500) {
+          // The average stays extreme until sampling stops after 15 s of silence.
+          for (let i = 0; i < 29; i++) sample();
+          expect(fixture.renderer.getLaneDensityFactor()).toBe(0.5);
           expect(frames).not.toHaveBeenCalled();
-          expect(harness.renderer.getQueueLength()).toBe(1);
-          if (arrivals === 500) {
-            // The average stays extreme until sampling stops after 15 s of silence.
-            for (let i = 0; i < 29; i++) sample();
-            expect(harness.renderer.getLaneDensityFactor()).toBe(0.5);
-            expect(frames).not.toHaveBeenCalled();
-          }
-          sample();
         }
-        expect(harness.renderer.getLaneDensityFactor()).toBe(arrivals === 500 ? 1 : 0.75);
-        render();
-        expect(harness.active()).toEqual([
-          expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
-        ]);
-        if (mode === 'main') {
-          expect(harness.renderer.observability.getMetrics()).toMatchObject({
-            activeMessages: 1,
-            queueDepth: 0,
-          });
-        }
-      } finally {
-        clearTextMeasurementCaches();
+        sample();
+      }
+      expect(fixture.renderer.getLaneDensityFactor()).toBe(arrivals === 500 ? 1 : 0.75);
+      render();
+      expect(fixture.active()).toEqual([
+        expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
+      ]);
+      if (mode === 'main') {
+        expect(fixture.renderer.observability.getMetrics()).toMatchObject({
+          activeMessages: 1,
+          queueDepth: 0,
+        });
       }
     }
   );

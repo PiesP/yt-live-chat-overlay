@@ -1213,11 +1213,13 @@ export class CanvasRenderer implements RuntimeRenderer {
 
     this.updateBacklogPause();
 
-    // Trigger an immediate render frame so the message appears within
-    // one frame (~16ms) instead of waiting for the next natural rAF.
-    // When the loop self-idled (animFrameId === null), restart it.
-    // Skip if paused — the render loop would just return immediately.
-    if (this.pendingQueue.size === 1 && !this.isPaused && !this.isVideoPaused) {
+    // A nonempty queue can idle when every row is deferred. A newly
+    // admitted row may fit the current grid without a resize or density change.
+    if (
+      (this.animFrameId === null || this.pendingQueue.size === 1) &&
+      !this.isPaused &&
+      !this.isVideoPaused
+    ) {
       if (this.animFrameId !== null) {
         this.animFrameId = clearSafeAnimationFrame(this.animFrameId);
       }

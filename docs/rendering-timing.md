@@ -146,7 +146,10 @@ the baseline row height, the candidate stays in the bounded pending queue.
 Otherwise the size failure counts as oversized. Geometry, settings or replacement
 can invalidate deferral. A burst-driven grid change can wake an idle renderer
 with pending work, including when rate sampling stops after inactivity.
-An unchanged grid requires no polling for deferred rows.
+A newly admitted row can also wake the renderer, including when it displaces
+another row in a full Worker queue. It can fit the partial block even while
+the older rows remain deferred. An unchanged grid requires no polling for
+those deferred rows.
 
 ## Burst rates and Backlog selection
 
