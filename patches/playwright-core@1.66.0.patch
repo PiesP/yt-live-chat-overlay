@@ -1,0 +1,12 @@
+diff --git a/lib/coreBundle.js b/lib/coreBundle.js
+--- a/lib/coreBundle.js
++++ b/lib/coreBundle.js
+@@ -40091,7 +40091,7 @@
+           const skipDefaultOverrides = browserOptions.noDefaults && this._crPage._browserContext === this._crPage._browserContext._browser._defaultContext;
+           if (this._crPage._browserContext.needsPlaywrightBinding())
+             promises2.push(this.exposePlaywrightBinding());
+-          if (this._isMainFrame())
++          if (this._isMainFrame() && !skipDefaultOverrides)
+             promises2.push(this._client.send("Emulation.setFocusEmulationEnabled", { enabled: true }));
+           const options = this._crPage._browserContext._options;
+           if (options.bypassCSP)
