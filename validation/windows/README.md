@@ -1019,6 +1019,22 @@ the record does not establish the cause of a TCP-table mismatch.
 
 ### Focused natural Chrome qualification (#407)
 
+The natural Chrome launcher attaches to its owned default context with
+`connectOverCDP({ noDefaults: true })`. [Playwright 1.66.0](https://github.com/microsoft/playwright/pull/44101)
+enables focus emulation even on that connection, so the background tab can
+remain visible. The version-bound development patch in
+[`patches/`](../../patches/playwright-core@1.66.0.patch) restores native
+visibility on this connection type. Other tools using the same patched
+package and option also inherit this behavior. Ordinary connections and
+new browser contexts retain their defaults.
+
+When updating the driver, compare the unpatched version first. Check the
+actual bundled driver, both tabs' trusted visibility changes in the same
+window and the original document after closing the other tab. Remove the
+patch when supported native behavior is available. A driver comparison
+does not establish launcher ownership or qualify the native tab and PiP
+fixture. Keep the two admission steps below separate.
+
 For a clean, committed prepared checkout, create the ignored source-owned input
 `validation/windows/inputs/natural-chrome-qualification.json` containing
 `{"naturalChromeQualification":"launcher"}`. It must be the only input besides
