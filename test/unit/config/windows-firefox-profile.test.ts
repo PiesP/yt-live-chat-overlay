@@ -398,7 +398,7 @@ function createSession(
     seekRangeUnavailable?: boolean;
     secondChatMode?: 'live' | 'replay' | 'unknown';
     settingsPersisted?: boolean;
-    failPublicSettingsRead?: boolean;
+    failPublicSettingsReadAt?: number;
     translatorSupported?: boolean;
     misleadingTranslatorState?: boolean;
     originalCommentLost?: boolean;
@@ -683,8 +683,7 @@ function createSession(
       new Script(expression);
       calls.push('wait');
       if (
-        options.failPublicSettingsRead &&
-        publicPage === 1 &&
+        publicPage === options.failPublicSettingsReadAt &&
         !settingsRetried &&
         description === 'the public UI font size to persist in extension storage'
       ) {
@@ -2105,7 +2104,7 @@ describe('Windows Firefox installation profile', () => {
 
   it('preserves the settings timeout before a separate successful retry readback', async () => {
     const { output, root } = await createBundle();
-    const { session } = createSession({ failPublicSettingsRead: true });
+    const { session } = createSession({ failPublicSettingsReadAt: 1 });
     await expect(
       runFirefoxInstallation(
         {
@@ -2352,55 +2351,89 @@ describe('Windows Firefox installation profile', () => {
     });
   });
 
-  it('passes only validated public fallback evidence to the independent console observer', async () => {
-    const { output, root } = await createBundle();
-    const { session } = createSession({
-      publicPolicyFallback: true,
-      liveState: {
-        renderer: 'main',
-        videoPaused: false,
-        videoReadyState: 4,
-        canvasCount: 1,
-        overlayCount: 1,
-        pageScriptCount: 1,
-        renderedMessageCount: 1,
-        settingsButtonCount: 1,
-        workerBridgeReady: true,
-        workerReady: false,
-      },
-    });
-    const capture = vi.fn(async (_label: string, _evidence?: unknown) => {});
-    await runFirefoxInstallation(
-      {
-        executablePath: '/test/firefox.exe',
-        output,
-        root,
-        liveUrls: [
-          'https://www.youtube.com/watch?v=live',
-          'https://www.youtube.com/watch?v=replay',
-        ],
-      },
-      {
-        launch: async () => session,
-        observeConsole: async () => ({
-          bindCandidate: async () => {},
-          capture,
-          finish: async () => ({}),
-        }),
-      }
-    );
-    const publicCalls = capture.mock.calls.filter(([label]) => label === 'public-capture');
-    expect(publicCalls).toHaveLength(2);
-    for (const [, evidence] of publicCalls)
-      expect(evidence).toMatchObject({
-        workerPolicyFallback: true,
-        pageLogs: expect.arrayContaining([
-          expect.objectContaining({ level: 'error', type: 'javascript' }),
-        ]),
+  it.each(['complete', 'missed', 'late', 'ordinary'] as const)(
+    'reports the public console boundary after a %s watch',
+    async (scenario) => {
+      const missed = scenario === 'missed';
+      const { output, root } = await createBundle();
+      const { session, calls } = createSession({
+        ...(missed ? { failPublicSettingsReadAt: 0 } : {}),
+        publicPolicyFallback: true,
+        liveState: {
+          renderer: 'main',
+          videoPaused: false,
+          videoReadyState: 4,
+          canvasCount: 1,
+          overlayCount: 1,
+          pageScriptCount: 1,
+          renderedMessageCount: 1,
+          settingsButtonCount: 1,
+          workerBridgeReady: true,
+          workerReady: false,
+        },
       });
-    expect(capture).toHaveBeenCalledWith('after-deterministic');
-    expect(capture).toHaveBeenCalledWith('before-uninstall');
-  });
+      const capture = vi.fn(async (label: string, _evidence?: unknown) => {
+        if (label !== 'public-capture') return;
+        if (scenario === 'late') {
+          const event = session.pageLogs.find(({ level }) => level === 'error');
+          if (!event) throw new Error('Expected a policy event');
+          session.pageLogs.push({ ...event });
+        }
+        if (scenario === 'ordinary') {
+          session.pageLogs.push({ level: 'info', type: 'console', text: 'ordinary message' });
+        }
+      });
+      const run = runFirefoxInstallation(
+        {
+          executablePath: '/test/firefox.exe',
+          output,
+          root,
+          liveUrls: [
+            'https://www.youtube.com/watch?v=live',
+            'https://www.youtube.com/watch?v=replay',
+          ],
+        },
+        {
+          launch: async () => session,
+          observeConsole: async () => ({
+            bindCandidate: async () => {},
+            capture,
+            finish: async () => ({}),
+          }),
+        }
+      );
+      if (missed) {
+        await expect(run).rejects.toThrow('public YouTube page did not prove installed rendering');
+        const receipt = JSON.parse(
+          await readFile(join(output, 'firefox-installation-result.json'), 'utf8')
+        );
+        expect(receipt.status).toBe('failed');
+        expect(receipt.observations.live[0]).toMatchObject({
+          status: 'unverified',
+          failureCategory: 'settings-timeout',
+        });
+        expect(receipt.observations.live[1]).toMatchObject({ loaded: true });
+      } else {
+        await run;
+      }
+      expect(calls.slice(-2)).toEqual(['uninstall', 'close']);
+      const publicCalls = capture.mock.calls.filter(([label]) => label === 'public-capture');
+      expect(publicCalls).toHaveLength(missed ? 1 : 2);
+      for (const [index, [, evidence]] of publicCalls.entries()) {
+        if (missed || (scenario === 'late' && index === 1))
+          expect(evidence).toHaveProperty('priorPublicCaptureIncomplete', true);
+        else expect(evidence).not.toHaveProperty('priorPublicCaptureIncomplete');
+        expect(evidence).toMatchObject({
+          workerPolicyFallback: true,
+          pageLogs: expect.arrayContaining([
+            expect.objectContaining({ level: 'error', type: 'javascript' }),
+          ]),
+        });
+      }
+      expect(capture).toHaveBeenCalledWith('after-deterministic');
+      expect(capture).toHaveBeenCalledWith('before-uninstall');
+    }
+  );
 
   it('finishes failed console observation and preserves owned cleanup', async () => {
     const { output, root } = await createBundle();
