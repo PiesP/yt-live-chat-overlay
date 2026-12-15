@@ -44,6 +44,7 @@ function setupTranslation() {
   const released = vi.fn((message: ChatMessage, id: string) =>
     renderer.cancelWorkerTranslation(id, message)
   );
+  let failedMeasurement: ChatMessage | undefined;
   const manager = new RenderWorkerManager({
     settings,
     observability: {
@@ -51,7 +52,10 @@ function setupTranslation() {
       updateQueueDepth: vi.fn(),
       updateLaneUtilization: vi.fn(),
     } as unknown as ObservabilityReporter,
-    estimateDimensions: () => ({ width: 80, height: 20 }),
+    estimateDimensions: (entry) => {
+      if (entry === failedMeasurement) throw new Error('measurement failed');
+      return { width: 80, height: 20 };
+    },
     estimateTranslatedDimensions: () => geometry,
     getMessagePriority: () => 0,
     getEffectiveSpeedPxPerSec: () => 100,
@@ -61,6 +65,7 @@ function setupTranslation() {
   renderer.workerManager = manager;
   const state = manager as unknown as {
     worker: Worker | null;
+    flushBatch(): void;
     scheduleResizeRemeasure(worker: Worker): void;
     pruneSentMessages(active: string[], pending: string[], processed: number): void;
   };
@@ -85,6 +90,10 @@ function setupTranslation() {
     dispatched,
     released,
     sent,
+    flush: () => state.flushBatch(),
+    failMeasurement: (entry: ChatMessage) => {
+      failedMeasurement = entry;
+    },
     refuseBatch: () => (refuseBatch = true),
     resize: () => state.scheduleResizeRemeasure(worker),
     pruneOriginal: () => state.pruneSentMessages([], [], 1),
@@ -134,6 +143,102 @@ describe('Worker translation ownership across replacement posts', () => {
         });
       } finally {
         fixture.destroy();
+      }
+    }
+  );
+
+  it.each(['inspect', 'throw', 'clear', 'destroy', 'replace again', 'measurement'] as const)(
+    'restores the entire rejected batch before release callbacks (%s)',
+    async (action) => {
+      const fixture = setupTranslation();
+      const { manager, message, replace, released, dispatched, flush } = fixture;
+      const peer = { ...message, id: 'peer' };
+      const first = replace('first rejected edit');
+      const second = { ...replace('second rejected edit'), id: peer.id };
+      const retry = { ...replace('reentrant edit'), id: peer.id };
+      const observations: boolean[] = [];
+      try {
+        manager.sendToWorker(message);
+        manager.sendToWorker(peer);
+        await Promise.resolve();
+        const signals = fixture.translate.mock.calls.map(([, options]) => options.signal);
+        expect(signals).toHaveLength(2);
+        if (action === 'measurement') {
+          fixture.failMeasurement(second);
+        } else {
+          fixture.refuseBatch();
+        }
+        released.mockImplementationOnce(() => {
+          // Read through the public owner lookup before allowing reentrant work.
+          observations.push(
+            manager.isCurrentMessage(message.id, message),
+            manager.isCurrentMessage(peer.id, peer),
+            manager.isCurrentMessage(first.id, first),
+            manager.isCurrentMessage(second.id, second)
+          );
+          if (action === 'throw') throw new Error('release notification failed');
+          if (action === 'clear') manager.clearState();
+          if (action === 'destroy') fixture.destroy();
+          if (action === 'replace again') manager.sendToWorker(retry);
+        });
+        manager.sendToWorker(first);
+        manager.sendToWorker(second);
+        expect(flush).not.toThrow();
+        await Promise.resolve();
+
+        expect(observations).toEqual([true, true, false, false]);
+        expect(dispatched.mock.calls.map(([entry]) => entry)).toEqual([message, peer]);
+        const retired = action === 'clear' || action === 'destroy';
+        expect(signals.map((signal) => signal.aborted)).toEqual([retired, retired]);
+        for (const original of [message, peer]) {
+          expect(manager.isCurrentMessage(original.id, original)).toBe(!retired);
+        }
+        const attempts = action === 'replace again' ? [first, second, retry] : [first, second];
+        const expected = retired ? [...attempts, message, peer] : attempts;
+        expect(released).toHaveBeenCalledTimes(expected.length);
+        for (const item of expected) {
+          expect(released.mock.calls.filter(([entry]) => entry === item)).toHaveLength(1);
+        }
+        expect(fixture.sent.filter(({ type }) => type === 'addMessages')).toHaveLength(1);
+      } finally {
+        if (action !== 'destroy' || manager.isActive) fixture.destroy();
+      }
+    }
+  );
+
+  it.each(['clear', 'destroy', 'new edit', 'throw'] as const)(
+    'commits the coalesced edit before notifying a superseded local owner (%s)',
+    async (action) => {
+      const fixture = setupTranslation();
+      const { manager, message, replace, released, dispatched } = fixture;
+      const first = replace('superseded edit');
+      const second = replace('next edit');
+      const latest = replace('reentrant edit');
+      try {
+        manager.sendToWorker(message);
+        await Promise.resolve();
+        manager.sendToWorker(first);
+        released.mockImplementationOnce(() => {
+          if (action === 'throw') throw new Error('release notification failed');
+          if (action === 'clear') manager.clearState();
+          if (action === 'destroy') fixture.destroy();
+          if (action === 'new edit') manager.sendToWorker(latest);
+        });
+
+        expect(() => manager.sendToWorker(second)).not.toThrow();
+        await Promise.resolve();
+        const survivor = action === 'new edit' ? latest : action === 'throw' ? second : undefined;
+        expect(dispatched.mock.calls.map(([entry]) => entry)).toEqual(
+          survivor ? [message, survivor] : [message]
+        );
+        for (const item of [message, first, second, ...(action === 'new edit' ? [latest] : [])]) {
+          expect(manager.isCurrentMessage(message.id, item)).toBe(item === survivor);
+          expect(released.mock.calls.filter(([entry]) => entry === item)).toHaveLength(
+            item === survivor ? 0 : 1
+          );
+        }
+      } finally {
+        if (action !== 'destroy' || manager.isActive) fixture.destroy();
       }
     }
   );

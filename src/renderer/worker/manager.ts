@@ -835,9 +835,6 @@ export class RenderWorkerManager {
     if (!this.pendingBatchPreviousStates.has(id)) {
       this.pendingBatchPreviousStates.set(id, posted ?? null);
     }
-    if (previous && previous.message !== posted?.message && previous.message !== message) {
-      this.deps.onMessageReleased?.(previous.message, id);
-    }
     this.sentMessages.set(id, {
       message,
       batchSequence: this.pendingBatchSequence,
@@ -846,27 +843,7 @@ export class RenderWorkerManager {
       ...(presentationAccounting ? { presentationAccounting } : {}),
     });
 
-    if (replaceIndex >= 0) {
-      const previous = this.pendingBatch[replaceIndex];
-      if (!previous) return false;
-      this.pendingBatch[replaceIndex] = {
-        sourceMessage: message,
-        id,
-        priority,
-        trackDrops,
-        ...(presentationAccounting ? { presentationAccounting } : {}),
-        batchSequence: previous.batchSequence,
-        epoch: previous.epoch,
-        saturationProbe: previous.saturationProbe,
-      };
-      return true;
-    }
-
-    // ── Batch instead of immediate postMessage ──────────────────────
-    // During chat bursts, multiple sendToWorker calls arrive in the same
-    // microtask turn. Batching them into a single postMessage reduces
-    // cross-thread overhead while keeping display latency to one microtask.
-    this.pendingBatch.push({
+    const entry = {
       sourceMessage: message,
       id,
       priority,
@@ -874,10 +851,20 @@ export class RenderWorkerManager {
       ...(presentationAccounting ? { presentationAccounting } : {}),
       batchSequence: this.pendingBatchSequence,
       epoch: this.currentEpoch,
-      saturationProbe,
-    });
-    if (this.pendingBatch.length >= MAX_ADD_MESSAGES_PER_BATCH) this.flushBatch();
-    else this.scheduleBatchFlush();
+      saturationProbe: this.pendingBatch[replaceIndex]?.saturationProbe ?? saturationProbe,
+    };
+    if (replaceIndex >= 0) {
+      this.pendingBatch[replaceIndex] = entry;
+    } else {
+      this.pendingBatch.push(entry);
+      if (this.pendingBatch.length >= MAX_ADD_MESSAGES_PER_BATCH) this.flushBatch();
+      else this.scheduleBatchFlush();
+    }
+
+    // A synchronous release can clear the batch or stage a newer edit.
+    if (previous && previous.message !== posted?.message && previous.message !== message) {
+      this.notifyReleased(previous.message, id);
+    }
     return true;
   }
 
@@ -1038,61 +1025,46 @@ export class RenderWorkerManager {
     const previousStates = new Map(this.pendingBatchPreviousStates);
     this.pendingBatchPreviousStates.clear();
     this.pendingBatchSequence = 0;
-    if (batch.length === 0) return;
+    const first = batch[0];
+    if (!first) return;
     const worker = this.worker;
     if (!worker) {
-      this.discardPendingBatch(batch, previousStates);
+      this.discardPendingBatch(first.batchSequence, previousStates);
       return;
     }
 
-    const messages = batch.map((entry) => {
-      const dimensions = this.deps.estimateDimensions(entry.sourceMessage);
-      return serializeWorkerMessage({
-        message: entry.sourceMessage,
-        id: entry.id,
-        dimensions,
-        priority: entry.priority,
-        burstSpeedMultiplier: this.computeBurstSpeedMultiplier(),
-        settings: this.deps.settings,
-        trackDrops: entry.trackDrops,
-        ...(entry.presentationAccounting
-          ? { presentationAccounting: entry.presentationAccounting }
-          : {}),
-      });
-    });
-
-    if (messages.length === 0) return;
-
-    const workerMessage: Record<string, unknown> = {
-      type: 'addMessages',
-      messages,
-      batchSequence: batch[0]?.batchSequence,
-      epoch: batch[0]?.epoch,
-    };
-    const sequence = batch[0]?.batchSequence;
-    if (sequence === undefined) return;
-    this.unacknowledgedBatches.set(sequence, {
-      count: messages.length,
-      epoch: batch[0]?.epoch ?? this.currentEpoch,
-      saturationProbe: batch.some((entry) => entry.saturationProbe),
-    });
+    const { batchSequence: sequence, epoch } = first;
     try {
-      worker.postMessage(workerMessage);
+      const messages = batch.map((entry) =>
+        serializeWorkerMessage({
+          message: entry.sourceMessage,
+          id: entry.id,
+          dimensions: this.deps.estimateDimensions(entry.sourceMessage),
+          priority: entry.priority,
+          burstSpeedMultiplier: this.computeBurstSpeedMultiplier(),
+          settings: this.deps.settings,
+          trackDrops: entry.trackDrops,
+          ...(entry.presentationAccounting
+            ? { presentationAccounting: entry.presentationAccounting }
+            : {}),
+        })
+      );
+      this.unacknowledgedBatches.set(sequence, {
+        count: messages.length,
+        epoch,
+        saturationProbe: batch.some((entry) => entry.saturationProbe),
+      });
+      worker.postMessage({ type: 'addMessages', messages, batchSequence: sequence, epoch });
     } catch (error) {
       this.unacknowledgedBatches.delete(sequence);
-      this.discardPendingBatch(batch, previousStates);
-      log.warn('renderer.worker.batch-send-failed', { error: String(error) });
+      this.discardPendingBatch(sequence, previousStates);
+      log.warn('renderer.worker.batch-send-failed', { error: getErrorMessage(error) });
       return;
     }
 
     // The Worker owns the posted batch. A notification cannot undo the transfer.
     for (const [id, previous] of previousStates) {
-      if (!previous) continue;
-      try {
-        this.deps.onMessageReleased?.(previous.message, id);
-      } catch (error) {
-        log.warn('renderer.worker.release-notification-failed', { error: getErrorMessage(error) });
-      }
+      if (previous) this.notifyReleased(previous.message, id);
     }
     for (const entry of batch) {
       if (!this.active || this.worker !== worker || this.currentEpoch !== entry.epoch) break;
@@ -1106,34 +1078,38 @@ export class RenderWorkerManager {
     }
   }
 
-  /** Restore retained ownership when a raw batch cannot be posted. */
+  /** Restore every posted owner before any release can reenter the Manager. */
   private discardPendingBatch(
-    batch: Array<{
-      sourceMessage: ChatMessage;
-      id: string;
-      priority: number;
-      trackDrops: boolean;
-      batchSequence: number;
-      epoch: number;
-      saturationProbe: boolean;
-    }>,
+    sequence: number,
     previousStates: ReadonlyMap<string, RetainedWorkerMessage | null>
   ): void {
-    const failedBatchSequence = batch[0]?.batchSequence;
-    if (failedBatchSequence !== undefined) {
-      for (const [id, previous] of previousStates) {
-        const current = this.sentMessages.get(id);
-        if (current?.batchSequence !== failedBatchSequence) continue;
-        if (previous) {
-          this.sentMessages.set(id, previous);
-        } else {
-          this.sentMessages.delete(id);
-        }
-        if (current.message !== previous?.message) {
-          this.deps.onMessageReleased?.(current.message, id);
-        }
-      }
+    const discarded: [string, ChatMessage][] = [];
+    for (const [id, previous] of previousStates) {
+      const current = this.sentMessages.get(id);
+      if (current?.batchSequence !== sequence) continue;
+      if (previous) this.sentMessages.set(id, previous);
+      else this.sentMessages.delete(id);
+      if (current.message !== previous?.message) discarded.push([id, current.message]);
     }
+    for (const [id, message] of discarded) this.notifyReleased(message, id);
+  }
+
+  private notifyReleased(message: ChatMessage, id: string): void {
+    try {
+      this.deps.onMessageReleased?.(message, id);
+    } catch (error) {
+      log.warn('renderer.worker.release-notification-failed', { error: getErrorMessage(error) });
+    }
+  }
+
+  private cancelPendingBatch(): void {
+    const sequence = this.pendingBatchSequence;
+    const previousStates = new Map(this.pendingBatchPreviousStates);
+    this.pendingBatch.length = 0;
+    this.pendingBatchPreviousStates.clear();
+    this.pendingBatchSequence = 0;
+    this.batchFlushScheduled = false;
+    this.discardPendingBatch(sequence, previousStates);
   }
 
   /** Send a translation result to the render worker. */
@@ -1261,12 +1237,7 @@ export class RenderWorkerManager {
    */
   clearState(): void {
     if (!this.worker) return;
-    const pendingBatch = this.pendingBatch.splice(0);
-    const previousStates = new Map(this.pendingBatchPreviousStates);
-    this.pendingBatchPreviousStates.clear();
-    this.pendingBatchSequence = 0;
-    this.batchFlushScheduled = false;
-    if (pendingBatch.length > 0) this.discardPendingBatch(pendingBatch, previousStates);
+    this.cancelPendingBatch();
     this.deferredIngress.length = 0;
     this.higherPriorityIngressDispatches = 0;
     this.releaseAllSentMessages();
@@ -1340,12 +1311,11 @@ export class RenderWorkerManager {
     return messages;
   }
 
-  /** Destroy the render worker. */
   private releaseAllSentMessages(): void {
     const retainedMessages = [...this.sentMessages];
     this.sentMessages.clear();
     for (const [id, retained] of retainedMessages) {
-      this.deps.onMessageReleased?.(retained.message, id);
+      this.notifyReleased(retained.message, id);
     }
   }
 
@@ -1354,11 +1324,12 @@ export class RenderWorkerManager {
     this.sentMessages.delete(id);
     if (this.pendingBatchPreviousStates.has(id)) this.pendingBatchPreviousStates.set(id, null);
     if (posted && posted.message !== retained.message) {
-      this.deps.onMessageReleased?.(posted.message, id);
+      this.notifyReleased(posted.message, id);
     }
-    this.deps.onMessageReleased?.(retained.message, id);
+    this.notifyReleased(retained.message, id);
   }
 
+  /** Destroy the render worker. */
   destroy(): void {
     this.active = false;
     this._contextLost = false;
@@ -1372,13 +1343,7 @@ export class RenderWorkerManager {
         request.epoch === this.currentEpoch ? this.takeKnownMessages(request.knownMessages) : []
       );
     }
-    this.batchFlushScheduled = false;
-    const pendingBatch = this.pendingBatch.splice(0);
-    const pendingPreviousStates = new Map(this.pendingBatchPreviousStates);
-    this.pendingBatchPreviousStates.clear();
-    if (pendingBatch.length > 0) {
-      this.discardPendingBatch(pendingBatch, pendingPreviousStates);
-    }
+    this.cancelPendingBatch();
     this.deferredIngress.length = 0;
     this.higherPriorityIngressDispatches = 0;
     this.unacknowledgedBatches.clear();
@@ -1587,7 +1552,7 @@ export class RenderWorkerManager {
       if (!posted || posted.batchSequence > processedBatchSequence || currentIds.has(id)) continue;
       if (posted === retained) this.sentMessages.delete(id);
       else this.pendingBatchPreviousStates.set(id, null);
-      this.deps.onMessageReleased?.(posted.message, id);
+      this.notifyReleased(posted.message, id);
     }
   }
 
