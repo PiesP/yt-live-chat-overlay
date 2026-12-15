@@ -246,6 +246,18 @@ describe('resident collision reservations', () => {
     expect(index.apply(1, 3, [{ kind: 'refresh', value: original }])).toBe(false);
   });
 
+  it('rejects missing geometry without losing the current snapshot or consuming an epoch', () => {
+    const index = new ResidentReservations();
+    const value = reservation(0);
+    expect(index.reset(1, base, [value])).toBe(true);
+    for (const missing of [null, undefined]) {
+      expect(index.reset(2, missing as unknown as Geometry, [])).toBe(false);
+      expect(index.collides(1, 0, value, plan(value, base), 0)).toBe(true);
+    }
+    expect(index.reset(2, base, [])).toBe(true);
+    expect(index.collides(2, 0, value, plan(value, base), 0)).toBe(false);
+  });
+
   const resetValue = reservation(1, { laneIndex: 8, top: 120 });
   const sparseSeed = Array<Reservation>(2);
   sparseSeed[0] = resetValue;

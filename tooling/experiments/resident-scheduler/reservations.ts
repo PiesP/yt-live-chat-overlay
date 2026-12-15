@@ -76,6 +76,7 @@ function validSpan(span: LaneSpan, laneCount: number): boolean {
 }
 
 function validGeometry(geometry: Geometry): boolean {
+  if (!geometry) return false;
   const { laneCount, screenWidth, laneSpacing, exitPadding, headwayRatio, mode } = geometry;
   return (
     ['scroll', 'reverse', 'top', 'bottom'].includes(mode) &&

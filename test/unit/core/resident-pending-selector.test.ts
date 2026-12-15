@@ -128,6 +128,19 @@ function checkTape(selector: Selector, copy?: (expected: number[]) => number[]) 
   expect(attemptCount).toBeGreaterThan(4000);
 }
 
+function checkAppendCounterexample(selector: Selector) {
+  // The Worker edits in place before its next stable sort. Appending an edit
+  // after a priority change loses its position relative to destination peers.
+  expect(selector.insert(1024, 200)).toBe(true);
+  expect(selector.insert(1025, 0)).toBe(true);
+  expect(selector.remove(1024)).toBe(true);
+  expect(selector.insert(2048, 0)).toBe(true);
+  const inPlace = selectDrainCandidates([2048, 1025], () => 0, new Map());
+  expect(inPlace).toEqual([2048, 1025]);
+  expect(selector.select(0)).toEqual([1025, 2048]);
+  expect(selector.select(0)).not.toEqual(inPlace);
+}
+
 function checkEdges(selector: Selector) {
   expect(selector.insert(1000 + 1024, 0)).toBe(false);
   expect(selector.insert(0, 0)).toBe(false);
@@ -225,6 +238,7 @@ describe('resident numeric pending-selection experiment', () => {
 
   it('bounds slots and preserves generation fences, cursor identity and defer order', () => {
     checkEdges(new ResidentPendingSelector());
+    checkAppendCounterexample(new ResidentPendingSelector());
   });
 
   it('rejects omitted and reordered output with a fixed exact-order control', () => {
@@ -249,6 +263,7 @@ describe('resident numeric pending-selection experiment', () => {
       const engine = await wasmSelector(wasmPath);
       checkTape(engine.selector, engine.copy);
       checkEdges((await wasmSelector(wasmPath)).selector);
+      checkAppendCounterexample((await wasmSelector(wasmPath)).selector);
     }
   );
 });

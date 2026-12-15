@@ -1112,8 +1112,8 @@ export class CanvasRenderer implements RuntimeRenderer {
   private cancelWorkerTranslation(id: string, message: ChatMessage): void {
     const owner = this.workerTranslationOwners.get(id);
     if (owner?.message !== message) return;
-    owner.controller.abort();
     this.workerTranslationOwners.delete(id);
+    owner.controller.abort();
   }
 
   private cancelAllTranslationOwners(): void {
@@ -1588,26 +1588,25 @@ export class CanvasRenderer implements RuntimeRenderer {
     // synchronously. Keep checking empty frames until the toggle cooldown ends.
     this.updateBacklogPause();
 
-    this.observability.updateLaneUtilization(this.laneAllocator.getUtilization());
-    this.observability.tick();
-
     // Update density indicator based on active message count
     this.densityIndicator.update(this.activeMessages.length, this.settings.maxConcurrentMessages);
 
     // Evaluate after draining so a message activated on an idle frame is
     // positioned and drawn without an avoidable extra-rAF delay.
     const hasContent = this.activeMessages.length > 0 || this.connectionStatus !== 'connected';
-    if (!hasContent) return;
-
-    // ── Cleanup + opacity buckets (merged single pass) ──
-    const cleanupResult = cleanupAndBucketStage(rctx, now, dims, mode);
-    const frameId = ++this.presentationFrameId;
-
-    // Post-cleanup: compact array + clean lane map for expired messages
-    if (cleanupResult.anyRemoved) {
+    const cleanupResult = hasContent ? cleanupAndBucketStage(rctx, now, dims, mode) : null;
+    if (cleanupResult?.anyRemoved) {
       compactRemovedMessages(rctx, cleanupResult.writeIdx, cleanupResult.oldLength);
     }
 
+    // Sample the committed frame even when no message expired or all work is pending.
+    this.observability.updateActiveMessages(this.activeMessages.length);
+    this.observability.updateQueueDepth(this.pendingQueue.size);
+    this.observability.updateLaneUtilization(this.laneAllocator.getUtilization());
+    this.observability.tick();
+    if (!cleanupResult) return;
+
+    const frameId = ++this.presentationFrameId;
     drawStage(rctx, ctx, cleanupResult.farBuckets, frameId, dims);
     drawStage(rctx, ctx, cleanupResult.midBuckets, frameId, dims);
     drawStage(rctx, ctx, cleanupResult.nearBuckets, frameId, dims);

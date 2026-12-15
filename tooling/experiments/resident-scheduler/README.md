@@ -64,3 +64,20 @@ the current boundary's work shape. The experiment does not send actual
 Worker messages, change render or timing policy, or perform an installed
 product measurement. The pending-selection Rust/WASM artifact and this
 TypeScript geometry trial are separate experimental arms.
+
+## Disposition and reuse
+
+Retain these components as comparison fixtures for [#522](https://github.com/PiesP/yt-live-chat-overlay/issues/522).
+The shipping renderer remains the reference. Retire the prototypes when the
+scheduler comparison concludes or a replacement covers the same controls.
+Recheck the fixtures whenever production priorities, drain order, geometry
+or motion rules change.
+
+A priority-changing edit requires the host's pending order. The Worker replaces
+the row in place before a stable sort. Removing a paid row and appending its
+ordinary replacement can put it behind a younger ordinary peer. The two-slot
+control demonstrates this mismatch in TypeScript and Rust. See the
+[combined Worker comparison](https://github.com/PiesP/yt-live-chat-overlay/issues/522#issuecomment-7665651578)
+for the order-preserving alternatives. Neither prototype implements that host
+integration. Missing reset geometry rejects the proposed epoch and leaves
+the previous snapshot available.

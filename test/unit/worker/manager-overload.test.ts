@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS } from '@settings/schema';
 import type { ObservabilityReporter } from '@util/observability';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-const makeMessage = (id: string, kind: ChatMessage['kind']): ChatMessage => ({
+const makeMessage = (id: string, kind: ChatMessage['kind']): ChatMessage & { id: string } => ({
   id,
   kind,
   text: id,
@@ -359,4 +359,99 @@ describe('WorkerManager saturated ingress', () => {
     internals.worker = null;
     manager.destroy();
   });
+});
+
+describe('Worker batch ownership', () => {
+  it.each(['success', 'post failure', 'notification failure'] as const)(
+    'matches accepted Worker and retained host ownership after %s',
+    async (outcome) => {
+      const sent: Record<string, unknown>[] = [];
+      const received: Record<string, unknown>[] = [];
+      vi.stubGlobal('self', {
+        postMessage: (message: Record<string, unknown>) => received.push(structuredClone(message)),
+      });
+      const { WorkerRenderer } = await import('@renderer/worker/renderer');
+      const renderer = new WorkerRenderer();
+      const workerState = renderer as unknown as {
+        config: { queueMaxSize: number };
+        animFrameId: number;
+        pendingQueue: Array<{ id: string }>;
+        measureMessageGeometry: () => { width: number; height: number };
+      };
+      workerState.config = { queueMaxSize: 50 };
+      workerState.animFrameId = 1;
+      workerState.measureMessageGeometry = () => ({ width: 80, height: 20 });
+
+      const messages = [makeMessage('one', 'text'), makeMessage('two', 'text')];
+      const dispatched = vi.fn((_message: ChatMessage, id: string) => {
+        if (outcome === 'notification failure' && id === 'one') {
+          throw new Error('Dispatch notification failed');
+        }
+      });
+      const released = vi.fn();
+      const manager = new RenderWorkerManager({
+        settings: { ...DEFAULT_SETTINGS, queueMaxSize: 50 },
+        observability: {
+          updateActiveMessages: vi.fn(),
+          updateQueueDepth: vi.fn(),
+          updateLaneUtilization: vi.fn(),
+        } as unknown as ObservabilityReporter,
+        estimateDimensions: () => ({ width: 80, height: 20 }),
+        getMessagePriority: () => 0,
+        getEffectiveSpeedPxPerSec: () => 100,
+        onMessageDispatched: dispatched,
+        onMessageReleased: released,
+      });
+      const host = manager as unknown as {
+        worker: Worker | null;
+        unacknowledgedBatches: Map<number, unknown>;
+        applyBatchReceipt: (receipt: Record<string, unknown>) => void;
+      };
+      host.worker = {
+        postMessage(message: Record<string, unknown>) {
+          if (outcome === 'post failure') throw new Error('Post failed before enqueue');
+          sent.push(structuredClone(message));
+        },
+      } as unknown as Worker;
+      manager.setActive(true);
+      try {
+        for (const message of messages) expect(manager.sendToWorker(message)).toBe(true);
+        await Promise.resolve();
+
+        const posted = outcome !== 'post failure';
+        const retainedBeforeReceipt = messages.map((message) =>
+          manager.isCurrentMessage(message.id, message)
+        );
+        const outstandingBeforeReceipt = host.unacknowledgedBatches.size;
+        const releasesBeforeReceipt = released.mock.calls.map(([, id]) => id);
+        expect(sent).toHaveLength(posted ? 1 : 0);
+        for (const packet of sent) {
+          renderer.handleMessage(new MessageEvent('message', { data: packet }));
+        }
+        const acceptedIds = posted ? ['one', 'two'] : [];
+        expect(workerState.pendingQueue.map(({ id }) => id)).toEqual(acceptedIds);
+
+        const receipt = received.find((message) => message.type === 'batchReceipt');
+        if (posted) {
+          expect(receipt).toMatchObject({ epoch: 0, batchSequence: 1, admittedMessages: 2 });
+          if (receipt) host.applyBatchReceipt(receipt);
+        } else {
+          expect(receipt).toBeUndefined();
+        }
+        expect(retainedBeforeReceipt).toEqual([posted, posted]);
+        expect(outstandingBeforeReceipt).toBe(posted ? 1 : 0);
+        expect(releasesBeforeReceipt).toEqual(posted ? [] : ['one', 'two']);
+        expect(dispatched.mock.calls.map(([, id]) => id)).toEqual(acceptedIds);
+        expect(host.unacknowledgedBatches.size).toBe(0);
+
+        // If no Worker snapshot arrives, recovery still owns every accepted ID.
+        const fallback = await manager.snapshotMessages(0);
+        expect(fallback.map(({ message }) => message.id)).toEqual(acceptedIds);
+      } finally {
+        host.worker = null;
+        manager.destroy();
+        vi.unstubAllGlobals();
+      }
+    }
+  );
 });

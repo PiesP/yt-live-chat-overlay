@@ -1003,7 +1003,9 @@ export function instrumentWorkerManagerPageScript(
   if (
     source.split(marker).length !== 2 ||
     !source.includes('var RenderWorkerManager = class RenderWorkerManager {') ||
-    !source.includes('sendToWorker(message, msgId, trackDrops = true) {') ||
+    !/\bsendToWorker\(message, msgId, trackDrops = true(?:, previousPresentation)?\) \{/u.test(
+      source
+    ) ||
     !source.includes('applyBatchReceipt(receipt) {') ||
     source.includes('__ytMatrixManagerProbe')
   )
