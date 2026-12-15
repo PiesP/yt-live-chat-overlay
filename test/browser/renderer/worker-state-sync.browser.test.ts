@@ -1841,6 +1841,196 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
+  it.each([
+    'staged timeout',
+    'staged snapshot',
+    'posted timeout',
+    'posted snapshot',
+    'early receipt',
+    'late receipt',
+    'coalesced edit',
+    'coalesced snapshot',
+    'mid-batch receipt',
+    'post refused',
+    'clear',
+  ] as const)('keeps the newest edit across a queue limit increase (%s)', async (path) => {
+    const settings = { ...DEFAULT_SETTINGS, queueMaxSize: 50 };
+    const dispatched = vi.fn();
+    const { manager, worker } = initializedManager(settings, () => 0, dispatched);
+    const original = { ...regularAuthorMessage, id: 'target' };
+    const edit = (text: string) => ({
+      ...original,
+      actionType: 'replace' as const,
+      text,
+      content: [{ type: 'text' as const, content: text }],
+    });
+    const earlier = edit('earlier');
+    const current = edit('current');
+    const newest = path.startsWith('coalesced') ? edit('coalesced') : current;
+    const receipt = (batchSequence: number) =>
+      worker.emitMessage({
+        type: 'batchReceipt',
+        epoch: 0,
+        batchSequence,
+        pendingQueueDepth: 50,
+        admittedMessages: batchSequence === 1 ? 50 : 1,
+        minimumPendingPriority: 0,
+      });
+    try {
+      expect(manager.sendToWorker(original)).toBe(true);
+      for (let i = 1; i < 50; i++) {
+        expect(manager.sendToWorker({ ...original, id: 'peer-' + i })).toBe(true);
+      }
+      await flushMicrotasks();
+      receipt(1);
+
+      // A different ID already owns the one outstanding saturation probe.
+      expect(manager.sendToWorker({ ...edit('peer'), id: 'peer-1' })).toBe(true);
+      await flushMicrotasks();
+      dispatched.mockClear();
+      const newCredit = path === 'coalesced snapshot';
+      expect(
+        manager.sendToWorker(earlier, original.id, false, newCredit ? 'unknown' : 'reported')
+      ).toBe(true);
+      await flushMicrotasks();
+      expect(dispatched).not.toHaveBeenCalled();
+      manager.updateSettings({ ...settings, queueMaxSize: 60 });
+      if (path === 'early receipt') receipt(2);
+      if (path === 'post refused') {
+        worker.postMessage.mockImplementationOnce(() => {
+          throw new Error('post refused');
+        });
+      }
+      expect(
+        manager.sendToWorker(current, original.id, false, newCredit ? 'reported' : undefined)
+      ).toBe(true);
+      if (path === 'mid-batch receipt') receipt(2);
+      if (newest !== current) expect(manager.sendToWorker(newest, original.id, false)).toBe(true);
+      expect(manager.isCurrentMessage(original.id, original)).toBe(true);
+      if (path === 'clear') {
+        manager.clearState();
+        await flushMicrotasks();
+        receipt(2);
+        await flushMicrotasks();
+        expect(dispatched).not.toHaveBeenCalled();
+        expect(manager.isCurrentMessage(original.id, original)).toBe(false);
+        return;
+      }
+      const staged = path.startsWith('staged');
+      if (!staged) await flushMicrotasks();
+      if (path.endsWith('snapshot') || path.endsWith('timeout')) {
+        manager.setActive(false);
+        const responds = path.endsWith('snapshot');
+        const result = manager.snapshotMessages(responds ? 1_000 : 0);
+        if (responds) {
+          const request = worker.postMessage.mock.lastCall?.[0] as { requestId: number };
+          worker.emitMessage({
+            type: 'messageSnapshot',
+            requestId: request.requestId,
+            epoch: 0,
+            activeMessageIds: [],
+            pendingMessageIds: [original.id],
+            processedBatchSequence: staged ? 2 : 3,
+          });
+        }
+        const matches = (await result).filter(({ message }) => message.id === original.id);
+        expect(matches).toHaveLength(1);
+        expect(matches[0]?.message).toBe(newest);
+        expect(matches[0]?.presentationAccounting).toBe('reported');
+        expect(matches[0]?.trackDrops).toBe(false);
+        expect(manager.isCurrentMessage(original.id, newest)).toBe(false);
+        return;
+      }
+      if (path === 'post refused') {
+        expect(manager.isCurrentMessage(original.id, original)).toBe(true);
+        expect(dispatched).not.toHaveBeenCalled();
+      }
+      if (path !== 'early receipt' && path !== 'mid-batch receipt') receipt(2);
+      await flushMicrotasks();
+      const expected = path === 'post refused' ? earlier : newest;
+      expect(dispatched.mock.calls).toEqual([[expected, original.id]]);
+      expect(manager.isCurrentMessage(original.id, expected)).toBe(true);
+    } finally {
+      manager.destroy();
+      worker.acknowledgeDestroy();
+    }
+  });
+
+  describe.each(['ordinary', 'paid', 'reserve ordinary', 'all paid'] as const)(
+    'overflow during a staged edit (%s)',
+    (pressure) => {
+      it.each([false, true])(
+        'keeps the previous value until transfer (refused = %s)',
+        async (refused) => {
+          const settings = { ...DEFAULT_SETTINGS, queueMaxSize: 50, maxConcurrentMessages: 30 };
+          const { manager, observability, worker } = initializedManager(settings, (message) =>
+            message.kind === 'superchat' ? 200 : 0
+          );
+          const make = (id: string, paid = false): ChatMessage => ({
+            ...regularAuthorMessage,
+            id,
+            kind: paid ? 'superchat' : 'text',
+          });
+          const original = make('original', pressure === 'all paid');
+          const edit = { ...original, actionType: 'replace' as const, text: 'edited' };
+          try {
+            for (let i = 0; i < 50; i++)
+              expect(manager.sendToWorker(make('paid-' + i, true))).toBe(true);
+            await flushMicrotasks();
+            worker.emitMessage({
+              type: 'batchReceipt',
+              epoch: 0,
+              batchSequence: 1,
+              pendingQueueDepth: 50,
+              admittedMessages: 50,
+              minimumPendingPriority: 200,
+            });
+
+            // Fill all 80 deferred slots. The original has never been posted.
+            expect(manager.sendToWorker(original)).toBe(true);
+            const fill = (index: number) => {
+              const paid =
+                pressure === 'all paid' || (pressure === 'reserve ordinary' && index > 1);
+              expect(manager.sendToWorker(make('held-' + index, paid))).toBe(true);
+            };
+            for (let i = 1; i < 80; i++) fill(i);
+            manager.updateSettings({ ...settings, queueMaxSize: 60 });
+            if (refused)
+              worker.postMessage.mockImplementationOnce(() => {
+                throw new Error('post refused');
+              });
+            expect(manager.sendToWorker(edit, original.id, false)).toBe(true);
+            for (let i = 0; i < 9; i++)
+              expect(manager.sendToWorker(make('staged-' + i))).toBe(true);
+            for (let i = 80; i < 90; i++) fill(i);
+            expect(observability.onMessageDropped).not.toHaveBeenCalled();
+            const acceptOverflow = pressure !== 'reserve ordinary';
+            const overflow = make(
+              'overflow',
+              pressure === 'paid' || pressure === 'reserve ordinary'
+            );
+            expect(manager.sendToWorker(overflow)).toBe(acceptOverflow);
+            expect(observability.onMessageDropped.mock.calls).toEqual([['worker_backpressure']]);
+            await flushMicrotasks();
+            manager.setActive(false);
+            const recovered = (await manager.snapshotMessages(0)).map(({ message }) => message);
+            expect(recovered.filter(({ id }) => id === original.id)).toEqual([
+              refused ? original : edit,
+            ]);
+            expect(recovered.includes(overflow)).toBe(acceptOverflow);
+            expect(recovered.some(({ id }) => id === 'held-1')).toBe(!acceptOverflow);
+            expect(recovered.filter(({ id }) => id?.startsWith('held-'))).toHaveLength(
+              acceptOverflow ? 88 : 89
+            );
+          } finally {
+            manager.destroy();
+            worker.acknowledgeDestroy();
+          }
+        }
+      );
+    }
+  );
+
   it('preserves presentation credit for a deferred same-ID replacement', async () => {
     const { manager, worker } = initializedManager({ ...DEFAULT_SETTINGS, queueMaxSize: 1 });
     const id = 'already-presented';

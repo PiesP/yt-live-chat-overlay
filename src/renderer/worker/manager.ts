@@ -73,6 +73,8 @@ interface RetainedWorkerMessage extends WorkerRecoveryMessage {
   batchSequence: number;
   epoch: number;
   locallyDeferred?: boolean;
+  /** Keep the older accepted input recoverable until this edit posts. */
+  supersedes?: DeferredWorkerMessage;
   /** Latest translation text posted for this payload, used to remeasure on resize. */
   translatedText?: string;
 }
@@ -746,45 +748,35 @@ export class RenderWorkerManager {
 
     const priority = this.deps.getMessagePriority(message);
     const id = msgId ?? message.id ?? `${message.timestamp}-${Math.random()}`;
-    const deferredForId = this.deferredIngress.find((entry) => entry.id === id);
-    const isKnownReplacement =
-      message.actionType === 'replace' &&
-      (this.sentMessages.has(id) || deferredForId !== undefined);
-
-    const retainedPresentation = isKnownReplacement
-      ? (deferredForId?.presentationAccounting ?? this.sentMessages.get(id)?.presentationAccounting)
+    const replacing = message.actionType === 'replace';
+    const retained = replacing ? this.sentMessages.get(id) : undefined;
+    const deferredForId = replacing
+      ? this.deferredIngress.find((entry) => entry.id === id)
       : undefined;
+    const isKnownReplacement = retained !== undefined || deferredForId !== undefined;
     const presentationAccounting =
-      retainedPresentation === 'reported'
+      retained?.presentationAccounting === 'reported' ||
+      deferredForId?.presentationAccounting === 'reported'
         ? 'reported'
-        : (previousPresentation ?? retainedPresentation);
+        : (previousPresentation ??
+          retained?.presentationAccounting ??
+          deferredForId?.presentationAccounting);
 
-    // A replacement still in the current local batch consumes the same queue
-    // slot. Keep only its latest value before doing another cross-thread send.
-    if (isKnownReplacement) {
-      const localIndex = this.pendingBatch.findIndex((entry) => entry.id === id);
-      if (localIndex >= 0) {
-        return this.prepareMessageForBatch(
-          message,
-          id,
-          priority,
-          trackDrops,
-          false,
-          presentationAccounting,
-          localIndex
-        );
-      }
-    }
-
-    const projectedWork = this.getProjectedWorkerWork();
-    if (projectedWork < this.deps.settings.queueMaxSize) {
+    // A staged replacement consumes the same slot. If the queue limit grew,
+    // an older deferred edit must survive a refusal but never overtake this one.
+    const localIndex = isKnownReplacement
+      ? this.pendingBatch.findIndex((entry) => entry.id === id)
+      : -1;
+    if (localIndex >= 0 || this.getProjectedWorkerWork() < this.deps.settings.queueMaxSize) {
       return this.prepareMessageForBatch(
         message,
         id,
         priority,
         trackDrops,
-        false,
-        presentationAccounting
+        localIndex >= 0 && this.pendingBatch[localIndex]?.saturationProbe === true,
+        presentationAccounting,
+        localIndex,
+        deferredForId
       );
     }
 
@@ -817,7 +809,8 @@ export class RenderWorkerManager {
     trackDrops: boolean,
     saturationProbe: boolean,
     presentationAccounting?: PresentationAccounting,
-    replaceIndex = -1
+    replaceIndex = -1,
+    supersedes?: DeferredWorkerMessage
   ): boolean {
     if (!this.active || !this.worker) return false;
 
@@ -841,6 +834,7 @@ export class RenderWorkerManager {
       epoch: this.currentEpoch,
       trackDrops,
       ...(presentationAccounting ? { presentationAccounting } : {}),
+      ...(supersedes ? { supersedes } : {}),
     });
 
     const entry = {
@@ -851,7 +845,7 @@ export class RenderWorkerManager {
       ...(presentationAccounting ? { presentationAccounting } : {}),
       batchSequence: this.pendingBatchSequence,
       epoch: this.currentEpoch,
-      saturationProbe: this.pendingBatch[replaceIndex]?.saturationProbe ?? saturationProbe,
+      saturationProbe,
     };
     if (replaceIndex >= 0) {
       this.pendingBatch[replaceIndex] = entry;
@@ -900,16 +894,17 @@ export class RenderWorkerManager {
       return true;
     }
 
+    // A deferred predecessor reserves its slot until the staged post succeeds.
+    const canEvict = (candidate: DeferredWorkerMessage): boolean =>
+      !candidate.knownReplacement && !this.isSuperseded(candidate);
     if (entry.priority === 0 && !entry.knownReplacement) {
       // At equal priority keep the newer source-eligible message. When every deferred
       // entry is paid, reserve one existing slot for ordinary service.
       const ordinaryIndex = this.deferredIngress.findIndex(
-        (candidate) => !candidate.knownReplacement && candidate.priority === 0
+        (candidate) => candidate.priority === 0 && canEvict(candidate)
       );
       const replaceIndex =
-        ordinaryIndex >= 0
-          ? ordinaryIndex
-          : this.deferredIngress.findIndex((candidate) => !candidate.knownReplacement);
+        ordinaryIndex >= 0 ? ordinaryIndex : this.deferredIngress.findIndex(canEvict);
       const replaced = this.deferredIngress[replaceIndex];
       if (replaced) {
         if (replaced.trackDrops) this.deps.observability.onMessageDropped('worker_backpressure');
@@ -920,7 +915,7 @@ export class RenderWorkerManager {
     }
 
     const rank = (candidate: DeferredWorkerMessage): number =>
-      candidate.knownReplacement ? Number.MAX_SAFE_INTEGER : candidate.priority;
+      canEvict(candidate) ? candidate.priority : Number.MAX_SAFE_INTEGER;
     let lowestIndex = 0;
     for (let index = 1; index < this.deferredIngress.length; index++) {
       const candidate = this.deferredIngress[index];
@@ -930,7 +925,9 @@ export class RenderWorkerManager {
     const lowest = this.deferredIngress[lowestIndex];
     const soleOrdinary =
       lowest?.priority === 0 &&
-      this.deferredIngress.filter((candidate) => candidate.priority === 0).length === 1;
+      this.deferredIngress.filter(
+        (candidate) => candidate.priority === 0 && !this.isSuperseded(candidate)
+      ).length === 1;
     if (!lowest || rank(entry) <= rank(lowest) || (soleOrdinary && entry.priority > 0)) {
       if (entry.trackDrops) this.deps.observability.onMessageDropped('worker_backpressure');
       return false;
@@ -941,6 +938,17 @@ export class RenderWorkerManager {
     return true;
   }
 
+  private isSuperseded(entry: DeferredWorkerMessage): boolean {
+    return this.sentMessages.get(entry.id)?.supersedes === entry;
+  }
+
+  private retirePredecessor(owner: RetainedWorkerMessage): void {
+    if (!owner.supersedes) return;
+    const index = this.deferredIngress.indexOf(owner.supersedes);
+    if (index >= 0) this.deferredIngress.splice(index, 1);
+    delete owner.supersedes;
+  }
+
   private drainDeferredIngress(): void {
     if (!this.active || !this.worker || this.deferredIngress.length === 0) return;
     this.deferredIngress.sort((a, b) => {
@@ -948,17 +956,20 @@ export class RenderWorkerManager {
       return b.priority - a.priority;
     });
 
+    const available = (entry: DeferredWorkerMessage): boolean => !this.isSuperseded(entry);
     while (this.deferredIngress.length > 0) {
+      const first = this.deferredIngress.findIndex(available);
+      if (first < 0) return;
       const projected = this.getProjectedWorkerWork();
       const ordinaryIndex = this.deferredIngress.findIndex(
-        (entry) => !entry.knownReplacement && entry.priority === 0
+        (entry) => !entry.knownReplacement && entry.priority === 0 && available(entry)
       );
       let candidateIndex =
         ordinaryIndex >= 0 &&
         this.higherPriorityIngressDispatches >= 2 &&
-        !this.deferredIngress[0]?.knownReplacement
+        !this.deferredIngress[first]?.knownReplacement
           ? ordinaryIndex
-          : 0;
+          : first;
       const candidate = this.deferredIngress[candidateIndex];
       if (!candidate) return;
       if (projected < this.deps.settings.queueMaxSize) {
@@ -984,7 +995,9 @@ export class RenderWorkerManager {
       if (!canDisplace(candidate)) {
         // Ordinary gets the next real vacancy, but it must not prevent a paid
         // entry from displacing lower-priority Worker pending work meanwhile.
-        candidateIndex = this.deferredIngress.findIndex(canDisplace);
+        candidateIndex = this.deferredIngress.findIndex(
+          (entry) => available(entry) && canDisplace(entry)
+        );
         if (candidateIndex < 0) return;
       }
       const dispatch = this.deferredIngress[candidateIndex];
@@ -1060,6 +1073,14 @@ export class RenderWorkerManager {
       this.discardPendingBatch(sequence, previousStates);
       log.warn('renderer.worker.batch-send-failed', { error: getErrorMessage(error) });
       return;
+    }
+
+    // Remove superseded inputs before a release can trigger a drain or fallback.
+    if (this.deferredIngress.length > 0) {
+      for (const id of previousStates.keys()) {
+        const owner = this.sentMessages.get(id);
+        if (owner?.batchSequence === sequence) this.retirePredecessor(owner);
+      }
     }
 
     // The Worker owns the posted batch. A notification cannot undo the transfer.
@@ -1296,7 +1317,7 @@ export class RenderWorkerManager {
       if (retained.epoch === this.currentEpoch) messages.set(id, retained);
     }
     for (const deferred of this.deferredIngress) {
-      if (deferred.epoch !== this.currentEpoch) continue;
+      if (deferred.epoch !== this.currentEpoch || this.isSuperseded(deferred)) continue;
       messages.set(deferred.id, {
         message: deferred.message,
         trackDrops: deferred.trackDrops,
@@ -1320,6 +1341,7 @@ export class RenderWorkerManager {
   }
 
   private releaseRetainedMessage(id: string, retained: RetainedWorkerMessage): void {
+    this.retirePredecessor(retained);
     const posted = this.getPostedMessage(id);
     this.sentMessages.delete(id);
     if (this.pendingBatchPreviousStates.has(id)) this.pendingBatchPreviousStates.set(id, null);
