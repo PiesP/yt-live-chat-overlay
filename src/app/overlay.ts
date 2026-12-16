@@ -249,6 +249,7 @@ export class Overlay {
       this.container = null;
     }
     this.liveRegion = null;
+    this.pauseIndicatorEl = null;
 
     // Clean up stray overlay elements from previous sessions where destroy()
     // was never called (e.g. RuntimeManager restart without full teardown)
@@ -286,6 +287,7 @@ export class Overlay {
     this.liveRegion.className = 'yt-live-chat-overlay-live-region';
     this.liveRegion.style.cssText = SCREEN_READER_CSS;
     this.container.appendChild(this.liveRegion);
+    if (this.isUserPaused) this.showPauseIndicator(true);
 
     // The player can act on Space before a bubbling document listener runs.
     document.addEventListener('keydown', this.handlePauseShortcut, true);
@@ -488,7 +490,7 @@ export class Overlay {
 
   private readonly handlePauseShortcut = (event: KeyboardEvent): void => {
     if (event.code !== 'Space' || !event.ctrlKey || event.altKey || event.metaKey) return;
-    if (!shouldHandleGlobalShortcut(event)) return;
+    if (!this.container?.isConnected || !shouldHandleGlobalShortcut(event)) return;
 
     event.preventDefault();
     event.stopPropagation();

@@ -236,11 +236,14 @@ describe('Overlay', () => {
   it('keeps one Ctrl+Space listener when recreating the overlay', async () => {
     const overlay = await createOverlayWithPlayer();
     try {
+      document.body.dispatchEvent(spaceKey({ ctrlKey: true }));
+      expect(overlay.getUserPauseState()).toBe(true);
       await expect(overlay.create(makeSettings())).resolves.toBe(true);
+      expect(overlay.getContainer()?.textContent).toContain('Paused');
       const toggled = vi.fn();
       overlay.onUserPauseChanged(toggled);
       document.body.dispatchEvent(spaceKey({ ctrlKey: true }));
-      expect(toggled).toHaveBeenCalledExactlyOnceWith(true);
+      expect(toggled).toHaveBeenCalledExactlyOnceWith(false);
     } finally {
       overlay.destroy();
     }
