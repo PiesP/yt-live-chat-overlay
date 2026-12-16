@@ -463,7 +463,27 @@ export class CanvasRenderer implements RuntimeRenderer {
       laneDensityFactor: 1.0,
     });
     this.laneAllocator.reset(overlay.getDimensions());
-    this.burstDetector = new BurstDetector(this.observability);
+    this.burstDetector = new BurstDetector({
+      updateBurstLevel: (level) => {
+        this.observability.updateBurstLevel(level);
+        // Both loops can idle with only capacity-deferred messages. No further
+        // frame or Worker stats report is guaranteed after the grid changes.
+        if (
+          this._destroyed ||
+          this.retiringForRestart ||
+          this.fallbackInProgress ||
+          this.getLaneDensityFactor() === this.currentLaneDensityFactor
+        )
+          return;
+        if (this.workerManager.isActive) {
+          if (this.workerManager.queueDepth > 0 && this.workerManager.activeMessageCount === 0) {
+            this.applyLaneDensityIfChanged();
+          }
+        } else if (this.pendingQueue.size > 0) {
+          this.startRenderLoop();
+        }
+      },
+    });
     this.burstDetector.updateThresholds({
       burstSampleWindow: settings.burstSampleWindow,
       burstElevatedThreshold: settings.burstElevatedThreshold,
@@ -943,6 +963,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     if (changed && this.workerManager.isActive) {
       this.workerManager.sendLaneDensity(this.currentLaneDensityFactor);
     } else if (changed) {
+      this.capacityDeferred = new WeakSet();
       const dimensions = this.overlay.getDimensions();
       if (dimensions) this.reflowActiveMessages(dimensions);
     }
@@ -1212,11 +1233,9 @@ export class CanvasRenderer implements RuntimeRenderer {
 
     this.updateBacklogPause();
 
-    // Trigger an immediate render frame so the message appears within
-    // one frame (~16ms) instead of waiting for the next natural rAF.
-    // When the loop self-idled (animFrameId === null), restart it.
-    // Skip if paused — the render loop would just return immediately.
-    if (this.pendingQueue.size === 1 && !this.isPaused && !this.isVideoPaused) {
+    // A nonempty queue can idle when every row is deferred. A newly
+    // admitted row may fit the current grid without a resize or density change.
+    if ((this.animFrameId === null || this.pendingQueue.size === 1) && !this.isAnimationPaused) {
       if (this.animFrameId !== null) {
         this.animFrameId = clearSafeAnimationFrame(this.animFrameId);
       }
@@ -1339,6 +1358,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     void scheduleOverlayTask(
       () => {
         this.pendingQueue.trim(this.settings.backgroundQueueMax);
+        this.wakeForBacklogResume();
       },
       { priority: 'background' }
     ).catch((error: unknown) => {
@@ -1365,6 +1385,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.drainCursors.clear();
     this.drainResumePriority = undefined;
     this.higherPrioritySuccesses = 0;
+    this.wakeForBacklogResume();
     return messages;
   }
 
@@ -1429,6 +1450,7 @@ export class CanvasRenderer implements RuntimeRenderer {
     this.drainCursors.clear();
     this.drainResumePriority = undefined;
     this.higherPrioritySuccesses = 0;
+    this.wakeForBacklogResume();
   }
 
   /**
@@ -1451,10 +1473,10 @@ export class CanvasRenderer implements RuntimeRenderer {
   prepareForRefresh(): void {
     this.recoveredPresentationAccounting = new WeakMap();
     this.clearActiveMessages();
+    this.backlog.resetVisualState();
     this.clearPendingQueue();
     this.fallbackIngressQueue.clear();
     this.workerManager.clearState();
-    this.backlog.resetVisualState();
     this.dimensionCache.clear();
     resetBidiLayoutCaches();
     for (const bucket of this.farOpacityBuckets) bucket.length = 0;
@@ -1488,16 +1510,8 @@ export class CanvasRenderer implements RuntimeRenderer {
         return;
       }
       this.renderFrame();
-      // Stop the render loop when there is no work to do — no visible
-      // messages, no queued messages. This eliminates wasted 60fps rAF
-      // cycles when the stream has no chat activity.
-      // The loop is restarted by:
-      //   - enqueueMessage (queue 0→1 transition, running or self-idled)
-      //   - setStandbyStatus(true)
-      //   - setConnectionStatus (non-connected status change)
-      //   - onResume (tab visibility or video unpause)
-      //   - emoji/sticker load callbacks (via needsRerender flag)
-      //
+      // A queue containing only capacity-deferred messages can also idle.
+      // Geometry and density changes can make those messages eligible again.
       // A 500ms idle grace period prevents start/stop thrashing during
       // sparse chat intervals — the loop continues briefly after the
       // idle condition is first met, so a message arriving within 500ms
@@ -1508,8 +1522,8 @@ export class CanvasRenderer implements RuntimeRenderer {
       // before stopping the loop. When the status changes, the loop is
       // restarted via setConnectionStatus.
       if (
-        !this.backlogPaused &&
         this.activeMessages.length === 0 &&
+        !this.needsBacklogResume() &&
         this.pendingQueue.toArray().every((message) => this.capacityDeferred.has(message))
       ) {
         // H2: Allow one extra frame for status bar rendering when idle
@@ -1599,12 +1613,8 @@ export class CanvasRenderer implements RuntimeRenderer {
     if (!ctx || !canvas) return;
     if (!canvas.isConnected) return;
     if (this.isAnimationPaused) return;
-    // Burst-driven lane density also controls the Worker allocator, so update
-    // it before the main-thread canvas path exits for OffscreenCanvas mode.
+    // The Main path owns this context. Worker stats can also trigger density updates.
     this.applyLaneDensityIfChanged();
-    // When Worker mode is active (OffscreenCanvas transferred to worker),
-    // the main-thread ctx is still a non-null reference but is detached.
-    // Canvas operations on a detached context would throw silently.
     if (this.workerManager.isActive) return;
     const t0 = performance.now();
 
@@ -2118,10 +2128,8 @@ export class CanvasRenderer implements RuntimeRenderer {
     const dimensions = this.estimateDimensions(message);
     const { height: msgHeight } = dimensions;
 
-    // Classify unplaceable messages:
-    //   - If requiredSlots > totalLanes → message is genuinely too tall, drop permanently.
-    //   - Otherwise → transient lane saturation (all lanes colliding, speed-tier
-    //     incompatibility, or wait-timeout); keep in queue for retry next frame.
+    // Defer a capacity miss while even the baseline row cannot fit.
+    // Other size failures are terminal for this pending entry.
     const totalLanes = this.laneAllocator.getLaneCount();
     const laneHeight = this.laneAllocator.getLaneHeight();
     const requiredSlots = getRowSlotCount(msgHeight, laneHeight, this.settings.laneSpacing);
@@ -2617,6 +2625,7 @@ export class CanvasRenderer implements RuntimeRenderer {
           this.settings.colors[key as keyof OverlaySettings['colors']]
       );
     this.updateSharedSettings(settings, options);
+    this.wakeForBacklogResume();
     this.translationBatchSize = settings.translationBatchSize;
     if (translationConfigurationChanged) {
       this.translationConfigurationGeneration++;
@@ -3432,20 +3441,14 @@ export class CanvasRenderer implements RuntimeRenderer {
     return Math.max(1, speed * rendererLayout.burstSpeedMultiplier[burstLevel]);
   }
 
-  /** Get the current lane density factor based on burst detection level.
-   *  Returns 1.0 (full-cell) during normal/elevated traffic,
-   *  0.75 during high burst, 0.5 (half-cell) during extreme burst. */
+  /** High and extreme bursts subdivide the normal row pitch into two and four slots. */
   getLaneDensityFactor(): number {
     const burstLevel = this.burstDetector.getLevel();
     return CanvasRenderer.LANE_DENSITY_BY_BURST[burstLevel];
   }
 
-  /** Apply lane density change if burst level shifted since last check.
-   *  Called at the start of each render frame, before drainStage().
-   *  When density changes, resets the lane allocator with the new effective lane height.
-   *  Active messages are unaffected — they retain their original placement positions.
-   *  New placements from this point use the updated grid.
-   *  Returns true if lanes were reset. */
+  /** Reset the grid when the burst level changes. The caller initiates reflow
+   * in the renderer that owns the active messages. */
   private applySharedLaneDensityIfChanged(): boolean {
     const newFactor = this.getLaneDensityFactor();
     if (newFactor === this.currentLaneDensityFactor) return false;
@@ -3602,6 +3605,15 @@ export class CanvasRenderer implements RuntimeRenderer {
   resetBurstDetector(): void {
     this.burstDetector.resume();
   }
+  // Frames can finish a cooldown, but cannot make an entirely deferred queue smaller.
+  private needsBacklogResume(): boolean {
+    return this.backlogPaused && this.backlog.shouldToggle(this.getQueueLength(), this.settings);
+  }
+
+  private wakeForBacklogResume(): void {
+    if (!this.workerManager.isActive && this.needsBacklogResume()) this.startRenderLoop();
+  }
+
   private updateBacklogPause(): void {
     this.backlog.update(this.getQueueLength(), this.settings);
   }

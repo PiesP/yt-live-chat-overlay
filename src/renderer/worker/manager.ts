@@ -1281,7 +1281,7 @@ export class RenderWorkerManager {
     sendClearStateToWorker({ worker: this.worker }, this.currentEpoch);
   }
 
-  /** Notify the render worker of a lane density factor change (burst-driven half-cell mode). */
+  /** Notify the render worker of a burst-driven grid change. */
   sendLaneDensity(factor: number): void {
     this.worker?.postMessage({ type: 'laneDensity', factor });
   }
