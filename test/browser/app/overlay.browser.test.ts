@@ -120,8 +120,11 @@ async function createOverlayWithPlayer(): Promise<Overlay> {
   return overlay;
 }
 
-function spaceKey(options: KeyboardEventInit = {}): KeyboardEvent {
-  return new KeyboardEvent('keydown', {
+function spaceKey(
+  options: KeyboardEventInit = {},
+  type: 'keydown' | 'keyup' = 'keydown'
+): KeyboardEvent {
+  return new KeyboardEvent(type, {
     code: 'Space',
     key: ' ',
     bubbles: true,
@@ -231,6 +234,37 @@ describe('Overlay', () => {
     }
     expect(player.dispatchEvent(spaceKey({ ctrlKey: true }))).toBe(true);
     expect(nativePause).toHaveBeenCalledTimes(2);
+  });
+
+  it('reserves only the Space release paired with a comment pause shortcut', async () => {
+    const overlay = await createOverlayWithPlayer();
+    const player = document.querySelector<HTMLElement>('#movie_player')!;
+    const play = document.createElement('button');
+    player.append(play);
+    const onPlayerRelease = vi.fn();
+    player.addEventListener('keyup', onPlayerRelease);
+    try {
+      for (const ctrlKey of [true, false]) {
+        play.dispatchEvent(spaceKey({ ctrlKey: true }));
+        expect(play.dispatchEvent(spaceKey({ ctrlKey }, 'keyup'))).toBe(false);
+      }
+      expect(overlay.getUserPauseState()).toBe(false);
+      expect(onPlayerRelease).not.toHaveBeenCalled();
+
+      // Pressing Control after a plain Space must leave the whole press with the player.
+      play.dispatchEvent(spaceKey());
+      expect(play.dispatchEvent(spaceKey({ ctrlKey: true, repeat: true }))).toBe(true);
+      expect(play.dispatchEvent(spaceKey({ ctrlKey: true }, 'keyup'))).toBe(true);
+      expect(onPlayerRelease).toHaveBeenCalledTimes(1);
+      play.dispatchEvent(spaceKey({ ctrlKey: true }));
+      window.dispatchEvent(new Event('blur'));
+      expect(play.dispatchEvent(spaceKey({ ctrlKey: true }, 'keyup'))).toBe(true);
+      play.dispatchEvent(spaceKey({ ctrlKey: true }));
+    } finally {
+      overlay.destroy();
+    }
+    expect(play.dispatchEvent(spaceKey({ ctrlKey: true }, 'keyup'))).toBe(true);
+    expect(onPlayerRelease).toHaveBeenCalledTimes(3);
   });
 
   it('keeps one Ctrl+Space listener when recreating the overlay', async () => {

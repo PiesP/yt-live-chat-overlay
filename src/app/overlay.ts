@@ -85,6 +85,7 @@ export class Overlay {
 
   /** User-initiated pause from the settings button or delivered shortcut. */
   private isUserPaused = false;
+  private pauseShortcutHeld = false;
   private readonly userPauseCallbacks = new Set<(paused: boolean) => void>();
   private pauseIndicatorEl: HTMLDivElement | null = null;
 
@@ -238,7 +239,7 @@ export class Overlay {
    */
   async create(settings: OverlaySettings, signal?: AbortSignal): Promise<boolean> {
     // Ensure a clean observer state before re-initializing
-    document.removeEventListener('keydown', this.handlePauseShortcut, true);
+    this.detachPauseShortcut();
     this.disconnectResizeObserver();
     this.detachFullscreenHandler();
     this.clearLiveRegionState();
@@ -291,6 +292,8 @@ export class Overlay {
 
     // The player can act on Space before a bubbling document listener runs.
     document.addEventListener('keydown', this.handlePauseShortcut, true);
+    document.addEventListener('keyup', this.handlePauseShortcut, true);
+    window.addEventListener('blur', this.clearPauseShortcut);
 
     log.info('app.overlay.created');
     return true;
@@ -488,13 +491,33 @@ export class Overlay {
     }
   }
 
+  private readonly clearPauseShortcut = (): void => {
+    this.pauseShortcutHeld = false;
+  };
+
+  private detachPauseShortcut(): void {
+    document.removeEventListener('keydown', this.handlePauseShortcut, true);
+    document.removeEventListener('keyup', this.handlePauseShortcut, true);
+    window.removeEventListener('blur', this.clearPauseShortcut);
+    this.clearPauseShortcut();
+  }
+
   private readonly handlePauseShortcut = (event: KeyboardEvent): void => {
-    if (event.code !== 'Space' || !event.ctrlKey || event.altKey || event.metaKey) return;
-    if (!this.container?.isConnected || !shouldHandleGlobalShortcut(event)) return;
+    if (event.code !== 'Space') return;
+
+    // The focused player button also handles keyup. Pair it with the original
+    // press even if Control was released first, without claiming plain Space.
+    const firstPress = event.type === 'keydown' && !event.repeat;
+    const claimed = firstPress
+      ? event.ctrlKey && !event.altKey && !event.metaKey
+      : this.pauseShortcutHeld;
+    const handled = claimed && this.container?.isConnected && shouldHandleGlobalShortcut(event);
+    this.pauseShortcutHeld = handled === true && event.type === 'keydown';
+    if (!handled) return;
 
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) this.toggleUserPause();
+    if (firstPress) this.toggleUserPause();
   };
 
   onDimensionsChanged(callback: OverlayDimensionsChangeCallback): () => void {
@@ -549,7 +572,7 @@ export class Overlay {
     // Prevent pending announcements from crossing runtime lifecycles.
     this.clearLiveRegionState();
 
-    document.removeEventListener('keydown', this.handlePauseShortcut, true);
+    this.detachPauseShortcut();
 
     // Remove pause indicator
     if (this.pauseIndicatorEl) {
