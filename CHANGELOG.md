@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Pause comments** — Ctrl+Space pauses comments without also triggering the player’s Space shortcut. Holding the keys toggles comments once.
+- **Comment timing** — Preserve elapsed animation time across repeated pauses and apply the same tab-return policy in both renderers.
+- **Pause during resume** — Keep queued comments pending when the main renderer pauses again while processing a backlog. If the video resumes while comments are still paused, restart image cleanup and let the Worker draw again once you resume comments.
 - **Replay** — Restore chat messages when seeking to the exact time of the last message fetched through sequential replay pages.
 - **Worker recovery** — Keep comments available for recovery if a notification fails after the batch is sent to the Worker.
 - **Comment edits** — Keep queued edits in order when the renderer is busy. If sending an edit fails, keep the comment and translation already sent to the Worker.

@@ -3,10 +3,13 @@
 import type { ChatMessage, OverlaySettings } from '@app-types';
 import { Overlay } from '@app/overlay';
 import { RuntimeManager } from '@app/runtime-manager';
+import { extractChatEvents } from '@chat/message-parser';
 import { ReplayChatSource } from '@chat/source-replay';
 import { CanvasRenderer } from '@renderer/canvas-renderer';
 import type { CanvasMessage } from '@renderer/constants';
 import { motionPlansCollide } from '@renderer/layout/message-schedule';
+import { getRegularRowHeight } from '@renderer/layout/row-geometry';
+import { clearTextMeasurementCaches } from '@renderer/text-measure';
 import { WorkerRenderer } from '@renderer/worker/renderer';
 import type { ActiveMessage } from '@renderer/worker/types';
 import { DEFAULT_SETTINGS } from '@settings/schema';
@@ -128,6 +131,7 @@ function makeLiveMessage(id: string): ChatMessage {
 }
 
 interface Harness {
+  readonly overlay: Overlay;
   readonly source: ReplayChatSource;
   readonly renderer: CanvasRenderer;
   readonly mainContext: TestContext;
@@ -185,9 +189,10 @@ function createHarness(
       close(): void {}
     }
   );
+  let nextFrame = 0;
   vi.stubGlobal(
     'requestAnimationFrame',
-    vi.fn(() => 1)
+    vi.fn(() => ++nextFrame)
   );
   vi.stubGlobal('cancelAnimationFrame', vi.fn());
   vi.stubGlobal('Worker', mode === 'worker' ? CoupledWorker : undefined);
@@ -238,6 +243,7 @@ function createHarness(
     getPlaybackSnapshot(): { offsetMs: number; paused: boolean };
   };
   const harness: Harness = {
+    overlay,
     source,
     renderer,
     mainContext,
@@ -327,12 +333,231 @@ describe('Placement through source, runtime and renderer', () => {
 
   afterEach(() => {
     harness?.close();
+    clearTextMeasurementCaches();
     harness = null;
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.body.replaceChildren();
     CoupledWorker.last = null;
   });
+
+  function partialRowFixture(
+    mode: 'main' | 'worker',
+    queueMaxSize: number = DEFAULT_SETTINGS.queueMaxSize
+  ) {
+    const nativeContext = document.createElement('canvas').getContext('2d');
+    if (!nativeContext) throw new Error('Native Canvas 2D is needed to measure the row pitch');
+    clearTextMeasurementCaches();
+    // A no-body Super Chat with both labels hidden still paints a 40px card.
+    // Select a supported font size using native metrics, since platform
+    // font fallback affects the baseline but not the paid card padding.
+    const fontSize = [36, 38, 40, 42, 44, 46, 48, 50].find((size) => {
+      const baseline = getRegularRowHeight(
+        size,
+        DEFAULT_SETTINGS.fontWeight,
+        DEFAULT_SETTINGS.fontFamily,
+        0,
+        nativeContext
+      );
+      return baseline > 40 && baseline < 60;
+    });
+    if (fontSize === undefined) throw new Error('No supported font yields the required row pitch');
+
+    vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const settings: Partial<OverlaySettings> = {
+      fontSize,
+      queueMaxSize,
+      burstSampleWindow: 60,
+      safeTop: 0.25,
+      safeBottom: 0.5,
+      laneSpacing: 20,
+      danmakuMode: 'top',
+      showAuthor: { ...DEFAULT_SETTINGS.showAuthor, superChat: false },
+      showSuperChatAmount: false,
+    };
+    const fixture = createHarness(mode, clock, settings);
+    harness = fixture;
+    const [event] = extractChatEvents(
+      [
+        {
+          addChatItemAction: {
+            item: {
+              liveChatPaidMessageRenderer: {
+                id: 'no-body-super-chat',
+                authorName: { simpleText: 'Viewer' },
+                purchaseAmountText: { simpleText: '$2.00' },
+              },
+            },
+          },
+        },
+      ],
+      () => ({ ...DEFAULT_SETTINGS, ...settings })
+    );
+    if (!event) throw new Error('The renderer fixture must be accepted by the chat parser');
+    const frames = vi.mocked(requestAnimationFrame);
+    const render = () => {
+      // Main and Worker can both own a queued callback during initialization.
+      const cancelled = vi.mocked(cancelAnimationFrame).mock.calls;
+      const pending = frames.mock.calls.filter(
+        (_, index) => !cancelled.some(([id]) => id === frames.mock.results[index]?.value)
+      );
+      expect(pending.length).toBeGreaterThan(0);
+      frames.mockClear();
+      for (const [frame] of pending) frame(clock.now);
+    };
+    const deferRows = async (count: number) => {
+      for (let i = 0; i < count; i++) {
+        fixture.renderer.addMessage(makeMessage('regular-' + i, 10_000));
+      }
+      await Promise.resolve();
+      // Let each batch defer and the 500 ms grace period elapse without a resize or burst change.
+      for (let i = 0; i < 60 && frames.mock.calls.length; i++) {
+        render();
+        clock.now += 16;
+      }
+      expect(fixture.renderer.getLaneDensityFactor()).toBe(1);
+      expect(fixture.active()).toEqual([]);
+      expect(frames).not.toHaveBeenCalled();
+    };
+    return { fixture, paidCard: event.message, frames, render, settings, deferRows };
+  }
+
+  it.each([
+    ['main', 1],
+    ['worker', 1],
+    ['main', 50],
+    ['worker', 50],
+  ] as const)('wakes idle %s for a fitting arrival at deferred depth %i', async (mode, count) => {
+    const { fixture, paidCard, render, deferRows } = partialRowFixture(mode, 50);
+    await deferRows(count);
+    const pendingIds = () =>
+      (fixture.worker
+        ? (fixture.worker.backend as unknown as { pendingQueue: { id: string }[] }).pendingQueue
+        : fixture.renderer.getPendingQueueMessages()
+      ).map(({ id }) => id);
+    const deferred = Array.from({ length: count }, (_, index) => 'regular-' + index);
+    expect(pendingIds()).toEqual(deferred);
+    fixture.renderer.addMessage(paidCard);
+    await Promise.resolve();
+    render();
+    expect(fixture.active()).toEqual([
+      expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
+    ]);
+    // A full queue replaces its oldest ordinary message.
+    expect(pendingIds()).toEqual(count === 50 ? deferred.slice(1) : deferred);
+  });
+
+  it.each(['main', 'worker'] as const)(
+    'wakes idle %s for a buffered fitting row only after both pauses end',
+    async (mode) => {
+      const { fixture, paidCard, frames, render, deferRows } = partialRowFixture(mode);
+      await deferRows(1);
+      fixture.overlay.toggleUserPause();
+      fixture.renderer.pauseForVideo();
+      fixture.renderer.addMessage(paidCard);
+      fixture.renderer.resumeForVideo();
+      await Promise.resolve();
+      expect(fixture.active()).toEqual([]);
+      expect(frames).not.toHaveBeenCalled();
+
+      fixture.overlay.toggleUserPause();
+      await Promise.resolve();
+      render();
+      expect(fixture.active()).toEqual([
+        expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
+      ]);
+      expect(fixture.renderer.getQueueLength()).toBe(1);
+    }
+  );
+
+  it.each(['clear', 'capacity'] as const)(
+    'resumes a paused idle Main queue after a %s change and the cooldown',
+    async (change) => {
+      vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+      const { fixture, render, settings, deferRows } = partialRowFixture('main', 50);
+      const transitions: boolean[] = [];
+      fixture.renderer.onBacklogPauseChange = (paused) => transitions.push(paused);
+      await deferRows(50);
+      expect(transitions).toEqual([true]);
+      if (change === 'clear') {
+        fixture.renderer.clearPendingQueue();
+      } else {
+        fixture.renderer.updateSettings({ ...DEFAULT_SETTINGS, ...settings, queueMaxSize: 200 });
+      }
+      render();
+      expect(transitions).toEqual([true]);
+      clock.now += DEFAULT_SETTINGS.backlogToggleCooldownMs;
+      render();
+      expect(transitions).toEqual([true, false]);
+      expect(fixture.renderer.getQueueLength()).toBe(change === 'clear' ? 0 : 50);
+    }
+  );
+
+  it.each([
+    ['main', 16],
+    ['main', 32],
+    ['worker', 16],
+    ['worker', 32],
+    ['main', 500],
+    ['worker', 500],
+  ] as const)(
+    'retries the pending paid card when %s density falls after %i arrivals',
+    async (mode, arrivals) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      const { fixture, paidCard, frames, render } = partialRowFixture(mode);
+      fixture.renderer.setReplayMode(false);
+      // Drive the real rate sampler without filling the queue with unrelated rows.
+      const { burstDetector } = fixture.renderer as unknown as {
+        burstDetector: { onMessageReceived(): void };
+      };
+      const sample = () => {
+        clock.now += 500;
+        vi.advanceTimersByTime(500);
+      };
+      for (let i = 0; i < arrivals; i++) burstDetector.onMessageReceived();
+      sample();
+      expect(fixture.renderer.getLaneDensityFactor()).toBe(0.5);
+
+      fixture.renderer.addMessage(paidCard);
+      await Promise.resolve();
+      render();
+      expect(fixture.active()).toEqual([]);
+      if (mode === 'main') {
+        expect(fixture.renderer.observability.getMetrics()).toMatchObject({
+          activeMessages: 0,
+          queueDepth: 1,
+        });
+      }
+      sample();
+      if (arrivals > 16) {
+        // The rate still exceeds 30/s at the end of the 500 ms idle grace.
+        expect(fixture.renderer.getLaneDensityFactor()).toBe(0.5);
+        render();
+        expect(fixture.active()).toEqual([]);
+        expect(frames).not.toHaveBeenCalled();
+        expect(fixture.renderer.getQueueLength()).toBe(1);
+        if (arrivals === 500) {
+          // The average stays extreme until sampling stops after 15 s of silence.
+          for (let i = 0; i < 29; i++) sample();
+          expect(fixture.renderer.getLaneDensityFactor()).toBe(0.5);
+          expect(frames).not.toHaveBeenCalled();
+        }
+        sample();
+      }
+      expect(fixture.renderer.getLaneDensityFactor()).toBe(arrivals === 500 ? 1 : 0.75);
+      render();
+      expect(fixture.active()).toEqual([
+        expect.objectContaining({ id: 'no-body-super-chat', y: 40, height: 40 }),
+      ]);
+      if (mode === 'main') {
+        expect(fixture.renderer.observability.getMetrics()).toMatchObject({
+          activeMessages: 1,
+          queueDepth: 0,
+        });
+      }
+    }
+  );
 
   it('reports the Main queue and active counts without waiting for an expiration', () => {
     vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
@@ -383,6 +608,130 @@ describe('Placement through source, runtime and renderer', () => {
     expect(renderer.observability.getMetrics()).toMatchObject({ activeMessages: 0, queueDepth: 0 });
     expect(document.querySelector('#yt-chat-overlay-debug')?.textContent).toContain('Active: 0 |');
   });
+
+  it.each(['main', 'worker'] as const)(
+    'admits the first %s comment after refreshing a long-hidden overlay',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock);
+      harness.renderer.pause();
+      clock.now = 70_000;
+      harness.renderer.prepareForRefresh();
+      harness.renderer.resetAllocator(dimensions);
+      harness.renderer.resetBurstDetector();
+      harness.renderer.resume();
+      harness.insert('fresh', 10_000);
+      await harness.flush();
+      harness.frame(70_016);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['fresh']);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'ages fixed %s comments across a backlog-only return',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, { danmakuMode: 'top', topBottomDurationMs: 15_000 });
+      harness.insert('aged', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      expect(harness.active()[0]?.duration).toBe(15_000);
+      clock.now = 11_000;
+      harness.renderer.pause();
+      clock.now = 33_000;
+      harness.renderer.clearPausedDuration();
+      harness.renderer.resume();
+      harness.frame(33_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'preserves an explicit pause released before a backlog-only %s return',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, { danmakuMode: 'top', topBottomDurationMs: 15_000 });
+      harness.insert('paused', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      clock.now = 11_000;
+      harness.renderer.pause();
+      clock.now = 12_000;
+      harness.overlay.toggleUserPause();
+      clock.now = 32_000;
+      harness.overlay.toggleUserPause();
+      clock.now = 33_000;
+      harness.renderer.clearPausedDuration();
+      harness.renderer.resume();
+      harness.frame(46_999);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['paused']);
+      harness.frame(47_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'applies the maximum %s system pause once against pre-pause progress',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, {
+        danmakuMode: 'top',
+        topBottomDurationMs: 20_000,
+        maxMessageAgeMs: 10_000,
+      });
+      harness.insert('capped', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      expect(harness.active()[0]?.duration).toBe(20_000);
+      clock.now = 11_000;
+      harness.renderer.pauseForVideo();
+      clock.now = 36_000;
+      harness.renderer.resumeForVideo();
+      harness.frame(49_999);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['capped']);
+      harness.frame(50_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'resumes %s after visibility returns before video and user release their pauses',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock);
+      harness.insert('frozen', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      harness.frame(10_100);
+      expect(harness.active().map((entry) => entry.id)).toEqual(['frozen']);
+      const drawn = harness.worker
+        ? (harness.worker.backend as unknown as { ctx: TestContext }).ctx
+        : harness.mainContext;
+      const draws = () => drawn.fillText.mock.calls.length + drawn.drawImage.mock.calls.length;
+      const initial = draws();
+      expect(initial).toBeGreaterThan(0);
+      const { imageFetchManager } = harness.renderer as unknown as {
+        imageFetchManager: { emojiCleanupIntervalId: number | null };
+      };
+      harness.renderer.pauseForVideo();
+      harness.renderer.resume();
+      expect(harness.renderer.isPaused).toBe(false);
+      expect(harness.renderer.isVideoPaused).toBe(true);
+      expect(imageFetchManager.emojiCleanupIntervalId).toBeNull();
+
+      clock.now = 10_200;
+      harness.overlay.toggleUserPause();
+      harness.renderer.resumeForVideo();
+      expect.soft(imageFetchManager.emojiCleanupIntervalId).not.toBeNull();
+      harness.frame(20_000);
+      expect(draws()).toBe(initial);
+
+      harness.overlay.toggleUserPause();
+      harness.frame(20_016);
+      expect(draws()).toBeGreaterThan(initial);
+      expect(harness.active().map((entry) => entry.id)).toEqual(['frozen']);
+    }
+  );
 
   it.each(['main', 'worker'] as const)(
     'keeps future replay offsets out of %s drawing across pause and frame hitches',

@@ -396,6 +396,7 @@ export function isValidControlMessage(value: unknown): boolean {
         value.requestId >= 0 &&
         (!hasOwn(value, 'epoch') || isNonNegativeSafeInteger(value.epoch))
       );
+    case 'clearPausedDuration':
     case 'destroy':
       return true;
     case 'ping':

@@ -13,6 +13,14 @@ export interface StandbyStatusSink {
 
 export type PresentationAccounting = 'reported' | 'unknown';
 
+/** A same-ID edit cannot make a confirmed first presentation uncertain. */
+export function mergePresentationAccounting(
+  previous: PresentationAccounting | undefined,
+  incoming: PresentationAccounting | undefined
+): PresentationAccounting | undefined {
+  return previous === 'reported' ? previous : (incoming ?? previous);
+}
+
 export type RendererPendingAccounting = {
   trackDrops: boolean;
   presentationAccounting?: PresentationAccounting;
