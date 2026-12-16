@@ -58,10 +58,39 @@ body text, matching its label.
 
 ## Motion and geometry
 
+Ctrl+Space toggles the user pause once per press when the browser delivers
+the shortcut outside text entry and IME composition. Plain Space stays with
+the player. The settings button also works when an input method consumes the
+shortcut.
+
 Visibility, video and user pauses share a logical animation clock. Resume
 applies the paused time once, on release of the final cause. Video pause retains
 a bounded message buffer. Backlog can pause delivery while the renderer drains.
+Each system pause uses the message's remaining animation time after earlier
+pause adjustments, with one second of grace and an overall limit of twice
+the maximum message age. On ordinary tab returns outside standby and
+video pause, an absence of at least 20 seconds but less than 60 seconds
+lets existing messages age on both renderers.
+An overlapping user pause still freezes the entire interval. At 60 seconds
+the runtime refreshes the overlay. A refresh or seek during a pause
+initializes empty lanes on the frozen clock so resume cannot postpone
+the first new message by the time already spent paused.
 
+When the main renderer yields during resume, it commits completed placements
+before handing control back to the browser. If any animation pause is active
+when the renderer regains control, the unattempted messages stay queued.
+A pause that ends during the yield allows the same scan to continue if its
+queue and renderer are still current. When visibility and video playback
+return, the renderer releases the system pause in the active Worker and
+restarts image cleanup even if the user keeps comments paused.
+
+When switching to Main, the renderer stops routing new messages and requests
+a Worker pause before asking for the final snapshot. Playback changes during
+that wait apply to Main. They must not restart the retiring Worker or reset
+its pause clock. If the pause request fails, recovery still attempts the
+snapshot. Sending the request alone does not confirm that drawing stopped.
+If the channel also rejects the destroy command, Main terminates that Worker
+immediately and continues with the retained messages.
 
 Canvas and OffscreenCanvas Worker rendering use the shared motion planner in
 `src/renderer/layout/message-schedule.ts`. Each candidate's effective mode,
@@ -258,10 +287,26 @@ returns. Reflow cannot revive expired content.
 Worker recovery snapshots use validated epoch timestamps at the cross-thread
 boundary, then return to the Canvas monotonic clock. A valid snapshot preserves
 active progress, fade start, and future reservations before shared reflow. A
-paused snapshot preserves frozen progress. Missing, malformed, timed-out, or
+paused snapshot preserves frozen progress during the transfer. If a pause
+that preceded fallback ends before the snapshot arrives, Main applies its
+return policy once. Any time beyond the pause credit still ages the message.
+The snapshot already includes motion before the Worker received the pause.
+Use its freeze time so that delivery delay does not age a message twice.
+When canvas replacement fails, retain validated motion with its payload in the
+bounded fallback queue. Later pauses apply the same credit as for active Main
+messages. A retry restores active progress only while the placement is still
+valid. A restart also checks expiry and transfers surviving undrawn payloads
+with their presentation credit for fresh placement.
+Even without a usable viewport, Main restores active motion and checks expiry.
+Lane reflow waits for valid dimensions. Missing, malformed, timed-out, or
 stale motion data uses the bounded retained-message requeue policy; continuity
-cannot be recovered from IDs alone. New replacement ingress supersedes the
-older snapshot entry. Expired validated active messages are not reactivated.
+cannot be recovered from IDs alone. A same-ID edit received during the snapshot
+wait or a failed canvas replacement supersedes the payload. Main measures
+the new payload and reflows it from the validated motion plan, keeping its
+original expiry and first-presentation credit. The edit remains undrawn
+until it paints. On a session restart the old plan still governs expiry,
+but its dimensions do not transfer to a payload the Worker never measured.
+Expired validated active messages are not reactivated.
 
 Replay prefetch is independent of display eligibility. `ReplayBuffer.flushUpTo`
 emits reached video offsets only, accepts the existing bounded late tolerance,

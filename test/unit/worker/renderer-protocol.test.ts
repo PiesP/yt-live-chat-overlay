@@ -3062,6 +3062,31 @@ describe('Worker message protocol', () => {
       expect(internals.activeMessages[0]?.pausedDuration).toBe(120_000);
     });
 
+    it('uses prior pause credits when bounding the next system pause', () => {
+      const { renderer, message } = prepareGradientPaidCard();
+      const now = vi.mocked(performance.now);
+      now.mockReturnValue(1_000);
+      renderer.handleMessage(makeEvent({ type: 'setUserPaused', paused: true }));
+      now.mockReturnValue(121_000);
+      renderer.handleMessage(makeEvent({ type: 'setUserPaused', paused: false }));
+      now.mockReturnValue(121_200);
+      renderer.handleMessage(makeEvent({ type: 'setPaused', paused: true }));
+      now.mockReturnValue(124_700);
+      renderer.handleMessage(makeEvent({ type: 'setPaused', paused: false }));
+      expect(message.pausedDuration).toBe(123_500);
+    });
+
+    it('ages messages across a backlog-only tab return', () => {
+      const { renderer, message } = prepareGradientPaidCard();
+      const now = vi.mocked(performance.now);
+      now.mockReturnValue(1_000);
+      renderer.handleMessage(makeEvent({ type: 'setPaused', paused: true }));
+      now.mockReturnValue(23_000);
+      renderer.handleMessage(makeEvent({ type: 'clearPausedDuration' }));
+      renderer.handleMessage(makeEvent({ type: 'setPaused', paused: false }));
+      expect(message.pausedDuration).toBe(0);
+    });
+
     it('resumes after visibility clears before an overlapping user pause', () => {
       const renderer = initializeRenderer();
       const requestFrame = vi.mocked(requestAnimationFrame);
