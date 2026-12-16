@@ -128,6 +128,7 @@ function makeLiveMessage(id: string): ChatMessage {
 }
 
 interface Harness {
+  readonly overlay: Overlay;
   readonly source: ReplayChatSource;
   readonly renderer: CanvasRenderer;
   readonly mainContext: TestContext;
@@ -238,6 +239,7 @@ function createHarness(
     getPlaybackSnapshot(): { offsetMs: number; paused: boolean };
   };
   const harness: Harness = {
+    overlay,
     source,
     renderer,
     mainContext,
@@ -383,6 +385,130 @@ describe('Placement through source, runtime and renderer', () => {
     expect(renderer.observability.getMetrics()).toMatchObject({ activeMessages: 0, queueDepth: 0 });
     expect(document.querySelector('#yt-chat-overlay-debug')?.textContent).toContain('Active: 0 |');
   });
+
+  it.each(['main', 'worker'] as const)(
+    'admits the first %s comment after refreshing a long-hidden overlay',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock);
+      harness.renderer.pause();
+      clock.now = 70_000;
+      harness.renderer.prepareForRefresh();
+      harness.renderer.resetAllocator(dimensions);
+      harness.renderer.resetBurstDetector();
+      harness.renderer.resume();
+      harness.insert('fresh', 10_000);
+      await harness.flush();
+      harness.frame(70_016);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['fresh']);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'ages fixed %s comments across a backlog-only return',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, { danmakuMode: 'top', topBottomDurationMs: 15_000 });
+      harness.insert('aged', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      expect(harness.active()[0]?.duration).toBe(15_000);
+      clock.now = 11_000;
+      harness.renderer.pause();
+      clock.now = 33_000;
+      harness.renderer.clearPausedDuration();
+      harness.renderer.resume();
+      harness.frame(33_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'preserves an explicit pause released before a backlog-only %s return',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, { danmakuMode: 'top', topBottomDurationMs: 15_000 });
+      harness.insert('paused', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      clock.now = 11_000;
+      harness.renderer.pause();
+      clock.now = 12_000;
+      harness.overlay.toggleUserPause();
+      clock.now = 32_000;
+      harness.overlay.toggleUserPause();
+      clock.now = 33_000;
+      harness.renderer.clearPausedDuration();
+      harness.renderer.resume();
+      harness.frame(46_999);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['paused']);
+      harness.frame(47_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'applies the maximum %s system pause once against pre-pause progress',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock, {
+        danmakuMode: 'top',
+        topBottomDurationMs: 20_000,
+        maxMessageAgeMs: 10_000,
+      });
+      harness.insert('capped', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      expect(harness.active()[0]?.duration).toBe(20_000);
+      clock.now = 11_000;
+      harness.renderer.pauseForVideo();
+      clock.now = 36_000;
+      harness.renderer.resumeForVideo();
+      harness.frame(49_999);
+      expect(harness.active().map((msg) => msg.id)).toEqual(['capped']);
+      harness.frame(50_001);
+      expect(harness.active()).toHaveLength(0);
+    }
+  );
+
+  it.each(['main', 'worker'] as const)(
+    'resumes %s after visibility returns before video and user release their pauses',
+    async (mode) => {
+      vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+      harness = createHarness(mode, clock);
+      harness.insert('frozen', 10_000);
+      await harness.flush();
+      harness.frame(10_000);
+      harness.frame(10_100);
+      expect(harness.active().map((entry) => entry.id)).toEqual(['frozen']);
+      const drawn = harness.worker
+        ? (harness.worker.backend as unknown as { ctx: TestContext }).ctx
+        : harness.mainContext;
+      const draws = () => drawn.fillText.mock.calls.length + drawn.drawImage.mock.calls.length;
+      const initial = draws();
+      expect(initial).toBeGreaterThan(0);
+      const { imageFetchManager } = harness.renderer as unknown as {
+        imageFetchManager: { emojiCleanupIntervalId: number | null };
+      };
+      harness.renderer.pauseForVideo();
+      harness.renderer.resume();
+      expect(harness.renderer.isPaused).toBe(false);
+      expect(harness.renderer.isVideoPaused).toBe(true);
+      expect(imageFetchManager.emojiCleanupIntervalId).toBeNull();
+
+      clock.now = 10_200;
+      harness.overlay.toggleUserPause();
+      harness.renderer.resumeForVideo();
+      expect.soft(imageFetchManager.emojiCleanupIntervalId).not.toBeNull();
+      harness.frame(20_000);
+      expect(draws()).toBe(initial);
+
+      harness.overlay.toggleUserPause();
+      harness.frame(20_016);
+      expect(draws()).toBeGreaterThan(initial);
+      expect(harness.active().map((entry) => entry.id)).toEqual(['frozen']);
+    }
+  );
 
   it.each(['main', 'worker'] as const)(
     'keeps future replay offsets out of %s drawing across pause and frame hitches',

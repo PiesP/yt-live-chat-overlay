@@ -16,6 +16,7 @@ Chrome and temporary Firefox extension builds.
 - Optional in-browser chat translation when the browser provides the Translator API
 - Settings import, export, and cross-tab synchronization
 - Main-thread Canvas2D rendering with an OffscreenCanvas worker when available
+  ([pause and resume behavior](docs/rendering-timing.md#motion-and-geometry))
 
 ## Install
 

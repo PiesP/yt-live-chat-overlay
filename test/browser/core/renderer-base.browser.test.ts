@@ -3,6 +3,7 @@ import { Overlay } from '@app/overlay';
 import { CanvasRenderer } from '@renderer/canvas-renderer';
 import { SPEED_TIER } from '@renderer/constants';
 import type { LaneAllocator } from '@renderer/layout/lane-allocator';
+import type { PauseInterval } from '@renderer/render-pause-state';
 import type { ConnectionStatus } from '@renderer/renderer-contracts';
 import { RenderWorkerManager } from '@renderer/worker/manager';
 import { DEFAULT_SETTINGS } from '@settings/schema';
@@ -105,7 +106,7 @@ function createRenderer(settings = defaultSettings): TestRenderer {
     pauseEffects(): void;
     resumeEffects(): void;
     systemResumeWhileUserPausedEffects(): void;
-    applyPausedDuration(durationMs: number, preserveElapsed?: boolean): void;
+    applyPausedDuration(interval: PauseInterval): void;
     resetState(): void;
     flushVideoMessages(messages: ChatMessage[]): void;
     isMessageAllowed(message: ChatMessage): boolean;
@@ -145,11 +146,11 @@ function createRenderer(settings = defaultSettings): TestRenderer {
     systemResumeEffects();
   });
   const applyDuration = effects.applyPausedDuration.bind(renderer);
-  vi.spyOn(effects, 'applyPausedDuration').mockImplementation((durationMs, preserveElapsed) => {
-    renderer.pausedDuration = durationMs;
-    renderer.pausedDurations.push(durationMs);
-    renderer.preserveElapsedFlags.push(preserveElapsed ?? false);
-    applyDuration(durationMs, preserveElapsed);
+  vi.spyOn(effects, 'applyPausedDuration').mockImplementation((interval) => {
+    renderer.pausedDuration = interval.durationMs;
+    renderer.pausedDurations.push(interval.durationMs);
+    renderer.preserveElapsedFlags.push(interval.preserveElapsed);
+    applyDuration(interval);
   });
   const resetState = effects.resetState.bind(renderer);
   vi.spyOn(effects, 'resetState').mockImplementation(() => {

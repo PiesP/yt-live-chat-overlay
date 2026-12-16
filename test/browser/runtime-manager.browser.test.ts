@@ -1048,6 +1048,21 @@ describe('RuntimeManager', () => {
       expect(nextInternals.userPauseUnsubscribe).not.toBeNull();
       const validContainer = validOverlay?.getContainer();
 
+      const toggle = () => {
+        const key = new KeyboardEvent('keydown', {
+          key: ' ',
+          code: 'Space',
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        player.dispatchEvent(key);
+        expect(key.defaultPrevented).toBe(true);
+      };
+      toggle();
+      expect(validOverlay?.getUserPauseState()).toBe(true);
+      expect(allocated.getUserPauseState()).toBe(false);
+
       releaseOld();
       await oldStart;
       expect(allocated.getContainer()).toBeNull();
@@ -1056,15 +1071,8 @@ describe('RuntimeManager', () => {
       expect(nextInternals.overlay).toBe(validOverlay);
       expect(nextInternals.userPauseUnsubscribe).not.toBeNull();
       expect(disconnect).toHaveBeenCalledTimes(1);
-      const key = new KeyboardEvent('keydown', {
-        key: ' ',
-        code: 'Space',
-        ctrlKey: true,
-        bubbles: true,
-        cancelable: true,
-      });
-      player.dispatchEvent(key);
-      expect(key.defaultPrevented).toBe(true);
+      toggle();
+      expect(validOverlay?.getUserPauseState()).toBe(false);
     } finally {
       releaseOld();
       await oldStart;

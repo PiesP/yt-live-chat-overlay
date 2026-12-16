@@ -64,10 +64,9 @@ const MAX_START_ATTEMPTS = 3;
 
 const RECENT_MESSAGE_REPLAY_LIMIT = 20;
 const CHAT_WATCHDOG_INTERVAL_MS = 15_000;
-/** Hidden duration ≤ this: time-jump preserves visual continuity. */
+/* Ordinary tab returns below this threshold retain the animation clock. */
 const SHORT_HIDDEN_TIMEJUMP_MS = 20_000;
-/** Hidden duration > SHORT_HIDDEN_TIMEJUMP_MS but ≤ this: backlog-only drain
- *  (no time-jump since messages would all be expired, but no full clear). */
+/** Refresh at or above this threshold. Intermediate absences age existing messages. */
 const LONG_HIDDEN_FULL_REFRESH_MS = 60_000;
 
 async function createChatSource(
@@ -677,16 +676,8 @@ export class RuntimeManager {
     // 3. Reset burst detector
     renderer.resetBurstDetector();
 
-    // 4. Clear pause state so the render loop can run.
-    //    performOverlayRefresh is called from handleVisibility (after
-    //    the renderer was paused during the hidden period) and from the
-    //    watchdog (after detecting a stuck renderer).  In both cases
-    //    isPaused may still be true, which would cause every renderFrame
-    //    to return immediately — including any frames needed to render
-    //    the backlog injection below.  resume() applies paused-duration
-    //    (no-op since state was cleared), resumes burst detector, shifts
-    //    lane timers (harmless after resetAllocator), and unpauses the
-    //    Worker in off-main-thread mode.
+    // 4. Fresh lanes start on the frozen animation clock. Resume shifts them
+    // once when the last pause clears, so backlog delivery can start immediately.
     renderer.resume();
 
     // 5. Unpause chat source — clear only visibility pause reason.
@@ -1737,11 +1728,8 @@ export class RuntimeManager {
       this.clearHidden();
 
       // ── Three-tier tab return ──────────────────────────────────────
-      // Tier 3 (>60s): Full overlay refresh — clear + 20 recent messages.
-      // Tier 2 (20–60s): Backlog-only drain — no time-jump (all messages
-      //   would be expired), no clear (current messages fade naturally).
-      // Tier 1 (≤20s): Time-jump — messages shift by hidden duration for
-      //   visual continuity; backlog injection for accumulated messages.
+      // At 60s, refresh. From 20s up to 60s, let existing messages age.
+      // Shorter absences preserve motion with a bounded clock adjustment.
       if (hiddenDuration >= LONG_HIDDEN_FULL_REFRESH_MS) {
         this.performOverlayRefresh(`hidden-${Math.round(hiddenDuration / 1000)}s`);
         return;
@@ -1771,11 +1759,8 @@ export class RuntimeManager {
         // Tier 1: Normal resume with time-jump (pausedAt shift).
         this.renderer?.resume();
       } else {
-        // Tier 2: Skip time-jump — paused duration is large enough that
-        // all active messages would be expired. Setting pausedAt=null
-        // before resume() makes applyPausedDuration() a no-op (0ms shift),
-        // and laneAllocator.shiftAll(0) is also harmless. The render loop
-        // starts fresh while existing messages fade out naturally.
+        // Long-lived messages can still be visible. Keep their original deadlines
+        // unless the interval also included an explicit user pause.
         this.renderer?.clearPausedDuration();
         this.renderer?.resume();
       }

@@ -11,6 +11,7 @@
 import type { AccessibleChatMessage, OverlayDimensions, OverlaySettings } from '@app-types';
 import { getActiveLanguage, t } from '@i18n/index';
 import { clearSafeTimeout } from '@piesp/browser-core/async';
+import { shouldHandleGlobalShortcut } from '@piesp/browser-core/design';
 import { throwIfAborted } from '@piesp/browser-core/error';
 import { rendererLayout } from '@util/design-tokens';
 import {
@@ -84,9 +85,9 @@ export class Overlay {
 
   /** User-initiated pause from the settings button or delivered shortcut. */
   private isUserPaused = false;
+  private pauseShortcutHeld = false;
   private readonly userPauseCallbacks = new Set<(paused: boolean) => void>();
   private pauseIndicatorEl: HTMLDivElement | null = null;
-  private keyboardHandler: ((e: KeyboardEvent) => void) | null = null;
 
   /**
    * Find player container
@@ -238,6 +239,7 @@ export class Overlay {
    */
   async create(settings: OverlaySettings, signal?: AbortSignal): Promise<boolean> {
     // Ensure a clean observer state before re-initializing
+    this.detachPauseShortcut();
     this.disconnectResizeObserver();
     this.detachFullscreenHandler();
     this.clearLiveRegionState();
@@ -248,6 +250,7 @@ export class Overlay {
       this.container = null;
     }
     this.liveRegion = null;
+    this.pauseIndicatorEl = null;
 
     // Clean up stray overlay elements from previous sessions where destroy()
     // was never called (e.g. RuntimeManager restart without full teardown)
@@ -285,9 +288,12 @@ export class Overlay {
     this.liveRegion.className = 'yt-live-chat-overlay-live-region';
     this.liveRegion.style.cssText = SCREEN_READER_CSS;
     this.container.appendChild(this.liveRegion);
+    if (this.isUserPaused) this.showPauseIndicator(true);
 
-    // Attach keyboard handler for Space-key pause toggle
-    this.attachKeyboardHandler();
+    // The player can act on Space before a bubbling document listener runs.
+    document.addEventListener('keydown', this.handlePauseShortcut, true);
+    document.addEventListener('keyup', this.handlePauseShortcut, true);
+    window.addEventListener('blur', this.clearPauseShortcut);
 
     log.info('app.overlay.created');
     return true;
@@ -485,30 +491,34 @@ export class Overlay {
     }
   }
 
-  /**
-   * Attach keyboard handler for Ctrl+Space overlay pause toggle.
-   *
-   * Plain Space is intentionally NOT intercepted — that would block
-   * YouTube's native play/pause shortcut.  Ctrl+Space is the overlay-only
-   * gesture that pauses/resumes chat scrolling without affecting the video.
-   * Some input methods consume it before this handler; the settings button
-   * remains available in that case.
-   */
-  private attachKeyboardHandler(): void {
-    this.keyboardHandler = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if ((e.target as HTMLElement)?.isContentEditable) return;
+  private readonly clearPauseShortcut = (): void => {
+    this.pauseShortcutHeld = false;
+  };
 
-      // Require Ctrl modifier to avoid intercepting YouTube's Space shortcut
-      if (e.code === 'Space' && e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        this.toggleUserPause();
-      }
-    };
-    document.addEventListener('keydown', this.keyboardHandler);
+  private detachPauseShortcut(): void {
+    document.removeEventListener('keydown', this.handlePauseShortcut, true);
+    document.removeEventListener('keyup', this.handlePauseShortcut, true);
+    window.removeEventListener('blur', this.clearPauseShortcut);
+    this.clearPauseShortcut();
   }
+
+  private readonly handlePauseShortcut = (event: KeyboardEvent): void => {
+    if (event.code !== 'Space') return;
+
+    // The focused player button also handles keyup. Pair it with the original
+    // press even if Control was released first, without claiming plain Space.
+    const firstPress = event.type === 'keydown' && !event.repeat;
+    const claimed = firstPress
+      ? event.ctrlKey && !event.altKey && !event.metaKey
+      : this.pauseShortcutHeld;
+    const handled = claimed && this.container?.isConnected && shouldHandleGlobalShortcut(event);
+    this.pauseShortcutHeld = handled === true && event.type === 'keydown';
+    if (!handled) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    if (firstPress) this.toggleUserPause();
+  };
 
   onDimensionsChanged(callback: OverlayDimensionsChangeCallback): () => void {
     this.dimensionChangeCallbacks.add(callback);
@@ -562,11 +572,7 @@ export class Overlay {
     // Prevent pending announcements from crossing runtime lifecycles.
     this.clearLiveRegionState();
 
-    // Detach keyboard handler
-    if (this.keyboardHandler) {
-      document.removeEventListener('keydown', this.keyboardHandler);
-      this.keyboardHandler = null;
-    }
+    this.detachPauseShortcut();
 
     // Remove pause indicator
     if (this.pauseIndicatorEl) {

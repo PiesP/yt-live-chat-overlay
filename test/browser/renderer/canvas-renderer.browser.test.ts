@@ -1284,6 +1284,20 @@ describe('CanvasRenderer', () => {
     expect(active.ghostText).toBe('updated active content');
     expect(active.translatedText).toBeNull();
     expect(active.width).toBeGreaterThan(24);
+
+    const edit = {
+      ...makeMessage('replace-active', 'restored edit'),
+      actionType: 'replace' as const,
+    };
+    renderer.requeueAdmittedMessage(edit, { trackDrops: false, presentationAccounting: 'unknown' });
+    expect(active.presentationAccountingUnknown).toBe(true);
+    renderer.requeueAdmittedMessage(edit, {
+      trackDrops: false,
+      presentationAccounting: 'reported',
+    });
+    expect(active.wasPresented).toBe(true);
+    expect(active.hasUndrawnPayload).toBe(true);
+    expect(active.presentationAccountingUnknown).toBeUndefined();
     renderer.destroy();
   });
 
@@ -1322,7 +1336,7 @@ describe('CanvasRenderer', () => {
     renderer.destroy();
   });
 
-  it('preserves active message elapsed time across a long user pause', () => {
+  it('preserves active message elapsed time across successive user and system pauses', () => {
     const nowSpy = vi.spyOn(performance, 'now').mockReturnValue(1_000);
     const renderer = new CanvasRenderer(overlay, makeSettings({ maxMessageAgeMs: 30_000 }));
     const message = makeMessage('long-user-pause', 'long user pause');
@@ -1354,6 +1368,13 @@ describe('CanvasRenderer', () => {
 
     expect(active.pausedDuration).toBe(120_000);
     expect(121_000 - active.startTime - active.pausedDuration).toBe(1_000);
+
+    nowSpy.mockReturnValue(121_200);
+    renderer.pause();
+    nowSpy.mockReturnValue(124_700);
+    renderer.resume();
+    expect(active.pausedDuration).toBe(123_500);
+    expect(125_100 - active.startTime - active.pausedDuration).toBe(1_600);
     renderer.destroy();
   });
 
@@ -2396,6 +2417,201 @@ describe('CanvasRenderer', () => {
     renderer.destroy();
   });
 
+  it.each(['visibility', 'video', 'overlap', 'failed post'])(
+    'keeps the retiring Worker frozen while fallback awaits its snapshot (%s)',
+    async (cause) => {
+      const renderer = new CanvasRenderer(overlay, makeSettings());
+      const { workerManager } = renderer as unknown as { workerManager: RenderWorkerManager };
+      const postMessage = vi.fn();
+      const worker = { postMessage, terminate: vi.fn() };
+      const { promise, resolve } = Promise.withResolvers<WorkerRecoveryMessage[]>();
+      vi.spyOn(workerManager, 'snapshotMessages').mockReturnValue(promise);
+      Object.assign(workerManager, { worker });
+      workerManager.setActive(true);
+      try {
+        renderer.pause();
+        renderer.clearPausedDuration();
+        renderer.resume();
+        expect(postMessage.mock.calls.map(([message]) => message)).toEqual([
+          { type: 'setPaused', paused: true },
+          { type: 'clearPausedDuration' },
+          { type: 'setPaused', paused: false },
+        ]);
+        postMessage.mockClear();
+        if (cause === 'failed post')
+          postMessage.mockImplementationOnce(() => {
+            throw new Error('freeze unavailable');
+          });
+        renderer.fallbackToMainThread('delayed-snapshot');
+        expect(workerManager.snapshotMessages).toHaveBeenCalledOnce();
+        if (cause === 'overlap') renderer.setUserPaused(true);
+        if (cause === 'video') renderer.pauseForVideo();
+        else renderer.pause();
+        renderer.clearPausedDuration();
+        if (cause === 'video') renderer.resumeForVideo();
+        else renderer.resume();
+        expect(renderer.isPaused).toBe(false);
+        expect(postMessage.mock.calls.map(([message]) => message)).toEqual([
+          { type: 'setPaused', paused: true },
+        ]);
+      } finally {
+        Object.assign(workerManager, { worker: null });
+        renderer.destroy();
+        resolve([]);
+        await promise;
+      }
+    }
+  );
+
+  it('terminates an unreachable Worker and restores retained messages exactly once', async () => {
+    const renderer = new CanvasRenderer(overlay, makeSettings());
+    const state = renderer as unknown as {
+      workerManager: RenderWorkerManager;
+      fallbackInProgress: boolean;
+      replaceCanvas(): boolean;
+      startRenderLoop(): void;
+    };
+    const worker = {
+      postMessage: vi.fn(),
+      terminate: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.spyOn(state, 'replaceCanvas').mockReturnValue(true);
+    vi.spyOn(state, 'startRenderLoop').mockImplementation(() => undefined);
+    Object.assign(state.workerManager, { worker });
+    state.workerManager.setActive(true);
+    try {
+      renderer.addMessage(makeMessage('sent', 'sent'));
+      await Promise.resolve();
+      expect(worker.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'addMessages' })
+      );
+      worker.postMessage.mockClear().mockImplementation(() => {
+        throw new Error('Worker unavailable');
+      });
+      renderer.fallbackToMainThread('unreachable');
+      renderer.addMessage(makeMessage('buffered', 'buffered'));
+      await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+      expect(worker.postMessage.mock.calls.map(([message]) => message.type)).toEqual([
+        'setPaused',
+        'snapshotMessages',
+        'destroy',
+      ]);
+      expect(worker.terminate).toHaveBeenCalledOnce();
+      expect(state.workerManager.workerRef).toBeNull();
+      expect(state.replaceCanvas).toHaveBeenCalledOnce();
+      expect(
+        recoveredMainThreadMessages(renderer)
+          .map(({ id }) => id)
+          .sort()
+      ).toEqual(['buffered', 'sent']);
+    } finally {
+      worker.postMessage.mockReset();
+      renderer.destroy();
+    }
+  });
+
+  it.each([
+    { cause: 'late freeze before return', expected: 0 },
+    { cause: 'late freeze after return', expected: 100 },
+    { cause: 'hidden expired', expected: null },
+    { cause: 'hidden surviving', expected: 100 },
+    { cause: 'backlog return', expected: null },
+    { cause: 'video cap', expected: 20_100 },
+    { cause: 'user overlap', expected: 22_100 },
+    { cause: 'handoff only', expected: 200 },
+  ])(
+    'applies the completed pause once to a delayed frozen snapshot ($cause)',
+    async ({ cause, expected }) => {
+      const before = cause === 'late freeze before return';
+      const delayed = cause.startsWith('late freeze');
+      const hidden = cause.startsWith('hidden');
+      const durationMs = delayed || cause === 'hidden surviving' ? 24_000 : 20_000;
+      let now = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      vi.spyOn(overlay, 'getDimensions').mockReturnValue({ width: 640, height: 360 });
+      const renderer = new CanvasRenderer(
+        overlay,
+        makeSettings({
+          maxMessageAgeMs: 10_000,
+          danmakuMode: 'top',
+          topBottomDurationMs: durationMs,
+        })
+      );
+      const state = renderer as unknown as {
+        workerManager: RenderWorkerManager;
+        activeMessages: CanvasMessage[];
+        fallbackInProgress: boolean;
+        fallbackRecoveryFailed: boolean;
+        replaceCanvas(): boolean;
+        startRenderLoop(): void;
+      };
+      vi.spyOn(state, 'replaceCanvas').mockReturnValue(true);
+      vi.spyOn(state, 'startRenderLoop').mockImplementation(() => undefined);
+      if (hidden) vi.mocked(overlay.getDimensions).mockReturnValue(null);
+      const { promise, resolve } = Promise.withResolvers<WorkerRecoveryMessage[]>();
+      vi.spyOn(state.workerManager, 'snapshotMessages').mockReturnValue(promise);
+      try {
+        if (cause === 'video cap') renderer.pauseForVideo();
+        else if (cause !== 'handoff only') renderer.pause();
+        if (cause === 'user overlap') renderer.setUserPaused(true);
+        if (cause !== 'handoff only') now = 22_900;
+        renderer.fallbackToMainThread('late-frozen-reply');
+        if (cause === 'handoff only') renderer.pause();
+        const requested = now;
+        const resume = () => {
+          now = requested + 100;
+          if (cause === 'video cap') renderer.resumeForVideo();
+          else {
+            renderer.clearPausedDuration();
+            renderer.resume();
+          }
+          if (cause === 'user overlap') renderer.setUserPaused(false);
+        };
+        if (!before) resume();
+        now = requested + (before ? 50 : 200);
+        const origin = performance.timeOrigin;
+        resolve([
+          {
+            message: makeMessage('late', 'late'),
+            trackDrops: false,
+            activeMotion: {
+              id: 'late',
+              mode: 'top',
+              startX: 640,
+              width: 100,
+              height: 20,
+              y: 20,
+              laneIndex: 1,
+              laneSlotCount: 1,
+              durationMs,
+              startEpochMs: origin,
+              fadeStartEpochMs: origin,
+              speedTier: 1,
+              wasPresented: true,
+              epoch: 0,
+              capturedAtEpochMs: origin + requested,
+              effectiveNowEpochMs: origin + (delayed ? 3000 : 1000),
+              isPaused: true,
+              viewportWidthPx: 640,
+              exitPaddingPx: 100,
+            },
+          },
+        ]);
+        await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+        if (before) resume();
+        expect(state.fallbackRecoveryFailed).toBe(false);
+        expect(state.activeMessages.map((m) => m.startTime)).toEqual(
+          expected === null ? [] : [expected]
+        );
+        if (expected === null) expect(recoveredMainThreadMessages(renderer)).toHaveLength(0);
+      } finally {
+        renderer.destroy();
+      }
+    }
+  );
+
   it('restores the newest image URL once through bounded fallback ingress', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -2600,6 +2816,186 @@ describe('CanvasRenderer', () => {
         expect(future && future.startTime + future.pausedDuration).toBe(6000);
       }
       renderer.destroy();
+    }
+  );
+
+  it.each([
+    { destination: 'retry', release: 'before failure', duration: 'long', survives: false },
+    { destination: 'retry', release: 'after failure', duration: 'long', survives: false },
+    { destination: 'retry', release: 'after failure', duration: 'short', survives: true },
+    {
+      destination: 'retry',
+      release: 'after failure',
+      duration: 'pre-expiry restart',
+      survives: true,
+    },
+    { destination: 'retry', release: 'after failure', duration: 'expiry restart', survives: true },
+    { destination: 'retry', release: 'after failure', duration: 'user overlap', survives: true },
+    { destination: 'restart', release: 'before failure', duration: 'long', survives: false },
+    { destination: 'restart', release: 'after failure', duration: 'long', survives: false },
+    { destination: 'restart', release: 'after failure', duration: 'short', survives: true },
+    { destination: 'restart', release: 'after failure', duration: 'then ages', survives: false },
+    { destination: 'restart', release: 'during restart', duration: 'long', survives: false },
+    ...['snapshot', 'failed canvas'].flatMap((edit) =>
+      ['retry', 'restart'].flatMap((destination) =>
+        [4499, 4500].map((retryAt) => ({
+          destination,
+          release: 'after failure',
+          duration: `edit during ${edit} at ${retryAt}`,
+          edit,
+          retryAt,
+          survives: retryAt < 4500,
+        }))
+      )
+    ),
+  ])(
+    'preserves Replay expiry across a canvas recovery $destination ($release, $duration)',
+    async (scenario) => {
+      const { destination, release, duration, survives } = scenario;
+      const edit = 'edit' in scenario ? scenario.edit : undefined;
+      let now = 3000;
+      const epoch = performance.timeOrigin;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const renderer = new CanvasRenderer(overlay, makeSettings({ maxMessageAgeMs: 1000 }));
+      renderer.setReplayMode(true);
+      const state = renderer as unknown as {
+        offscreenObserver: IntersectionObserver;
+        workerManager: RenderWorkerManager;
+        activeMessages: CanvasMessage[];
+        fallbackInProgress: boolean;
+        fallbackRecoveryFailed: boolean;
+        replaceCanvas(): boolean;
+        startRenderLoop(): void;
+      };
+      vi.spyOn(state, 'replaceCanvas').mockReturnValue(false);
+      vi.spyOn(state, 'startRenderLoop').mockImplementation(() => undefined);
+      const { promise, resolve } = Promise.withResolvers<WorkerRecoveryMessage[]>();
+      vi.spyOn(state.workerManager, 'snapshotMessages')
+        .mockResolvedValue([])
+        .mockReturnValueOnce(promise);
+      // Drive the visibility pause explicitly for the mocked clock.
+      state.offscreenObserver.disconnect();
+      const original = makeMessage('active', 'undrawn Worker edit');
+      const edited = edit
+        ? {
+            ...makeMessage('active', 'A much longer replacement during fallback'),
+            actionType: 'replace' as const,
+          }
+        : original;
+      const pending = makeMessage('pending', 'already queued');
+      const short =
+        !!edit || duration === 'short' || duration === 'then ages' || duration.endsWith(' restart');
+      const overlap = duration === 'user overlap';
+      const resume = () => {
+        now = short ? 3500 : 10_000;
+        renderer.resume();
+        if (overlap) renderer.setUserPaused(false);
+      };
+
+      try {
+        renderer.pause();
+        if (overlap) renderer.setUserPaused(true);
+        now = short ? 3400 : 9900;
+        const capturedAt = now;
+        renderer.fallbackToMainThread('test-canvas-unavailable');
+        if (release !== 'after failure') resume();
+        const retiring = release === 'during restart' ? renderer.takePendingForRestart() : null;
+        if (edit === 'snapshot') renderer.addMessage(edited);
+        resolve([
+          {
+            message: original,
+            trackDrops: false,
+            presentationAccounting: 'reported',
+            activeMotion: {
+              id: 'active',
+              mode: 'top',
+              startX: 640,
+              width: 100,
+              height: 20,
+              y: 20,
+              laneIndex: 1,
+              laneSlotCount: 1,
+              durationMs: 4000,
+              startEpochMs: epoch,
+              fadeStartEpochMs: epoch + 100,
+              speedTier: 1,
+              wasPresented: true,
+              hasUndrawnPayload: !edit,
+              epoch: 0,
+              capturedAtEpochMs: epoch + capturedAt,
+              effectiveNowEpochMs: epoch + 3000,
+              isPaused: true,
+              viewportWidthPx: 640,
+              exitPaddingPx: 100,
+            },
+          },
+          { message: pending, trackDrops: true },
+        ]);
+        await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+        expect(state.fallbackRecoveryFailed).toBe(!retiring);
+        if (release === 'after failure') resume();
+        if (edit === 'failed canvas') renderer.addMessage(edited);
+        if ('retryAt' in scenario) now = scenario.retryAt;
+        if (duration === 'then ages') now += 1100;
+
+        if (destination === 'retry') {
+          vi.mocked(state.replaceCanvas).mockReturnValue(true);
+          renderer.fallbackToMainThread('test-canvas-retry');
+          await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+          expect(state.replaceCanvas).toHaveBeenCalledTimes(2);
+          expect(state.fallbackRecoveryFailed).toBe(false);
+          const expectedStart = short ? 500 : 7000;
+          expect(state.activeMessages).toMatchObject(
+            survives
+              ? [{ message: edited, startTime: expectedStart, fadeStartTime: expectedStart + 100 }]
+              : []
+          );
+          expect(recoveredMainThreadMessages(renderer)).toEqual(
+            survives ? [pending, edited] : [pending]
+          );
+          if (edit && survives) {
+            expect(state.activeMessages[0]).toMatchObject({
+              wasPresented: true,
+              hasUndrawnPayload: true,
+            });
+            expect(state.activeMessages[0]?.width).toBeGreaterThan(100);
+          }
+          if (duration.endsWith(' restart')) {
+            // No render frame retired the placement between the retry and this handoff.
+            const expires = duration === 'expiry restart';
+            now = expectedStart + 4000 - (expires ? 0 : 1);
+            const transferred = await renderer.takePendingForRestart();
+            expect(transferred.map(({ message }) => message.id)).toEqual(
+              expires ? [pending.id] : [pending.id, edited.id]
+            );
+          }
+        } else {
+          const transferred = await (retiring ?? renderer.takePendingForRestart());
+          expect(transferred).toEqual(
+            survives
+              ? [
+                  {
+                    message: edited,
+                    trackDrops: false,
+                    presentationAccounting: 'reported',
+                    ...(!edit && {
+                      activeMotion: expect.objectContaining({
+                        wasPresented: true,
+                        hasUndrawnPayload: true,
+                        isPaused: false,
+                        startEpochMs: epoch + 500,
+                        durationMs: 4000,
+                      }),
+                    }),
+                  },
+                  { message: pending, trackDrops: true },
+                ]
+              : [{ message: pending, trackDrops: true }]
+          );
+        }
+      } finally {
+        renderer.destroy();
+      }
     }
   );
 
@@ -3031,6 +3427,15 @@ describe('CanvasRenderer', () => {
   );
 
   it.each([
+    {
+      change: 'resume before continuation',
+      expectedAttempts: ['prime', 'old shared'],
+      expectedPending: [],
+    },
+    { change: 'visibility pause', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
+    { change: 'video pause', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
+    { change: 'user pause', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
+    { change: 'overlapping pauses', expectedAttempts: ['prime'], expectedPending: ['old shared'] },
     { change: 'replacement', expectedAttempts: ['prime'], expectedPending: ['edited shared'] },
     { change: 'replacement and retirement', expectedAttempts: ['prime'], expectedPending: [] },
     { change: 'clear and re-enqueue', expectedAttempts: ['prime'], expectedPending: ['prime'] },
@@ -3071,6 +3476,7 @@ describe('CanvasRenderer', () => {
       renderer.pause();
       const state = renderer as unknown as {
         activeMessages: CanvasMessage[];
+        drainQueue(now: number): void;
         drainQueueAsync(now: number): Promise<void>;
         startRenderLoop(): void;
         placeQueuedMessage(
@@ -3138,6 +3544,25 @@ describe('CanvasRenderer', () => {
           ]);
         }
 
+        if (change === 'resume before continuation') {
+          renderer.setUserPaused(true);
+          clock = 159;
+          renderer.setUserPaused(false);
+        }
+        if (change === 'visibility pause') renderer.pause();
+        if (change === 'user pause') renderer.setUserPaused(true);
+        if (change === 'video pause' || change === 'overlapping pauses') {
+          renderer.pauseForVideo();
+          renderer.resume(); // Visibility returns while the video remains paused.
+          if (change === 'overlapping pauses') renderer.setUserPaused(true);
+        }
+        const heldPause =
+          change === 'visibility pause' ||
+          change === 'video pause' ||
+          change === 'user pause' ||
+          change === 'overlapping pauses';
+        if (heldPause) clock = 159;
+
         continueDrain();
         await drain;
         expect(attempts).toEqual(expectedAttempts);
@@ -3146,6 +3571,28 @@ describe('CanvasRenderer', () => {
         expect(state.activeMessages.map(({ message }) => message.text)).toEqual(
           change === 'clear and re-enqueue' ? [] : expectedAttempts
         );
+        if (change === 'resume before continuation') {
+          expect(state.activeMessages.map((entry) => entry.pausedDuration)).toEqual([50, 0]);
+        }
+        if (heldPause) {
+          clock = 209;
+          if (change === 'visibility pause') renderer.resume();
+          if (change === 'video pause' || change === 'overlapping pauses') {
+            renderer.resumeForVideo();
+          }
+          if (change === 'overlapping pauses') {
+            expect(state.activeMessages[0]?.pausedDuration).toBe(0);
+            expect(attempts).toEqual(['prime']);
+          }
+          if (change === 'user pause' || change === 'overlapping pauses') {
+            renderer.setUserPaused(false);
+            state.drainQueue(clock);
+          }
+          await drain;
+          expect(attempts).toEqual(['prime', 'old shared']);
+          expect(renderer.getPendingQueueMessages()).toHaveLength(0);
+          expect(state.activeMessages.map((entry) => entry.pausedDuration)).toEqual([100, 0]);
+        }
         if (change === 'clear and re-enqueue') expect(pending[0]).toBe(prime);
         if (expectedStaggerMs !== undefined) {
           expect(state.activeMessages[1]?.motion).toMatchObject({
@@ -3206,6 +3653,48 @@ describe('CanvasRenderer', () => {
     expect(internals.placeQueuedMessage.mock.calls[3]?.[0].id).toBe('paid-2');
     renderer.destroy();
   });
+
+  it.each(['pending', 'fallback', 'snapshot'])(
+    'keeps confirmed presentation credit across %s replacements',
+    async (stage) => {
+      const renderer = new CanvasRenderer(overlay, makeSettings());
+      const state = renderer as unknown as {
+        fallbackInProgress: boolean;
+        workerManager: RenderWorkerManager;
+        replaceCanvas(): boolean;
+        startRenderLoop(): void;
+      };
+      vi.spyOn(state, 'startRenderLoop').mockImplementation(() => undefined);
+      vi.spyOn(state, 'replaceCanvas').mockReturnValue(true);
+      const snapshot: WorkerRecoveryMessage[] = [];
+      vi.spyOn(state.workerManager, 'snapshotMessages').mockResolvedValue(snapshot);
+      try {
+        if (stage !== 'pending') renderer.fallbackToMainThread('presentation-credit');
+        for (const first of ['reported', 'unknown'] as const) {
+          const original = makeMessage(first, 'original');
+          const prior = { trackDrops: false, presentationAccounting: first };
+          if (stage === 'snapshot') snapshot.push({ message: original, ...prior });
+          else renderer.requeueAdmittedMessage(original, prior);
+          renderer.requeueAdmittedMessage(
+            { ...makeMessage(first, 'edited'), actionType: 'replace' },
+            {
+              trackDrops: false,
+              presentationAccounting: first === 'reported' ? 'unknown' : 'reported',
+            }
+          );
+        }
+        await vi.waitFor(() => expect(state.fallbackInProgress).toBe(false));
+        const entries = renderer.drainPendingQueue();
+        expect(entries).toHaveLength(2);
+        for (const entry of entries) {
+          expect(entry.message.text).toBe('edited');
+          expect(entry.presentationAccounting).toBe('reported');
+        }
+      } finally {
+        renderer.destroy();
+      }
+    }
+  );
 
   it('keeps FIFO ordinary ingress and coalesces same-id replacement during Worker fallback', () => {
     const renderer = new CanvasRenderer(overlay, makeSettings({ queueMaxSize: 2 }));
