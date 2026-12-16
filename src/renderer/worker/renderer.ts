@@ -8,23 +8,19 @@
  * DOM observation, API polling, and translation; the worker runs its own rAF
  * loop for rendering, lane allocation, and message lifecycle.
  *
- * ## Protocol
+ * ## Batch admission
  *
- * Main → Worker:
- *   { type: 'init', canvas: OffscreenCanvas, config: WorkerConfig }
- *   { type: 'resize', width: number, height: number, dpr: number }
- *   { type: 'addMessages', messages: WorkerMessage[] }
- *   { type: 'updateConfig', config: Partial<WorkerConfig> }
- *   { type: 'setPaused', paused: boolean }
- *   { type: 'setUserPaused', paused: boolean }
- *   { type: 'clearPausedDuration' }
- *   { type: 'snapshotMessages', requestId: number }
- *   { type: 'destroy' }
+ * The posted batch sequence and clear epoch identify the ordered input slots.
+ * A batchReceipt reports all outcomes. If processing stops partway through,
+ * batchAdmissionPrefix reports the nonempty evaluated prefix before the error.
+ * Capacity updates cannot establish which messages were accepted. See types.ts
+ * for the protocol and protocol-guards.ts for receipt validation.
  *
- * Worker → Main:
- *   { type: 'stats', activeMessages, pendingQueueDepth, totalRendered,
- *     totalDrops, processedBatchSequence, laneUtilization, activeMessageIds,
- *     pendingMessageIds }
+ * ## Pause handling
+ *
+ * setPaused and setUserPaused control independent pauses. Rendering resumes
+ * after both are released. clearPausedDuration discards elapsed time only
+ * when the interval contains no user pause.
  *
  * ## WorkerConfig
  *
@@ -153,6 +149,7 @@ import { DEFAULT_FONT_FAMILY, DEFAULT_TEXT_COLOR, rendererLayout } from '@util/d
 import { isValidControlMessage } from './protocol-guards';
 import type {
   ActiveMessage,
+  WorkerBatchReceipt,
   WorkerConfig,
   WorkerContentSegment,
   WorkerDropReason,
@@ -600,6 +597,7 @@ export class WorkerRenderer {
     reflow_capacity: 0,
   };
   private processedBatchSequence = 0;
+  private interruptedBatchEpoch: number | undefined;
   private currentEpoch = 0;
   private readonly pendingTranslations = new Map<
     string,
@@ -799,41 +797,69 @@ export class WorkerRenderer {
           }
           case 'addMessages': {
             const epoch = (data.epoch as number | undefined) ?? 0;
-            if (epoch !== this.currentEpoch) break;
+            const sequence = data.batchSequence as number | undefined;
+            if (
+              epoch !== this.currentEpoch ||
+              epoch === this.interruptedBatchEpoch ||
+              (sequence !== undefined && sequence <= this.processedBatchSequence)
+            )
+              break;
             const msgs = data.messages as WorkerMessage[];
             const imageData = data.imageData as
               | Array<{ url: string; bitmap: ImageBitmap; target: string }>
               | undefined;
-            if (imageData) {
-              for (const item of imageData) {
-                const { url, bitmap, target } = item;
-                if (!url || !bitmap) continue;
-                const cache =
-                  target === 'author'
-                    ? this.authorPhotoCache
-                    : target === 'sticker'
-                      ? this.stickerCache
-                      : this.emojiCache;
-                if (cache.set(url, bitmap)) {
-                  // A main-thread transfer proves the URL is healthy. Remove
-                  // any earlier Worker self-fetch failure so a later cache
-                  // eviction can retry immediately instead of waiting for TTL.
-                  this.failedImageFetches.delete(url);
+            const outcomes: WorkerBatchReceipt['outcomes'] = [];
+            let admittedMessages = 0;
+            try {
+              if (imageData) {
+                for (const item of imageData) {
+                  const { url, bitmap, target } = item;
+                  if (!url || !bitmap) continue;
+                  const cache =
+                    target === 'author'
+                      ? this.authorPhotoCache
+                      : target === 'sticker'
+                        ? this.stickerCache
+                        : this.emojiCache;
+                  if (cache.set(url, bitmap)) {
+                    // A main-thread transfer proves the URL is healthy. Remove
+                    // any earlier Worker self-fetch failure so a later cache
+                    // eviction can retry immediately instead of waiting for TTL.
+                    this.failedImageFetches.delete(url);
+                  }
                 }
               }
+              for (const message of msgs) {
+                const accepted = this.enqueueMessage(message);
+                if (sequence === undefined) continue;
+                outcomes.push({ id: message.id, accepted });
+                if (accepted) admittedMessages++;
+              }
+            } catch (error) {
+              if (sequence !== undefined) {
+                // Keep the snapshot watermark below the unknown suffix, even
+                // when more batches from this epoch are already in flight.
+                this.interruptedBatchEpoch = epoch;
+                if (outcomes.length > 0) {
+                  self.postMessage({
+                    type: 'batchAdmissionPrefix',
+                    epoch,
+                    batchSequence: sequence,
+                    outcomes,
+                  });
+                }
+              }
+              throw error;
             }
-            let admittedMessages = 0;
-            for (const m of msgs) {
-              if (this.enqueueMessage(m)) admittedMessages++;
-            }
-            if (typeof data.batchSequence === 'number') {
-              this.processedBatchSequence = Math.max(
-                this.processedBatchSequence,
-                data.batchSequence
-              );
-            }
-            if (typeof data.batchSequence === 'number') {
-              this.postCapacityReceipt(admittedMessages);
+            if (sequence !== undefined) {
+              this.processedBatchSequence = sequence;
+              const capacity = this.getQueueCapacity();
+              self.postMessage({
+                type: 'batchReceipt',
+                ...capacity,
+                outcomes,
+                admittedMessages,
+              });
             }
             break;
           }
@@ -1008,6 +1034,8 @@ export class WorkerRenderer {
             break;
           }
           case 'updateTranslation': {
+            // A skipped replacement may still send a translation for this ID.
+            if (this.currentEpoch === this.interruptedBatchEpoch) break;
             const msgId = data.id as string;
             const translatedText = data.translatedText as string | null;
             const translationGeneration = (data.translationGeneration as number | undefined) ?? 0;
@@ -1315,12 +1343,11 @@ export class WorkerRenderer {
         lowestPriority !== undefined &&
         (replaceOrdinary || (msg.priority > lowestPriority && !soleOrdinary))
       ) {
-        // Replace the lowest-priority entry.  Clean up the evicted
-        // entry from messageById and register the new one so
-        // translation results can be matched.
         const evicted = this.pendingQueue[minIdx];
-        if (evicted) this.recordDrop(evicted, 'queue_replaced');
-        if (evicted) this.messageById.delete(evicted.id);
+        if (evicted) {
+          this.recordDrop(evicted, 'queue_replaced');
+          this.removeMessageLookup(evicted.id);
+        }
         // Append after eviction so equal-priority overflow removes the next
         // oldest pending message instead of repeatedly replacing this newcomer.
         this.pendingQueue.splice(minIdx, 1);
@@ -1336,6 +1363,12 @@ export class WorkerRenderer {
       this.startRenderLoop();
     }
     return true;
+  }
+
+  private removeMessageLookup(id: string): void {
+    // The next payload can reuse this ID before the next translation drain.
+    this.messageById.delete(id);
+    this.pendingTranslations.delete(id);
   }
 
   private recordDrop(message: Pick<WorkerMessage, 'trackDrops'>, reason: WorkerDropReason): void {
@@ -1524,8 +1557,7 @@ export class WorkerRenderer {
   }
 
   /** Publish queue capacity immediately instead of waiting for periodic stats. */
-  private postCapacityReceipt(admittedMessages = 0): void {
-    if (this.processedBatchSequence < 1) return;
+  private getQueueCapacity() {
     let minimumPendingPriority: number | null = null;
     for (const pending of this.pendingQueue) {
       minimumPendingPriority =
@@ -1533,14 +1565,17 @@ export class WorkerRenderer {
           ? pending.priority
           : Math.min(minimumPendingPriority, pending.priority);
     }
-    self.postMessage({
-      type: 'batchReceipt',
+    return {
       epoch: this.currentEpoch,
       batchSequence: this.processedBatchSequence,
       pendingQueueDepth: this.pendingQueue.length,
-      admittedMessages,
       minimumPendingPriority,
-    });
+    };
+  }
+
+  private postCapacityReceipt(): void {
+    if (this.processedBatchSequence < 1) return;
+    self.postMessage({ type: 'capacityUpdate', ...this.getQueueCapacity() });
   }
 
   private handleDestroy(): void {
@@ -2129,7 +2164,7 @@ export class WorkerRenderer {
       const elapsed = now - msg.startTime - msg.pausedDuration;
       // Expired: remove via skip (don't write to writeIdx position)
       if (elapsed >= msg.duration) {
-        this.messageById.delete(msg.id);
+        this.removeMessageLookup(msg.id);
         this.releaseQueuedAssetsForOwner(msg.id);
         releasePaidCardPlan(msg);
         this.activeBidiPlans.delete(msg.id);
@@ -2677,7 +2712,7 @@ export class WorkerRenderer {
           this.capacityDeferred.add(entry);
         } else {
           this.recordDrop(entry, 'oversized');
-          this.messageById.delete(entry.id);
+          this.removeMessageLookup(entry.id);
           committed.add(entry);
         }
         continue;
