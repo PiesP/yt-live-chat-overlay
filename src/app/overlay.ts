@@ -11,6 +11,7 @@
 import type { AccessibleChatMessage, OverlayDimensions, OverlaySettings } from '@app-types';
 import { getActiveLanguage, t } from '@i18n/index';
 import { clearSafeTimeout } from '@piesp/browser-core/async';
+import { shouldHandleGlobalShortcut } from '@piesp/browser-core/design';
 import { throwIfAborted } from '@piesp/browser-core/error';
 import { rendererLayout } from '@util/design-tokens';
 import {
@@ -86,7 +87,6 @@ export class Overlay {
   private isUserPaused = false;
   private readonly userPauseCallbacks = new Set<(paused: boolean) => void>();
   private pauseIndicatorEl: HTMLDivElement | null = null;
-  private keyboardHandler: ((e: KeyboardEvent) => void) | null = null;
 
   /**
    * Find player container
@@ -238,6 +238,7 @@ export class Overlay {
    */
   async create(settings: OverlaySettings, signal?: AbortSignal): Promise<boolean> {
     // Ensure a clean observer state before re-initializing
+    document.removeEventListener('keydown', this.handlePauseShortcut, true);
     this.disconnectResizeObserver();
     this.detachFullscreenHandler();
     this.clearLiveRegionState();
@@ -286,8 +287,8 @@ export class Overlay {
     this.liveRegion.style.cssText = SCREEN_READER_CSS;
     this.container.appendChild(this.liveRegion);
 
-    // Ctrl+Space toggles the overlay while Space remains available to the player.
-    this.attachKeyboardHandler();
+    // The player can act on Space before a bubbling document listener runs.
+    document.addEventListener('keydown', this.handlePauseShortcut, true);
 
     log.info('app.overlay.created');
     return true;
@@ -485,30 +486,14 @@ export class Overlay {
     }
   }
 
-  /**
-   * Attach keyboard handler for Ctrl+Space overlay pause toggle.
-   *
-   * Plain Space is intentionally NOT intercepted — that would block
-   * YouTube's native play/pause shortcut.  Ctrl+Space is the overlay-only
-   * gesture that pauses/resumes chat scrolling without affecting the video.
-   * Some input methods consume it before this handler; the settings button
-   * remains available in that case.
-   */
-  private attachKeyboardHandler(): void {
-    this.keyboardHandler = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if ((e.target as HTMLElement)?.isContentEditable) return;
+  private readonly handlePauseShortcut = (event: KeyboardEvent): void => {
+    if (event.code !== 'Space' || !event.ctrlKey || event.altKey || event.metaKey) return;
+    if (!shouldHandleGlobalShortcut(event)) return;
 
-      // Require Ctrl modifier to avoid intercepting YouTube's Space shortcut
-      if (e.code === 'Space' && e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        this.toggleUserPause();
-      }
-    };
-    document.addEventListener('keydown', this.keyboardHandler);
-  }
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) this.toggleUserPause();
+  };
 
   onDimensionsChanged(callback: OverlayDimensionsChangeCallback): () => void {
     this.dimensionChangeCallbacks.add(callback);
@@ -562,11 +547,7 @@ export class Overlay {
     // Prevent pending announcements from crossing runtime lifecycles.
     this.clearLiveRegionState();
 
-    // Detach keyboard handler
-    if (this.keyboardHandler) {
-      document.removeEventListener('keydown', this.keyboardHandler);
-      this.keyboardHandler = null;
-    }
+    document.removeEventListener('keydown', this.handlePauseShortcut, true);
 
     // Remove pause indicator
     if (this.pauseIndicatorEl) {

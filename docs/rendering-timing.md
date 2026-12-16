@@ -58,6 +58,11 @@ body text, matching its label.
 
 ## Motion and geometry
 
+Ctrl+Space toggles the user pause once per press when the browser delivers
+the shortcut outside text entry and IME composition. Plain Space stays with
+the player. The settings button also works when an input method consumes the
+shortcut.
+
 Visibility, video and user pauses share a logical animation clock. Resume
 applies the paused time once, on release of the final cause. Video pause retains
 a bounded message buffer. Backlog can pause delivery while the renderer drains.

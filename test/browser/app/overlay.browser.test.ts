@@ -120,6 +120,17 @@ async function createOverlayWithPlayer(): Promise<Overlay> {
   return overlay;
 }
 
+function spaceKey(options: KeyboardEventInit = {}): KeyboardEvent {
+  return new KeyboardEvent('keydown', {
+    code: 'Space',
+    key: ' ',
+    bubbles: true,
+    composed: true,
+    cancelable: true,
+    ...options,
+  });
+}
+
 function getLiveRegionMessages(): HTMLParagraphElement[] {
   return Array.from(
     document.querySelectorAll<HTMLParagraphElement>('.yt-live-chat-overlay-live-region p')
@@ -195,6 +206,71 @@ describe('Overlay', () => {
     expect(cb).toHaveBeenCalledTimes(2);
     overlay.destroy();
     expect(overlay.getUserPauseState()).toBe(false);
+  });
+
+  it('keeps Ctrl+Space independent of player shortcuts through destruction', async () => {
+    const overlay = await createOverlayWithPlayer();
+    const player = document.querySelector<HTMLElement>('#movie_player')!;
+    const nativePause = vi.fn();
+    const toggled = vi.fn();
+    overlay.onUserPauseChanged(toggled);
+    player.addEventListener('keydown', nativePause);
+    try {
+      expect(player.dispatchEvent(spaceKey({ ctrlKey: true }))).toBe(false);
+      expect(nativePause).not.toHaveBeenCalled();
+      expect(toggled).toHaveBeenLastCalledWith(true);
+      expect(player.dispatchEvent(spaceKey({ ctrlKey: true, repeat: true }))).toBe(false);
+      expect(toggled).toHaveBeenCalledTimes(1);
+      expect(nativePause).not.toHaveBeenCalled();
+      expect(player.dispatchEvent(spaceKey({ ctrlKey: true }))).toBe(false);
+      expect(toggled).toHaveBeenLastCalledWith(false);
+      expect(player.dispatchEvent(spaceKey())).toBe(true);
+      expect(nativePause).toHaveBeenCalledTimes(1);
+    } finally {
+      overlay.destroy();
+    }
+    expect(player.dispatchEvent(spaceKey({ ctrlKey: true }))).toBe(true);
+    expect(nativePause).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps one Ctrl+Space listener when recreating the overlay', async () => {
+    const overlay = await createOverlayWithPlayer();
+    try {
+      await expect(overlay.create(makeSettings())).resolves.toBe(true);
+      const toggled = vi.fn();
+      overlay.onUserPauseChanged(toggled);
+      document.body.dispatchEvent(spaceKey({ ctrlKey: true }));
+      expect(toggled).toHaveBeenCalledExactlyOnceWith(true);
+    } finally {
+      overlay.destroy();
+    }
+    expect(document.body.dispatchEvent(spaceKey({ ctrlKey: true }))).toBe(true);
+  });
+
+  it('leaves composition and editing shortcuts with the original target', async () => {
+    const overlay = await createOverlayWithPlayer();
+    const player = document.querySelector<HTMLElement>('#movie_player')!;
+    const host = document.createElement('div');
+    const input = document.createElement('input');
+    host.attachShadow({ mode: 'open' }).append(input);
+    const editor = document.createElement('div');
+    editor.contentEditable = 'true';
+    const child = document.createElement('span');
+    editor.append(child);
+    player.append(host, editor);
+    const received = vi.fn();
+    player.addEventListener('keydown', received);
+    try {
+      expect(input.dispatchEvent(spaceKey({ ctrlKey: true }))).toBe(true);
+      expect(child.dispatchEvent(spaceKey({ ctrlKey: true }))).toBe(true);
+      expect(player.dispatchEvent(spaceKey({ ctrlKey: true, isComposing: true }))).toBe(true);
+      expect(player.dispatchEvent(spaceKey({ ctrlKey: true, metaKey: true }))).toBe(true);
+      expect(player.dispatchEvent(spaceKey({ ctrlKey: true, altKey: true }))).toBe(true);
+      expect(received).toHaveBeenCalledTimes(5);
+      expect(overlay.getUserPauseState()).toBe(false);
+    } finally {
+      overlay.destroy();
+    }
   });
 
   it('shows the translated pause label when the user pauses the overlay', async () => {
