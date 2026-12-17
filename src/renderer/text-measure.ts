@@ -116,11 +116,11 @@ export function measureTextTopBounds(
 /**
  * Compute the bounding-box width from a TextMetrics object.
  *
- * Uses the larger of `actualBoundingBoxLeft + actualBoundingBoxRight` and
+ * Uses the larger of `abs(actualBoundingBoxLeft) + abs(actualBoundingBoxRight)` and
  * `width`. The ink bounds include glyph overshoot, while the advance width is
  * the minimum safe distance to the next segment origin.
  *
- * Shared between main-thread (text-measure.ts) and worker (renderer-worker.ts)
+ * Shared between main-thread (text-measure.ts) and worker (worker/renderer.ts)
  * to ensure consistent measurement across both contexts.
  */
 export function measureBoundingBoxWidth(
