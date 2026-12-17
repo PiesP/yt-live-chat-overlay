@@ -197,6 +197,18 @@ describe('estimateMessageDimensions — regular text', () => {
     expect(dims.width).toBe(expectedContentWidth + insets.horizontal * 2);
   });
 
+  it('measures a scrolling replacement as the intact string painted by Canvas', () => {
+    const text = 'A ١٢ أ';
+    const width = vi.fn((value: string) => (value === text ? 80 : 20));
+    const result = estimateTranslatedMessageDimensions(makeMessage(), text, 'replace', {
+      fontSize: 16,
+      showAuthor: false,
+      measurement: { width, height: () => 20 },
+    });
+    expect(width.mock.calls.map(([value]) => value)).toEqual([text]);
+    expect(result.width).toBe(80 + 2 * getRegularCardInsets(16).horizontal);
+  });
+
   it('expands dual translation geometry from the actual translated text', () => {
     const msg = makeMessage({ text: 'Hi', content: [{ type: 'text', content: 'Hi' }] });
     const base = estimateMessageDimensions(msg, 16, false);

@@ -57,9 +57,9 @@ function measureContentWidth(
 ): number {
   const measure = (text: string, direction?: TextDirection): number =>
     measurement.width(text, font, direction);
-  const [first] = message.content;
-  if (!first || (first.type === 'text' && message.content.length === 1)) {
-    const text = first?.content ?? message.text;
+  // A single content segment can still paint as several directional runs.
+  if (message.content.length === 0) {
+    const text = message.text;
     return text ? Math.ceil(measureTextAdvanceWidth(text, measure, letterSpacing)) : 0;
   }
   // Ink bounds and letter spacing are not additive across directional run boundaries.
@@ -459,18 +459,19 @@ export function estimateTranslatedMessageDimensions(
       measurement,
       superChatLayout
     );
-  const base = estimate(message);
-  if (!translatedText || (mode === 'dual' && translatedText === message.text)) {
-    return { ...base, translationHeight: 0 };
+  if (translatedText && mode === 'replace') {
+    // Regular replacements paint the override as one string, without inline pieces.
+    const translatedMessage: ChatMessage = {
+      ...message,
+      text: translatedText,
+      content: message.kind === 'text' ? [] : [{ type: 'text', content: translatedText }],
+    };
+    return { ...estimate(translatedMessage), translationHeight: 0 };
   }
 
-  const translatedMessage: ChatMessage = {
-    ...message,
-    text: translatedText,
-    content: [{ type: 'text', content: translatedText }],
-  };
-  if (mode === 'replace') {
-    return { ...estimate(translatedMessage), translationHeight: 0 };
+  const base = estimate(message);
+  if (!translatedText || translatedText === message.text) {
+    return { ...base, translationHeight: 0 };
   }
 
   if (message.kind !== 'text') {

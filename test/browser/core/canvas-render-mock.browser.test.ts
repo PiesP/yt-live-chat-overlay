@@ -20,6 +20,8 @@ import {
   type TextBitmapCache,
   warmTextBitmapCache,
 } from '@renderer/canvas/shared';
+import { estimateMessageDimensions } from '@renderer/shared';
+import { measureTextWidth } from '@renderer/text-measure';
 import { rendererLayout, spacing } from '@util/design-tokens';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -702,6 +704,53 @@ describe('renderRegularMessage mixed content layout', () => {
     },
   };
   const noAuthorPhotos = new Map<string, CanvasImageSource>();
+
+  it.each(['0px', '1px'])('reserves painted runs in one mixed text segment at %s', (gap) => {
+    const text = 'A ١٢ أ '.repeat(6) + 'A';
+    const message = {
+      kind: 'text' as const,
+      authorType: 'normal' as const,
+      timestamp: 0,
+      text,
+      content: [{ type: 'text' as const, content: text }],
+    };
+    const font = 'bold 32px system-ui';
+    const { width } = estimateMessageDimensions(
+      message,
+      32,
+      false,
+      'bold',
+      'system-ui',
+      undefined,
+      false,
+      gap
+    );
+    const canvas = createCanvas(width * 2, 100);
+    const ctx = canvas.getContext('2d')!;
+    renderRegularMessage(
+      ctx,
+      message,
+      0,
+      0,
+      { ...config, messageWidth: width },
+      textBitmapCache,
+      new Map(),
+      () => false,
+      noAuthorPhotos,
+      () => false,
+      () => font,
+      (value, direction) => measureTextWidth(value, font, direction),
+      undefined,
+      gap
+    );
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let right = -1;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i]) right = Math.max(right, Math.floor(i / 4) % canvas.width);
+    }
+    expect(right).toBeGreaterThan(width / 2);
+    expect(right).toBeLessThan(width);
+  });
 
   it('matches uncached pixels with live font, emoji readiness and same-ID edits', () => {
     const activePlans = new ActiveBidiRunPlanCache();
