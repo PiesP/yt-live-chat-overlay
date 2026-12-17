@@ -9,19 +9,20 @@ export class BacklogHysteresis {
   onChange: ((paused: boolean) => void) | null = null;
   private lastToggleTime = 0;
 
+  shouldToggle(queueLength: number, settings: Readonly<OverlaySettings>): boolean {
+    const ratio = settings.queueMaxSize > 0 ? queueLength / settings.queueMaxSize : 0;
+    return this.paused
+      ? ratio < settings.backlogResumeThreshold
+      : ratio > settings.backlogPauseThreshold;
+  }
+
   update(queueLength: number, settings: Readonly<OverlaySettings>): void {
     const now = Date.now();
     if (now - this.lastToggleTime < settings.backlogToggleCooldownMs) return;
-    const ratio = settings.queueMaxSize > 0 ? queueLength / settings.queueMaxSize : 0;
-    if (ratio > settings.backlogPauseThreshold && !this.paused) {
-      this.paused = true;
-      this.lastToggleTime = now;
-      this.onChange?.(true);
-    } else if (ratio < settings.backlogResumeThreshold && this.paused) {
-      this.paused = false;
-      this.lastToggleTime = now;
-      this.onChange?.(false);
-    }
+    if (!this.shouldToggle(queueLength, settings)) return;
+    this.paused = !this.paused;
+    this.lastToggleTime = now;
+    this.onChange?.(this.paused);
   }
 
   resetVisualState(): void {

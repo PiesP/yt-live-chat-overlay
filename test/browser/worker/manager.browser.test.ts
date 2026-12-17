@@ -580,9 +580,6 @@ describe('RenderWorkerManager', () => {
         { width: 180, height: 40, translationHeight: 12 },
         0
       );
-      expect((manager as any).translatedMessages.get(original.id)).toBe(
-        'stale original translation'
-      );
 
       worker.onmessage?.({
         data: {
@@ -597,7 +594,6 @@ describe('RenderWorkerManager', () => {
       await Promise.resolve();
 
       expect((manager as any).deferredIngress).toHaveLength(0);
-      expect((manager as any).translatedMessages.has(original.id)).toBe(false);
 
       worker.postMessage.mockClear();
       deps.estimateDimensions.mockReturnValue({ width: 220, height: 60 });

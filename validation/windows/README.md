@@ -931,7 +931,10 @@ errors fail acceptance. The existing native Trusted Types Worker-block report
 is recorded separately only when paired one-to-one with page BiDi evidence
 and the validated Main-renderer fallback. The source link must resolve
 to the packaged Worker constructor; background errors and unmatched policy rows
-still fail. [The Worker constructor contract](https://developer.mozilla.org/en-US/docs/Web/API/Worker/Worker)
+still fail. The Browser Console accumulates rows across watches. After a missed
+watch capture or a matching page event without a console row, later rows cannot
+be attributed to a specific watch. Preserve existing exact matches and reject
+new ambiguous rows. [The Worker constructor contract](https://developer.mozilla.org/en-US/docs/Web/API/Worker/Worker)
 documents the enforced Trusted Types rejection.
 `firefox-console-observation.json` retains the observation window and control/candidate distinction;
 `firefox-page-console.json` retains bounded, redacted page events with their
@@ -1015,6 +1018,22 @@ The receipt has a 192 KiB cap. The strict owned IPv4 Listen gate still applies;
 the record does not establish the cause of a TCP-table mismatch.
 
 ### Focused natural Chrome qualification (#407)
+
+The natural Chrome launcher attaches to its owned default context with
+`connectOverCDP({ noDefaults: true })`. [Playwright 1.66.0](https://github.com/microsoft/playwright/pull/44101)
+enables focus emulation even on that connection, so the background tab can
+remain visible. The version-bound development patch in
+[`patches/`](../../patches/playwright-core@1.66.0.patch) restores native
+visibility on this connection type. Other tools using the same patched
+package and option also inherit this behavior. Ordinary connections and
+new browser contexts retain their defaults.
+
+When updating the driver, compare the unpatched version first. Check the
+actual bundled driver, both tabs' trusted visibility changes in the same
+window and the original document after closing the other tab. Remove the
+patch when supported native behavior is available. A driver comparison
+does not establish launcher ownership or qualify the native tab and PiP
+fixture. Keep the two admission steps below separate.
 
 For a clean, committed prepared checkout, create the ignored source-owned input
 `validation/windows/inputs/natural-chrome-qualification.json` containing

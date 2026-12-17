@@ -16,6 +16,8 @@
  *   { type: 'addMessages', messages: WorkerMessage[] }
  *   { type: 'updateConfig', config: Partial<WorkerConfig> }
  *   { type: 'setPaused', paused: boolean }
+ *   { type: 'setUserPaused', paused: boolean }
+ *   { type: 'clearPausedDuration' }
  *   { type: 'snapshotMessages', requestId: number }
  *   { type: 'destroy' }
  *
@@ -130,6 +132,8 @@ import {
 } from '@renderer/layout/row-geometry';
 import { accessiblePresentationText, isPresentableFrame } from '@renderer/presentation';
 import { resolveRequiredRenderAssets } from '@renderer/render-assets';
+import { measurePause, messagePauseAdjustment } from '@renderer/render-pause-state';
+import { mergePresentationAccounting } from '@renderer/renderer-contracts';
 import {
   computeAgeFadeRate,
   computeInvFadeDuration,
@@ -980,6 +984,9 @@ export class WorkerRenderer {
               if (geometryChanged || motionPolicyChanged) this.startRenderLoop();
             }
             break;
+          case 'clearPausedDuration':
+            if (!this.pauseIncludesUserPause) this.pauseStartTime = null;
+            break;
           case 'setPaused': {
             const shouldPause = data.paused as boolean;
             if (shouldPause && !this.isPaused) {
@@ -1317,10 +1324,6 @@ export class WorkerRenderer {
         // Append after eviction so equal-priority overflow removes the next
         // oldest pending message instead of repeatedly replacing this newcomer.
         this.pendingQueue.splice(minIdx, 1);
-        this.pendingQueue.push(msg);
-        this.messageById.set(msg.id, msg);
-        this.pendingQueueSortNeeded = true;
-        return true;
       } else {
         this.recordDrop(msg, 'queue_priority');
         return false;
@@ -1351,10 +1354,10 @@ export class WorkerRenderer {
     if (!('laneArrayIndices' in existing)) {
       const pendingIndex = this.pendingQueue.indexOf(existing);
       if (pendingIndex < 0) return false;
-      const accounting =
-        existing.presentationAccounting === 'reported'
-          ? 'reported'
-          : (msg.presentationAccounting ?? existing.presentationAccounting);
+      const accounting = mergePresentationAccounting(
+        existing.presentationAccounting,
+        msg.presentationAccounting
+      );
       const replacement = accounting ? { ...msg, presentationAccounting: accounting } : msg;
       this.pendingQueue[pendingIndex] = replacement;
       this.messageById.set(msg.id, replacement);
@@ -1452,8 +1455,8 @@ export class WorkerRenderer {
         if (this.idleSince === null) {
           this.idleSince = now;
         } else if (now - this.idleSince >= IDLE_GRACE_PERIOD_MS) {
-          // Publish the final empty state even when the regular stats cadence
-          // has not elapsed, otherwise main-thread health state can stay stale.
+          // Report idle immediately so Main sees both zero active messages
+          // and any pending messages that still need capacity.
           this.postStats(true);
           this.idleSince = null;
           return;
@@ -1474,26 +1477,16 @@ export class WorkerRenderer {
   /** Apply a completed freeze interval once after the final pause cause clears. */
   private finishPauseAccounting(): void {
     if (this.isPaused || this.isUserPaused || this.pauseStartTime === null) return;
-    const now = performance.now();
-    const rawPausedMs = Math.max(0, now - this.pauseStartTime);
+    const interval = measurePause(
+      this.pauseStartTime,
+      this.config?.maxMessageAgeMs ?? DEFAULT_SETTINGS.maxMessageAgeMs,
+      this.pauseIncludesUserPause
+    );
     for (const msg of this.activeMessages) {
-      if (this.pauseIncludesUserPause) {
-        msg.pausedDuration += rawPausedMs;
-        continue;
-      }
-      const elapsedBeforePause = now - rawPausedMs - msg.startTime;
-      const remainingDisplay = msg.duration - elapsedBeforePause;
-      const capped = Math.max(0, Math.min(rawPausedMs, Math.max(0, remainingDisplay) + 1000));
-      msg.pausedDuration += capped;
+      msg.pausedDuration += messagePauseAdjustment(msg, interval);
     }
-    const pausedMs = this.pauseIncludesUserPause
-      ? rawPausedMs
-      : Math.min(
-          rawPausedMs,
-          (this.config?.maxMessageAgeMs ?? DEFAULT_SETTINGS.maxMessageAgeMs) * 2
-        );
-    WorkerRenderer.shiftLaneTimers(this.laneState, pausedMs);
-    this.entryPacing.shift(pausedMs);
+    WorkerRenderer.shiftLaneTimers(this.laneState, interval.durationMs);
+    this.entryPacing.shift(interval.durationMs);
     this.pauseStartTime = null;
     this.pauseIncludesUserPause = false;
   }
@@ -1612,7 +1605,7 @@ export class WorkerRenderer {
     resetBidiLayoutCaches();
     // Rebuild lane allocator from existing dimensions (numLanes/laneHeight
     // are preserved from the last initLanes/resize call).
-    const now = performance.now();
+    const now = this.pauseStartTime ?? performance.now();
     this.laneHeap = buildLaneHeap(this.numLanes, now, this.laneIndexToHeapIndex);
     this.speedTierLanes.clear();
     this.collidedLanes.clear();

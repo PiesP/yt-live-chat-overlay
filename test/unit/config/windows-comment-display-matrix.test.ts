@@ -842,16 +842,26 @@ describe('Windows comment display matrix contract', () => {
     expect(overflowSeedAdmissionFinding('candidate', 'worker', 80)).toBeNull();
   });
 
-  it('inserts only at the packaged entry and rejects Manager shape drift', () => {
+  it.each([
+    'sendToWorker(message, msgId, trackDrops = true)',
+    'sendToWorker(message, msgId, trackDrops = true, previousPresentation)',
+  ])('instruments the reviewed Manager signature %s only at the packaged entry', (signature) => {
     const source =
       'var RenderWorkerManager = class RenderWorkerManager {' +
-      'sendToWorker(message, msgId, trackDrops = true) {}' +
+      signature +
+      ' {}' +
       'applyBatchReceipt(receipt) {} };\n\tmain();\n';
     const instrumented = instrumentWorkerManagerPageScript(source, 'candidate');
     expect(instrumented).not.toBeNull();
     expect(instrumented?.startsWith(source.split('\n\tmain();\n')[0]!)).toBe(true);
     expect(instrumented?.endsWith('\n\tmain();\n')).toBe(true);
     expect(() => new Script(instrumented!)).not.toThrow();
+    expect(
+      instrumentWorkerManagerPageScript(
+        source.replace('trackDrops = true', 'trackDrops = true, unknown'),
+        'candidate'
+      )
+    ).toBeNull();
     expect(
       instrumentWorkerManagerPageScript(source.replace('applyBatchReceipt', 'renamed'), 'candidate')
     ).toBeNull();
