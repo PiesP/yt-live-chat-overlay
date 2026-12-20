@@ -401,18 +401,24 @@ export class ActiveBidiRunPlanCache {
 
 function requiresBidiResolution<T>(lines: readonly LogicalInlineLine<T>[]): boolean {
   for (const { pieces } of lines) {
-    if (piecesRequireBidiResolution(pieces)) return true;
+    if (piecesRequireBidiResolution(pieces, lines.length > 1)) return true;
   }
   return false;
 }
 
-function piecesRequireBidiResolution<T>(pieces: readonly LogicalInlinePiece<T>[]): boolean {
+function piecesRequireBidiResolution<T>(
+  pieces: readonly LogicalInlinePiece<T>[],
+  multiline = false
+): boolean {
+  // Canvas orders one intact numeric run. When drawing pieces separately,
+  // neutrals between Arabic numbers can reverse the groups around an image.
+  const split = multiline || pieces.length > 1;
   for (const piece of pieces) {
     if (piece.type === 'object') continue;
     for (const codePoint of piece.text) {
       if (RESOLVER_ONLY_BIDI_CONTROLS.has(codePoint)) return true;
       const bidiClass = bidi.getBidiCharTypeName(toResolverCharacter(codePoint));
-      if (bidiClass === 'R' || bidiClass === 'AL') return true;
+      if (bidiClass === 'R' || bidiClass === 'AL' || (split && bidiClass === 'AN')) return true;
     }
   }
   return false;

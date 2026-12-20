@@ -44,6 +44,45 @@ function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
 // ═══════════════════════════════════════════════════════════════════════════
 
 describe('estimateMessageDimensions — regular text', () => {
+  it.each([0, 1])('reserves the actual scrolling runs around images at %ipx spacing', (gap) => {
+    const image = { type: 'emoji' as const, emoji: { url: 'image', alt: ':marker:' } };
+    const group = [
+      { type: 'text' as const, content: 'A ١٢' },
+      image,
+      { type: 'text' as const, content: '٣ Z' },
+      image,
+    ];
+    const message = makeMessage({ content: [...group, ...group] });
+    // An isolated leading space can change the measured ink bounds of the suffix.
+    const widths = new Map([
+      ['A ١٢', 76],
+      ['٣ Z', 54],
+      ['A ', 36],
+      ['٣', 20],
+      ['١٢', 44],
+      [' Z', 46],
+    ]);
+    const measured = estimateMessageDimensions(
+      message,
+      32,
+      false,
+      'bold',
+      'DejaVu Sans',
+      undefined,
+      false,
+      gap + 'px',
+      0,
+      undefined,
+      undefined,
+      '#00000000',
+      'scroll',
+      { width: (text) => widths.get(text) ?? 0, height: () => 40 }
+    );
+    const imageAdvance = Math.round(32 * rendererLayout.emojiSize) + spacing.xs;
+    const groupWidth = 36 + 20 + 44 + 46 + 3 * gap + 2 * imageAdvance;
+    expect(measured.width).toBe(2 * groupWidth + 2 * getRegularCardInsets(32).horizontal);
+  });
+
   it('returns { width, height } for a plain text message', () => {
     const msg = makeMessage({
       text: 'test message',
@@ -156,6 +195,18 @@ describe('estimateMessageDimensions — regular text', () => {
     const insets = getRegularCardInsets(16);
 
     expect(dims.width).toBe(expectedContentWidth + insets.horizontal * 2);
+  });
+
+  it('measures a scrolling replacement as the intact string painted by Canvas', () => {
+    const text = 'A ١٢ أ';
+    const width = vi.fn((value: string) => (value === text ? 80 : 20));
+    const result = estimateTranslatedMessageDimensions(makeMessage(), text, 'replace', {
+      fontSize: 16,
+      showAuthor: false,
+      measurement: { width, height: () => 20 },
+    });
+    expect(width.mock.calls.map(([value]) => value)).toEqual([text]);
+    expect(result.width).toBe(80 + 2 * getRegularCardInsets(16).horizontal);
   });
 
   it('expands dual translation geometry from the actual translated text', () => {

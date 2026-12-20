@@ -56,6 +56,104 @@ describe('Canvas bidi inline layout', () => {
     ]);
   });
 
+  it('keeps Arabic-Indic digits LTR while reordering the groups around an image', () => {
+    const cache = new ActiveBidiRunPlanCache();
+    const pieces: LogicalInlinePiece<string>[] = [
+      { type: 'text', text: 'A ١٢' },
+      { type: 'object', value: 'loading', width: 24 },
+      { type: 'text', text: '٣ Z' },
+    ];
+    const expected = [
+      { type: 'text', text: 'A ', direction: 'ltr', width: 20 },
+      { type: 'text', text: '٣', direction: 'ltr', width: 10 },
+      pieces[1],
+      { type: 'text', text: '١٢', direction: 'ltr', width: 20 },
+      { type: 'text', text: ' Z', direction: 'ltr', width: 20 },
+    ];
+    expect(resolveTextDirection('١٢')).toBe('ltr');
+    expect(resolveVisualInlinePieces(pieces, measureText)).toEqual(expected);
+    expect(cache.resolve('id', pieces, measureText)).toEqual(expected);
+    expect(cache.getUsage().entries).toBe(1);
+
+    pieces[1] = { type: 'object', value: 'ready', width: 41 };
+    const refreshed = cache.resolve('id', pieces, (text) => 2 * measureText(text));
+    expect(refreshed[2]).toEqual(pieces[1]);
+    expect(refreshed.map((piece) => piece.width)).toEqual([40, 20, 41, 40, 40]);
+
+    pieces[0] = { type: 'text', text: 'A 12' };
+    pieces[2] = { type: 'text', text: '3 Z' };
+    expect(cache.resolve('id', pieces, measureText)).toEqual([
+      { type: 'text', text: 'A 12', direction: 'ltr', width: 40 },
+      pieces[1],
+      { type: 'text', text: '3 Z', direction: 'ltr', width: 30 },
+    ]);
+    expect(cache.getUsage().entries).toBe(0);
+  });
+
+  it('reorders numeric groups across distinct objects', () => {
+    const result = resolveVisualInlinePieces(
+      [
+        { type: 'text', text: '١٢' },
+        { type: 'object', value: 'first', width: 24 },
+        { type: 'text', text: '٣' },
+        { type: 'object', value: 'second', width: 32 },
+        { type: 'text', text: '٤' },
+      ],
+      measureText
+    );
+    expect(result.map((piece) => (piece.type === 'text' ? piece.text : piece.value))).toEqual([
+      '٤',
+      'second',
+      '٣',
+      'first',
+      '١٢',
+    ]);
+  });
+
+  it.each([
+    ['٣ Z', 'A \u2026\u0661\u0662'],
+    ['X Z', 'A \u0661\u0662\u2026'],
+  ])('uses the hidden suffix %s to resolve a visible trailing neutral', (suffix, expected) => {
+    const [visible] = resolveVisualInlineLines(
+      [
+        { pieces: [{ type: 'text', text: 'A ١٢…' }] },
+        { separatorBefore: ' ', pieces: [{ type: 'text', text: suffix }] },
+      ],
+      measureText,
+      1
+    );
+    expect(visible?.map((piece) => (piece.type === 'text' ? piece.text : '')).join('')).toBe(
+      expected
+    );
+  });
+
+  it('orders separately drawn spaces without measuring hidden lines', () => {
+    const lines = ['A', 'B', '١٢ ٣', 'hidden'].map((line) => ({
+      separatorBefore: ' ',
+      pieces: line.split(/( )/).map((text) => ({ type: 'text' as const, text })),
+    }));
+    const measure = vi.fn(measureText);
+    expect(resolveVisualInlineLines(lines, measure, 0)).toEqual([]);
+    expect(resolveVisualInlineLines(lines, measure, 3)[2]).toEqual([
+      { type: 'text', text: '٣', direction: 'ltr', width: 10 },
+      { type: 'text', text: ' ', direction: 'rtl', width: 10 },
+      { type: 'text', text: '١٢', direction: 'ltr', width: 20 },
+    ]);
+    expect(measure.mock.calls.flat()).not.toContain('hidden');
+  });
+
+  it.each(['A ١٢ ٣ Z', 'A ۱۲ ۳ Z', 'A 12 3 Z'])(
+    'leaves an intact numeric text run to Canvas (%s)',
+    (text) => {
+      const cache = new ActiveBidiRunPlanCache();
+      const input = [{ type: 'text', text }] as const;
+      const expected = [{ type: 'text', text, direction: 'ltr', width: measureText(text) }];
+      expect(resolveVisualInlinePieces(input, measureText)).toEqual(expected);
+      expect(cache.resolve('single', input, measureText)).toEqual(expected);
+      expect(cache.getUsage().entries).toBe(0);
+    }
+  );
+
   it('measures adjacent RTL pieces separately in logical grapheme order', () => {
     const first = 'א\u05B7ב';
     const second = 'ג\u05B0ד';

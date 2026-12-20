@@ -20,6 +20,8 @@ import {
   type TextBitmapCache,
   warmTextBitmapCache,
 } from '@renderer/canvas/shared';
+import { estimateMessageDimensions } from '@renderer/shared';
+import { measureTextWidth } from '@renderer/text-measure';
 import { rendererLayout, spacing } from '@util/design-tokens';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -703,6 +705,53 @@ describe('renderRegularMessage mixed content layout', () => {
   };
   const noAuthorPhotos = new Map<string, CanvasImageSource>();
 
+  it.each(['0px', '1px'])('reserves painted runs in one mixed text segment at %s', (gap) => {
+    const text = 'A ١٢ أ '.repeat(6) + 'A';
+    const message = {
+      kind: 'text' as const,
+      authorType: 'normal' as const,
+      timestamp: 0,
+      text,
+      content: [{ type: 'text' as const, content: text }],
+    };
+    const font = 'bold 32px system-ui';
+    const { width } = estimateMessageDimensions(
+      message,
+      32,
+      false,
+      'bold',
+      'system-ui',
+      undefined,
+      false,
+      gap
+    );
+    const canvas = createCanvas(width * 2, 100);
+    const ctx = canvas.getContext('2d')!;
+    renderRegularMessage(
+      ctx,
+      message,
+      0,
+      0,
+      { ...config, messageWidth: width },
+      textBitmapCache,
+      new Map(),
+      () => false,
+      noAuthorPhotos,
+      () => false,
+      () => font,
+      (value, direction) => measureTextWidth(value, font, direction),
+      undefined,
+      gap
+    );
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let right = -1;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i]) right = Math.max(right, Math.floor(i / 4) % canvas.width);
+    }
+    expect(right).toBeGreaterThan(width / 2);
+    expect(right).toBeLessThan(width);
+  });
+
   it('matches uncached pixels with live font, emoji readiness and same-ID edits', () => {
     const activePlans = new ActiveBidiRunPlanCache();
     const image = createCanvas(24, 24);
@@ -997,6 +1046,87 @@ describe('renderRegularMessage mixed content layout', () => {
     expect(drawImage.mock.invocationCallOrder[0]).toBeLessThan(
       fillText.mock.invocationCallOrder[1]!
     );
+  });
+
+  it('measures a scrolling emoji fallback only when it paints across image readiness changes', () => {
+    const activePlans = new ActiveBidiRunPlanCache();
+    const image = {} as CanvasImageSource;
+    const emojiUrl = 'emoji://changing';
+    const fallbackText = 'ابتسامة';
+    const leadingRun = ' بكم';
+    const trailingRun = 'مرحبا ';
+    const message: RegularMessageLike = {
+      id: 'emoji-readiness',
+      text: `${trailingRun}${fallbackText}${leadingRun}`,
+      content: [
+        { type: 'text', content: trailingRun },
+        { type: 'emoji', emojiUrl, emojiFallbackText: fallbackText },
+        { type: 'text', content: leadingRun },
+      ],
+    };
+
+    function draw(cachedImage?: CanvasImageSource) {
+      const { ctx } = createMockContext();
+      const measureText = vi.fn((text: string) => text.length * 10);
+      const getImage = vi.fn(() => cachedImage);
+      renderRegularMessage(
+        ctx,
+        message,
+        startX,
+        20,
+        config,
+        textBitmapCache,
+        { get: getImage },
+        (candidate) => candidate === image,
+        noAuthorPhotos,
+        () => false,
+        () => 'bold 32px system-ui',
+        measureText,
+        undefined,
+        '1px',
+        activePlans
+      );
+      expect(getImage.mock.calls).toEqual([[emojiUrl]]);
+      return {
+        fallbackMeasurements: measureText.mock.calls.filter(([text]) => text === fallbackText),
+        textPositions: (ctx.fillText as ReturnType<typeof vi.fn>).mock.calls.map(([text, x]) => [
+          text,
+          x,
+        ]),
+        imagePositions: (ctx.drawImage as ReturnType<typeof vi.fn>).mock.calls.map(
+          ([source, x]) => [source, x]
+        ),
+      };
+    }
+
+    const emojiX = contentX + leadingRun.length * 11 - 1;
+    const fallbackWidth = fallbackText.length * 11 - 1;
+    const emojiSize = Math.round(config.fontSize * rendererLayout.emojiSize);
+    const missingFrame = {
+      fallbackMeasurements: [[fallbackText, 'rtl']],
+      textPositions: [
+        [leadingRun, contentX],
+        [fallbackText, emojiX],
+        [trailingRun, emojiX + fallbackWidth + spacing.xs],
+      ],
+      imagePositions: [],
+    };
+    expect(draw()).toEqual(missingFrame);
+    const retained = activePlans.getUsage();
+    expect(retained.entries).toBe(1);
+
+    expect(draw(image)).toEqual({
+      fallbackMeasurements: [],
+      textPositions: [
+        [leadingRun, contentX],
+        [trailingRun, emojiX + emojiSize + spacing.xs],
+      ],
+      imagePositions: [[image, emojiX]],
+    });
+    // A cached image can lose readiness without being evicted.
+    expect(draw({} as CanvasImageSource)).toEqual(missingFrame);
+    expect(draw()).toEqual(missingFrame);
+    expect(activePlans.getUsage()).toEqual(retained);
   });
 
   it('keeps a missing custom emoji fallback atomic in resolved RTL order', () => {

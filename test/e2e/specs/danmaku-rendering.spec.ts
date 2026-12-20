@@ -528,19 +528,31 @@ test.describe('Danmaku Rendering', () => {
           const context = reference.getContext('2d');
           if (!context) return null;
           context.font = text.font;
+          context.textAlign = 'left';
           const measureLayoutWidth = (value: string): number => {
             const metrics = context.measureText(value);
-            const inkWidth =
-              Math.abs(metrics.actualBoundingBoxLeft) + Math.abs(metrics.actualBoundingBoxRight);
-            return Math.ceil(Math.max(metrics.width, inkWidth));
+            // Canvas reports signed distances from the origin. Leading whitespace
+            // is already included in the advance and the right edge.
+            const leftEdge = -metrics.actualBoundingBoxLeft;
+            const rightEdge = metrics.actualBoundingBoxRight;
+            return Math.ceil(Math.max(metrics.width, rightEdge, rightEdge - leftEdge));
           };
+          const textWidth = measureLayoutWidth(text.text);
+          const fallbackWidth = measureLayoutWidth(fallback.text);
+          context.letterSpacing = text.letterSpacing;
+          const lastInk = (run: typeof text) =>
+            run.x + context.measureText(run.text).actualBoundingBoxRight;
+          const firstInk = (run: typeof text) =>
+            run.x - context.measureText(run.text).actualBoundingBoxLeft;
 
           return {
+            textGap: firstInk(fallback) - lastInk(text),
+            fallbackGap: firstInk(next) - lastInk(fallback),
             textAdvance: fallback.x - text.x,
-            minimumTextAdvance: measureLayoutWidth(text.text) + 12,
+            expectedTextAdvance: textWidth + 12,
             fallbackAdvance: next.x - fallback.x,
             minimumFallbackAdvance:
-              measureLayoutWidth(fallback.text) +
+              fallbackWidth +
               Math.max(0, Array.from(fallback.text).length - 1) *
                 (Number.parseFloat(fallback.letterSpacing) || 0) +
               4,
@@ -554,7 +566,9 @@ test.describe('Danmaku Rendering', () => {
     const layout = await readLayout();
     expect(layout).not.toBeNull();
     expect(layout!.letterSpacing).toBe('1px');
-    expect(layout!.textAdvance).toBeGreaterThanOrEqual(layout!.minimumTextAdvance);
+    expect(layout!.textAdvance).toBe(layout!.expectedTextAdvance);
+    expect(layout!.textGap).toBeGreaterThanOrEqual(0);
+    expect(layout!.fallbackGap).toBeGreaterThanOrEqual(0);
     expect(layout!.fallbackAdvance).toBeGreaterThanOrEqual(layout!.minimumFallbackAdvance);
   });
 
