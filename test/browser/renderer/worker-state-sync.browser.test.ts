@@ -2854,6 +2854,50 @@ describe('Worker renderer state synchronization', () => {
     worker.acknowledgeDestroy();
   });
 
+  it.each(['partial', 'missing'] as const)(
+    'recovers unknown slots when the snapshot times out with a %s admission reply',
+    async (reply) => {
+      const { manager, worker, onMessageReleased } = initializedManager();
+      const accepted = { ...regularAuthorMessage, id: 'accepted' };
+      const refused = { ...regularAuthorMessage, id: 'refused' };
+      const unknown = { ...regularAuthorMessage, id: 'unknown' };
+      const batch = [accepted, refused, unknown];
+      const prefix = {
+        type: 'batchAdmissionPrefix',
+        epoch: 0,
+        batchSequence: 1,
+        outcomes: [
+          { id: accepted.id, accepted: true },
+          { id: refused.id, accepted: false },
+        ],
+      };
+      try {
+        for (const message of batch) expect(manager.sendToWorker(message)).toBe(true);
+        await flushMicrotasks();
+        manager.setActive(false);
+        const snapshot = manager.snapshotMessages(0);
+        if (reply === 'partial') worker.emitMessage(prefix);
+        expect(onMessageReleased.mock.calls).toEqual(
+          reply === 'partial' ? [[refused, refused.id]] : []
+        );
+
+        const expected = reply === 'partial' ? [accepted, unknown] : batch;
+        expect((await snapshot).map(({ message }) => message)).toEqual(expected);
+        // A late or duplicate reply must not release an owner already handed to Main.
+        worker.emitMessage(prefix);
+        await expect(manager.snapshotMessages(0)).resolves.toEqual([]);
+        for (const message of batch) {
+          expect(onMessageReleased.mock.calls.filter(([owner]) => owner === message)).toEqual([
+            [message, message.id],
+          ]);
+        }
+      } finally {
+        manager.destroy();
+        worker.acknowledgeDestroy();
+      }
+    }
+  );
+
   it('keeps a receipted batch recoverable until stats or snapshot observes it', async () => {
     const { manager, worker } = initializedManager();
     const message: ChatMessage = {
