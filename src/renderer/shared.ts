@@ -12,7 +12,7 @@ import type { ChatMessage, DanmakuMode, FontWeight, TranslationMode } from '@app
 import type { TextDirection } from '@renderer/canvas/bidi-layout';
 import {
   buildWrappedLines,
-  measureEmojiAdvanceWidth,
+  resolveScrollingContent,
   measureTextAdvanceWidth,
   prepareWrappedContent,
   toSharedContentSegments,
@@ -55,23 +55,21 @@ function measureContentWidth(
   letterSpacing: string,
   measurement: DimensionMeasurement
 ): number {
-  let width = 0;
-  const emojiSize = Math.round(fontSize * rendererLayout.emojiSize);
-  const measureText = (text: string): number => measurement.width(text, font);
-
-  if (message.content.length > 0) {
-    for (const seg of message.content) {
-      if (seg.type === 'text') {
-        width += measureTextAdvanceWidth(seg.content, measureText, letterSpacing);
-      } else {
-        width += measureEmojiAdvanceWidth(seg, emojiSize, measureText, letterSpacing);
-      }
-    }
-  } else if (message.text) {
-    width += measureTextAdvanceWidth(message.text, measureText, letterSpacing);
+  const measure = (text: string, direction?: TextDirection): number =>
+    measurement.width(text, font, direction);
+  // A single content segment can still paint as several directional runs.
+  if (message.content.length === 0) {
+    const text = message.text;
+    return text ? Math.ceil(measureTextAdvanceWidth(text, measure, letterSpacing)) : 0;
   }
-
-  return Math.ceil(width);
+  // Ink bounds and letter spacing are not additive across directional run boundaries.
+  const pieces = resolveScrollingContent(
+    message.content,
+    Math.round(fontSize * rendererLayout.emojiSize),
+    measure,
+    letterSpacing
+  );
+  return Math.ceil(pieces.reduce((width, piece) => width + piece.width, 0));
 }
 
 // ── Dimension estimation ────────────────────────────────────────────────────
@@ -461,18 +459,19 @@ export function estimateTranslatedMessageDimensions(
       measurement,
       superChatLayout
     );
-  const base = estimate(message);
-  if (!translatedText || (mode === 'dual' && translatedText === message.text)) {
-    return { ...base, translationHeight: 0 };
+  if (translatedText && mode === 'replace') {
+    // Regular replacements paint the override as one string, without inline pieces.
+    const translatedMessage: ChatMessage = {
+      ...message,
+      text: translatedText,
+      content: message.kind === 'text' ? [] : [{ type: 'text', content: translatedText }],
+    };
+    return { ...estimate(translatedMessage), translationHeight: 0 };
   }
 
-  const translatedMessage: ChatMessage = {
-    ...message,
-    text: translatedText,
-    content: [{ type: 'text', content: translatedText }],
-  };
-  if (mode === 'replace') {
-    return { ...estimate(translatedMessage), translationHeight: 0 };
+  const base = estimate(message);
+  if (!translatedText || translatedText === message.text) {
+    return { ...base, translationHeight: 0 };
   }
 
   if (message.kind !== 'text') {

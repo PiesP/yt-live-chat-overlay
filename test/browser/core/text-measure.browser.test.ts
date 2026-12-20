@@ -75,6 +75,29 @@ describe('measureBoundingBoxWidth', () => {
     expect(measureBoundingBoxWidth(m)).toBe(60);
   });
 
+  it('does not count the leading gap of a left-aligned run twice', () => {
+    expect(
+      measureBoundingBoxWidth({ actualBoundingBoxLeft: -12, actualBoundingBoxRight: 49, width: 50 })
+    ).toBe(50);
+    expect(
+      measureBoundingBoxWidth({ actualBoundingBoxLeft: -12, actualBoundingBoxRight: 52, width: 50 })
+    ).toBe(52);
+  });
+
+  it.each(['ltr', 'rtl'] as const)('keeps the origin of a spaced %s run', (direction) => {
+    const context = document.createElement('canvas').getContext('2d')!;
+    const font = 'bold 32px system-ui';
+    context.font = font;
+    context.textAlign = 'left';
+    context.direction = direction;
+    const text = '  Z00';
+    const metrics = context.measureText(text);
+    expect(metrics.actualBoundingBoxLeft).toBeLessThan(0);
+    expect(measureTextWidth(text, font, direction)).toBe(
+      Math.ceil(Math.max(metrics.width, metrics.actualBoundingBoxRight))
+    );
+  });
+
   it('uses bounding box when left is negative', () => {
     const m = {
       actualBoundingBoxLeft: -2,
@@ -141,6 +164,10 @@ describe('measureBoundingBoxWidth', () => {
 
   it.each([
     ['missing', { width: 42 }],
+    [
+      'negative infinity',
+      { actualBoundingBoxLeft: -Infinity, actualBoundingBoxRight: 60, width: 42 },
+    ],
     [
       'NaN',
       {

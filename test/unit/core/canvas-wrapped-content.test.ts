@@ -3,7 +3,8 @@
 
 import { describe, expect, it, vi } from 'vite-plus/test';
 
-vi.mock('@renderer/text-measure', () => ({
+vi.mock('@renderer/text-measure', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@renderer/text-measure')>()),
   getFontString: (fontSize: number): string => `bold ${fontSize}px sans-serif`,
   getTextMeasurementGeneration: (): number => 0,
   measureTextHeight: (): number => 20,
