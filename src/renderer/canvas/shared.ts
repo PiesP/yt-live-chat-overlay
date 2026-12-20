@@ -28,6 +28,7 @@ import { getRegularContentBounds } from '@renderer/layout/row-geometry';
 import {
   getFontString,
   getTextMeasurementGeneration,
+  measureBoundingBoxWidth,
   measureTextHeight,
   measureTextTopBounds,
   measureTextWidth,
@@ -843,11 +844,7 @@ function cacheTextBitmap(
   // Latin glyphs with little or no descent still receive their full height.
   ctx.textBaseline = 'top';
   const metrics = ctx.measureText(text);
-  const rawBbWidth =
-    Math.abs(metrics.actualBoundingBoxLeft) + Math.abs(metrics.actualBoundingBoxRight);
-  const bbWidth = Number.isFinite(rawBbWidth) ? rawBbWidth : 0;
-  const measuredWidth = Number.isFinite(metrics.width) ? metrics.width : 0;
-  const textWidth = bbWidth > 0 ? Math.ceil(bbWidth) : Math.ceil(measuredWidth);
+  const textWidth = measureBoundingBoxWidth(metrics);
   // Reserve extra bitmap width for positive letter spacing between code points.
   const lsPx = parseFloat(letterSpacing) || 0;
   const lsExtraWidth = lsPx > 0 ? Math.ceil(Math.max(0, [...text].length - 1) * lsPx) : 0;

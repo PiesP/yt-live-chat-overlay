@@ -116,9 +116,9 @@ export function measureTextTopBounds(
 /**
  * Compute the bounding-box width from a TextMetrics object.
  *
- * Uses the larger of `abs(actualBoundingBoxLeft) + abs(actualBoundingBoxRight)` and
- * `width`. The ink bounds include glyph overshoot, while the advance width is
- * the minimum safe distance to the next segment origin.
+ * Both renderers measure from a left-aligned origin. A negative left
+ * distance places the first ink inside the advance, as in a run starting
+ * with a space. Only ink extending past the origin adds a left overhang.
  *
  * Shared between main-thread (text-measure.ts) and worker (worker/renderer.ts)
  * to ensure consistent measurement across both contexts.
@@ -126,8 +126,9 @@ export function measureTextTopBounds(
 export function measureBoundingBoxWidth(
   m: Pick<TextMetrics, 'actualBoundingBoxLeft' | 'actualBoundingBoxRight' | 'width'>
 ): number {
-  const rawBbWidth = Math.abs(m.actualBoundingBoxLeft) + Math.abs(m.actualBoundingBoxRight);
-  const bbWidth = Number.isFinite(rawBbWidth) ? rawBbWidth : 0;
+  const { actualBoundingBoxLeft: left, actualBoundingBoxRight: right } = m;
+  const bbWidth =
+    Number.isFinite(left) && Number.isFinite(right) ? Math.max(0, left) + Math.max(0, right) : 0;
   const advanceWidth = Number.isFinite(m.width) ? Math.max(0, m.width) : 0;
   return Math.ceil(Math.max(bbWidth, advanceWidth));
 }
