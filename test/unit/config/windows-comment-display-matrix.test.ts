@@ -743,6 +743,11 @@ describe('Windows comment display matrix contract', () => {
           epoch: state.currentEpoch,
           pendingQueueDepth: 2,
           minimumPendingPriority: 0,
+          outcomes: [
+            { id, accepted: true },
+            { id: secondId, accepted: true },
+          ],
+          admittedMessages: 2,
         };
         Reflect.apply(state.applyBatchReceipt as Function, manager, [receipt]);
         if (oldShape) {

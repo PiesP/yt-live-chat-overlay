@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 - **Worker recovery** — Keep comments available for recovery if a notification fails after the batch is sent to the Worker.
 - **Comment edits** — Keep queued edits in order when the renderer is busy. If sending an edit fails, keep the comment and translation already sent to the Worker.
 - **Arabic-Indic digits** — Keep number groups in the correct order around emoji and reserve enough space for mixed-direction scrolling text.
+- **Comment recovery** — When rendering switches back to the main thread, skip comments the Worker explicitly declined. Keep comments whose status is still unknown.
 
 ## [0.47.0] - 2026-11-11
 

@@ -3,6 +3,7 @@
 import type { ChatMessage, OverlaySettings } from '@app-types';
 import { CanvasRenderer } from '@renderer/canvas-renderer';
 import { RenderWorkerManager } from '@renderer/worker/manager';
+import type { WorkerBatchReceipt } from '@renderer/worker/types';
 import { DEFAULT_SETTINGS } from '@settings/schema';
 import type { ObservabilityReporter } from '@util/observability';
 import { describe, expect, it, vi } from 'vite-plus/test';
@@ -66,6 +67,7 @@ function setupTranslation() {
   const state = manager as unknown as {
     worker: Worker | null;
     flushBatch(): void;
+    applyBatchReceipt(receipt: WorkerBatchReceipt): void;
     scheduleResizeRemeasure(worker: Worker): void;
     pruneSentMessages(active: string[], pending: string[], processed: number): void;
   };
@@ -91,6 +93,16 @@ function setupTranslation() {
     released,
     sent,
     flush: () => state.flushBatch(),
+    settleOriginal: (accepted: boolean) =>
+      state.applyBatchReceipt({
+        type: 'batchReceipt',
+        epoch: 0,
+        batchSequence: 1,
+        outcomes: [{ id: message.id, accepted }],
+        pendingQueueDepth: accepted ? 1 : settings.queueMaxSize,
+        minimumPendingPriority: accepted ? 0 : 200,
+        admittedMessages: accepted ? 1 : 0,
+      }),
     failMeasurement: (entry: ChatMessage) => {
       failedMeasurement = entry;
     },
@@ -105,6 +117,44 @@ function setupTranslation() {
 }
 
 describe('Worker translation ownership across replacement posts', () => {
+  it.each([true, false, undefined])(
+    'settles the posted owner while its edit is staged (accepted %s)',
+    async (accepted) => {
+      const retained = accepted !== false;
+      const fixture = setupTranslation();
+      const { manager, message, replace, sent, released, originalResult } = fixture;
+      const edit = replace('never transferred');
+      try {
+        manager.sendToWorker(message);
+        fixture.flush();
+        const signal = fixture.translate.mock.calls[0]?.[1].signal;
+        manager.sendToWorker(edit);
+        if (accepted !== undefined) fixture.settleOriginal(accepted);
+        expect(manager.isCurrentMessage(message.id, message)).toBe(retained);
+        expect(signal?.aborted).toBe(!retained);
+
+        fixture.refuseBatch();
+        fixture.flush();
+        originalResult.resolve('original translation');
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(manager.isCurrentMessage(message.id, message)).toBe(retained);
+        expect(manager.isCurrentMessage(message.id, edit)).toBe(false);
+        expect(sent.filter(({ type }) => type === 'updateTranslation')).toHaveLength(
+          retained ? 1 : 0
+        );
+        expect(released.mock.calls.map(([entry]) => entry)).toEqual(
+          retained ? [edit] : [message, edit]
+        );
+        await expect(manager.snapshotMessages(0)).resolves.toEqual(
+          retained ? [{ message, trackDrops: true, presentationAccounting: 'unknown' }] : []
+        );
+      } finally {
+        fixture.destroy();
+      }
+    }
+  );
+
   it.each(['while staged', 'after refusal', 'previously cached'])(
     'keeps the original translation on post refusal when it completes %s',
     async (timing) => {

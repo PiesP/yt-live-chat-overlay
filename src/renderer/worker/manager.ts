@@ -31,7 +31,9 @@ import {
 } from './common';
 import { serializeWorkerMessage } from './message-serializer';
 import {
+  isValidWorkerBatchAdmissionPrefix,
   isValidWorkerBatchReceipt,
+  isValidWorkerCapacityUpdate,
   isValidWorkerClearStateAck,
   isValidWorkerErrorMessage,
   isValidWorkerMessageSnapshot,
@@ -41,7 +43,9 @@ import {
 import {
   WORKER_DROP_REASONS,
   type WorkerActiveMotion,
+  type WorkerBatchAdmissionPrefix,
   type WorkerBatchReceipt,
+  type WorkerCapacityUpdate,
   type WorkerConfig,
   type WorkerDropReasonCounts,
   type WorkerMessageGeometry,
@@ -78,6 +82,8 @@ interface RetainedWorkerMessage extends WorkerRecoveryMessage {
   batchSequence: number;
   epoch: number;
   locallyDeferred?: boolean;
+  batchIndex?: number;
+  admitted?: boolean;
   /** Keep the older accepted input recoverable until this edit posts. */
   supersedes?: DeferredWorkerMessage;
   /** Latest translation text posted for this payload, used to remeasure on resize. */
@@ -338,7 +344,7 @@ export class RenderWorkerManager {
     return this._laneUtilization;
   }
 
-  /** Whether a message is still the latest same-ID value owned by the Worker. */
+  /** Whether this is the current posted payload, pending or accepted by the Worker. */
   isCurrentMessage(id: string, message: ChatMessage): boolean {
     return this.getPostedMessage(id)?.message === message;
   }
@@ -533,11 +539,14 @@ export class RenderWorkerManager {
             this.applyWorkerStats(data);
             break;
           case 'batchReceipt':
-            if (!isValidWorkerBatchReceipt(data)) {
-              log.debug('renderer.worker.malformed-batch-receipt');
-              break;
-            }
-            this.applyBatchReceipt(data);
+            if (isValidWorkerBatchReceipt(data)) this.applyBatchReceipt(data);
+            else log.debug('renderer.worker.malformed-batch-receipt');
+            break;
+          case 'batchAdmissionPrefix':
+            if (isValidWorkerBatchAdmissionPrefix(data)) this.applyBatchReceipt(data);
+            break;
+          case 'capacityUpdate':
+            if (isValidWorkerCapacityUpdate(data)) this.applyBatchReceipt(data);
             break;
           case 'clearStateAck':
             if (!isValidWorkerClearStateAck(data)) {
@@ -838,6 +847,7 @@ export class RenderWorkerManager {
     this.sentMessages.set(id, {
       message,
       batchSequence: this.pendingBatchSequence,
+      batchIndex: replaceIndex >= 0 ? replaceIndex : this.pendingBatch.length,
       epoch: this.currentEpoch,
       trackDrops,
       ...(presentationAccounting ? { presentationAccounting } : {}),
@@ -1107,7 +1117,7 @@ export class RenderWorkerManager {
     for (const [id, previous] of previousStates) {
       const current = this.sentMessages.get(id);
       if (current?.batchSequence !== sequence) continue;
-      if (previous) this.sentMessages.set(id, previous);
+      if (previous && previous.admitted !== false) this.sentMessages.set(id, previous);
       else this.sentMessages.delete(id);
       if (current.message !== previous?.message) discarded.push([id, current.message]);
     }
@@ -1518,7 +1528,54 @@ export class RenderWorkerManager {
     this.drainDeferredIngress();
   }
 
-  private applyBatchReceipt(receipt: WorkerBatchReceipt): void {
+  private applyBatchReceipt(
+    receipt: WorkerBatchReceipt | WorkerBatchAdmissionPrefix | WorkerCapacityUpdate
+  ): void {
+    if (
+      receipt.epoch !== this.currentEpoch ||
+      receipt.batchSequence > this.nextBatchSequence ||
+      receipt.batchSequence === this.pendingBatchSequence
+    )
+      return;
+
+    if (receipt.type === 'capacityUpdate') {
+      this.applyQueueCapacity(receipt);
+      return;
+    }
+    this.applyAdmissionOutcomes(receipt);
+    // An initial outcome may arrive after a newer capacity report. Settle
+    // ownership independently without replacing that capacity observation.
+    if (receipt.type === 'batchReceipt' && receipt.batchSequence > this.lastWorkerReceiptSequence) {
+      this.applyQueueCapacity(receipt);
+    }
+  }
+
+  private applyAdmissionOutcomes(receipt: WorkerBatchReceipt | WorkerBatchAdmissionPrefix): void {
+    const snapshotMessages = this.messageSnapshotRequest?.knownMessages;
+    const refused: [string, ChatMessage][] = [];
+    for (const [index, { id, accepted }] of receipt.outcomes.entries()) {
+      // A newer edit can be staged while the receipt for its predecessor is in flight.
+      const posted = this.getPostedMessage(id);
+      for (const retained of [posted, snapshotMessages?.get(id)]) {
+        if (
+          retained?.epoch !== receipt.epoch ||
+          retained.batchSequence !== receipt.batchSequence ||
+          retained.batchIndex !== index ||
+          retained.admitted !== undefined
+        )
+          continue;
+        retained.admitted = accepted;
+        if (accepted || retained !== posted) continue;
+        if (this.pendingBatchPreviousStates.has(id)) this.pendingBatchPreviousStates.set(id, null);
+        else this.sentMessages.delete(id);
+        refused.push([id, retained.message]);
+      }
+    }
+    // A release callback can throw, clear the generation or initiate recovery.
+    for (const [id, message] of refused) this.notifyReleased(message, id);
+  }
+
+  private applyQueueCapacity(receipt: WorkerBatchReceipt | WorkerCapacityUpdate): void {
     if (
       receipt.epoch !== this.currentEpoch ||
       receipt.batchSequence < this.lastWorkerReceiptSequence ||
@@ -1645,6 +1702,7 @@ export class RenderWorkerManager {
       motionSnapshot?.activeMotions.map((motion) => [motion.id, motion])
     );
     for (const [id, retained] of knownMessages) {
+      if (retained.admitted === false) continue;
       const wasActive = activeIdSet.has(id);
       const wasPending = pendingIdSet.has(id);
       const motion = wasActive ? activeMotionById.get(id) : undefined;
@@ -1669,7 +1727,8 @@ export class RenderWorkerManager {
         }
         continue;
       }
-      const newerThanSnapshot = retained.batchSequence > processedBatchSequence;
+      const newerThanSnapshot =
+        retained.admitted !== true && retained.batchSequence > processedBatchSequence;
       if (wasActive || wasPending || newerThanSnapshot) {
         messages.push({
           message: retained.message,
