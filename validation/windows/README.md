@@ -1023,7 +1023,7 @@ The natural Chrome launcher attaches to its owned default context with
 `connectOverCDP({ noDefaults: true })`. [Playwright 1.66.0](https://github.com/microsoft/playwright/pull/44101)
 enables focus emulation even on that connection, so the background tab can
 remain visible. The version-bound development patch in
-[`patches/`](../../patches/playwright-core@1.66.0.patch) restores native
+[`patches/`](../../patches/playwright-core@1.66.1.patch) restores native
 visibility on this connection type. Other tools using the same patched
 package and option also inherit this behavior. Ordinary connections and
 new browser contexts retain their defaults.
