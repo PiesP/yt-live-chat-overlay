@@ -79,5 +79,5 @@ for (const { id, measurements } of results) {
   }
 }
 console.log(
-  '\nMixed measures ingress to the first complete frame. Worker batches measure admission with rendering paused. Render measures summed work in 24 complete callbacks, excluding the wait for animation frames. These results do not establish display latency on YouTube.'
+  '\nMixed measures ingress to the first complete frame. Worker batches measure admission with rendering paused. Render measures summed work in 48 complete callbacks after 12 warm frames, excluding the wait for animation frames. These results do not establish display latency on YouTube.'
 );

@@ -40,7 +40,9 @@ input accounting, actual monitor latency or long-session memory.
   per-message outcome when supplied. The P95 round trip starts at postMessage.
   This case does not claim the 240 messages were displayed.
 - **render-main / render-worker** use scrolling mode and sum time inside
-  24 consecutive render callbacks, starting with the first complete frame.
+  48 consecutive render callbacks after 12 complete warm frames. All 60
+  frames remain in the report. The first 12 are excluded from the sum and
+  frame-interval P95.
   Require all 16 unique IDs on each frame. The report separates this sum
   from elapsed wall time including startup and waiting, and the P95 interval
   between callback starts. Neither is a measurement of GPU completion.
@@ -54,10 +56,11 @@ shorter screens from the larger viewport.
 
 ## Controls
 
+Align submission with an animation frame after setup to limit phase noise.
 Warm up A twice and B once. Rotate A/A, A/B and A against A with 5 ms
 or 300 ms injected in seven paired blocks. Reverse the initial order on
 the second VM. Inject a timed wait before ingress for mixed and batch
-tests. In render tests insert a single synchronous stall in the thirteenth
+tests. In render tests insert a single synchronous stall in the 25th
 measured callback. Never include controls in the unmodified A/B samples.
 
 Positive paired gain is median(A − B) divided by median(A). Use the median

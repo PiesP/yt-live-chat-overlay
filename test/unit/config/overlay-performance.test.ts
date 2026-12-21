@@ -31,14 +31,14 @@ function fixture(replica: number): Report {
       const spec = cases[id];
       function sample(ms = 120, delayMs = 0): Sample {
         const ids = messages(spec.count).map((m) => m.id);
-        const frames = spec.task === 'render' ? 24 : spec.task === 'batch' ? 0 : 1;
-        const elapsed = Array.from({ length: frames }, () => 5);
-        if (frames === 24) {
-          elapsed[12] = ms - 115;
+        const frames = spec.task === 'render' ? 60 : spec.task === 'batch' ? 0 : 1;
+        const elapsed = Array.from({ length: frames }, () => 2.5);
+        if (frames === 60) {
+          elapsed[36] = ms - 117.5;
         }
         return {
           ms,
-          wall: ms + (frames === 24 ? 400 : 0),
+          wall: ms + (frames === 60 ? 1000 : 0),
           delayMs,
           ids,
           posted: spec.route === 'worker' ? [...ids] : [],
@@ -85,6 +85,18 @@ describe('hosted overlay evidence', () => {
     expect(() => compare(a, { ...b, boot: a.boot })).toThrow(/distinct runners/);
     b.cases[1]!.pairs.pop();
     expect(() => compare(a, b)).toThrow(/Incomplete or reordered/);
+  });
+  it('retains startup observations without charging them to steady rendering', () => {
+    const a = fixture(1),
+      b = fixture(2);
+    const sample = b.cases[4]!.pairs[0]!.a;
+    sample.elapsed[0] = 50;
+    for (const pair of b.cases[4]!.pairs) pair.a.intervals.fill(60, 0, 12);
+    const summary = compare(a, b)[4]!.measurements[1]!;
+    expect(summary.diagnostics.a.frameP95).toBe(2.5);
+    expect(summary.ab.a).toBe(120);
+    sample.elapsed[12] = 50;
+    expect(() => compare(a, b)).toThrow();
   });
   it('rejects missing IDs, mistaken fallback, partial outcomes and skipped frames', () => {
     const a = fixture(1),

@@ -147,14 +147,17 @@ function checkSample(id: CaseId, sample: Sample) {
   );
   assert(sample.receipts.every((t) => Number.isFinite(t) && t >= 0));
   assert(sample.perId === 0 || (worker && sample.perId === spec.count), 'Partial receipt outcomes');
-  const frames = spec.task === 'batch' ? 0 : spec.task === 'mixed' ? 1 : 24;
+  const frames =
+    spec.task === 'batch' ? 0 : spec.task === 'mixed' ? 1 : spec.warmFrames + spec.frames;
   assert.equal(sample.elapsed.length, frames, 'Incomplete frame sequence');
   assert.equal(sample.intervals.length, Math.max(0, frames - 1));
   assert([...sample.elapsed, ...sample.intervals].every((t) => t >= 0 && Number.isFinite(t)));
   assert(sample.wall > 0 && Number.isFinite(sample.wall));
   assert.equal(
     sample.ms,
-    spec.task === 'render' ? sample.elapsed.reduce((a, b) => a + b, 0) : sample.wall
+    spec.task === 'render'
+      ? sample.elapsed.slice(spec.warmFrames).reduce((a, b) => a + b, 0)
+      : sample.wall
   );
   assert(spec.task === 'batch' ? sample.pixels === 0 : sample.pixels > 0, 'Empty canvas');
 }
@@ -166,12 +169,15 @@ function check(row: Observation, replica: number) {
   }
   const metrics = analyze(row.pairs, replica, row.id);
   const normal = row.pairs.filter((p) => p.control === 'ab');
+  const spec = cases[row.id];
   const stats = (side: 'a' | 'b') => {
     const samples = normal.map((p) => p[side]);
     const p95 = (values: number[]) =>
       values.length ? values.sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1] : null;
     return {
-      frameP95: p95(samples.flatMap((x) => x.intervals)),
+      frameP95: p95(
+        samples.flatMap((x) => x.intervals.slice(spec.task === 'render' ? spec.warmFrames : 0))
+      ),
       receiptP95: p95(samples.flatMap((x) => x.receipts)),
       wall: median(samples.map((x) => x.wall)),
     };

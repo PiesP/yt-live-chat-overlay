@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
+const steady = { task: 'render', count: 16, warmFrames: 12, frames: 48 } as const;
 export const cases = {
   'mixed-main': { route: 'main', task: 'mixed', count: 16 },
   'mixed-worker': { route: 'worker', task: 'mixed', count: 16 },
   'worker-batches': { route: 'worker', task: 'batch', count: 240 },
-  'render-main': { route: 'main', task: 'render', count: 16 },
-  'render-worker': { route: 'worker', task: 'render', count: 16 },
+  'render-main': { route: 'main', ...steady },
+  'render-worker': { route: 'worker', ...steady },
 } as const;
 export type CaseId = keyof typeof cases;
 type Config = (typeof cases)[CaseId] & { delay: number };
@@ -53,7 +54,12 @@ export function installProbe(spec: Config) {
       if (finished) return;
       ids.length = 0;
       before = performance.now();
-      if (render && spec.delay && elapsed.length === 12 && !delayMs) {
+      if (
+        render &&
+        spec.delay &&
+        elapsed.length === spec.warmFrames + spec.frames / 2 &&
+        !delayMs
+      ) {
         // One controlled synchronous stall within the measured callback.
         while (performance.now() - before < spec.delay) {
           /* bounded calibration */
@@ -80,7 +86,7 @@ export function installProbe(spec: Config) {
             Number(id.slice(6)) < spec.count &&
             id === 'bench-' + Number(id.slice(6))
         );
-      if (valid && render && elapsed.length < 24) return;
+      if (valid && render && elapsed.length < spec.warmFrames + spec.frames) return;
       finished = true;
       const report = { ids: [...ids], elapsed, intervals, delayMs };
       if (typeof document === 'undefined') self.postMessage({ overlayBenchmark: report });
@@ -238,6 +244,8 @@ export async function exercise({
     renderer.setReplayMode(true);
     if (spec.task === 'batch') renderer.pause();
     await document.fonts.ready;
+    // Submit at the same point in the browser refresh cycle on both arms.
+    await new Promise(requestAnimationFrame);
     const start = performance.now();
     let delayMs = 0;
     if (spec.task !== 'render' && spec.delay) {
@@ -279,7 +287,10 @@ export async function exercise({
     if (failure || manager.isActive !== workerRoute || manager.workerRef !== worker)
       throw new Error(failure || 'Route drift');
     return {
-      ms: spec.task === 'render' && frame ? frame.elapsed.reduce((a, b) => a + b, 0) : wall,
+      ms:
+        spec.task === 'render' && frame
+          ? frame.elapsed.slice(spec.warmFrames).reduce((a, b) => a + b, 0)
+          : wall,
       wall,
       delayMs: frame?.delayMs || delayMs,
       ids,
