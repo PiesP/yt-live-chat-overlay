@@ -177,6 +177,10 @@ regression and distribution verification paths.
 
 ## Browser validation
 
+See the [hosted overlay comparison](validation/performance/README.md) for
+advisory same-runner mixed chat, Worker admission and frame measurements.
+It uses synthetic input and does not require a YouTube session.
+
 For user-visible changes, verify the affected distribution on a real YouTube
 flow and check:
 
