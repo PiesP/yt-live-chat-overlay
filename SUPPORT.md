@@ -1,5 +1,8 @@
 # Support
 
+External feedback is welcome as bug reports and feature requests. External pull
+requests are not accepted; individual support is not guaranteed.
+
 ## Self-check
 
 - [README.md](./README.md) for usage
