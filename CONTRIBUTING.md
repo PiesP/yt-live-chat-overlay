@@ -1,5 +1,15 @@
 # Contributing
 
+## Contribution policy
+
+External bug reports and feature requests are welcome through GitHub Issues.
+External pull requests are not accepted. Implementation, documentation,
+maintenance, and release decisions belong to the maintainer and authorized
+automation. Describe the problem and desired behavior, not a patch.
+Report vulnerabilities privately under the repository's security policy.
+Reports do not guarantee implementation, individual support, or a timeline.
+This policy does not restrict rights granted by the applicable license.
+
 Thanks for improving **YouTube Live Chat Overlay**. Source, comments, commit
 messages, and issue content should be written in English. Supported root README
 translations may be written in Korean or Japanese when they remain aligned with
@@ -294,11 +304,11 @@ Semgrep Action and workflow composition tests, quality, consistency, and
 applicable hosted scanner checks at the final head. If an update fails, restore
 the previous reviewed SHA in both references and the independent expectation.
 
-## Pull requests
+## Internal pull requests
 
 Keep changes focused and describe what changed, why it changed, and how it was
 validated. Update README or CHANGELOG content when user-visible behavior or
 release notes change.
 
-By contributing, you agree that your changes are licensed under the
+Maintainer-controlled changes remain subject to the
 [project license](./LICENSE).
