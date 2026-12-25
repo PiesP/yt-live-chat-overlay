@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
 
 const root = resolve(import.meta.dirname, '../../..');
-const reviewedConsumerSha = '4f40768178396895a45d93eac54b845b034a4fc9';
+const reviewedConsumerSha = '1071402f98ea8c41c2ba0a9612c937dcd5542e40';
 const reviewedProviderSha = '4a5b22d012896fda0541b54104288da8d4a1bd75';
 const action = `uses: PiesP/browser-core/automation/actions/prepare-scanner-pins@${reviewedProviderSha}`;
 const read = (path: string): string => readFileSync(resolve(root, path), 'utf8');
