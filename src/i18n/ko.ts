@@ -11,7 +11,7 @@ export const KO: Record<string, string> = {
   // ── Aria labels / misc ──
   'app.name': '라이브 채팅 오버레이',
   Paused: '일시정지',
-  'app.langChanged': '인터페이스 언어가 변경되었습니다: ',
+  'app.langChanged': '인터페이스 언어가 변경되었습니다: {language}',
 
   // ── Canvas connection status ──
   'status.connecting': '연결 중…',

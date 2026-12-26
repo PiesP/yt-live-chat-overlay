@@ -2,6 +2,7 @@
 
 import type { OverlaySettings } from '@app-types';
 import { Overlay } from '@app/overlay';
+import { getActiveLanguage, resolveActiveLanguage } from '@i18n/index';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 function makeSettings(overrides: Partial<OverlaySettings> = {}): OverlaySettings {
@@ -490,6 +491,38 @@ describe('Overlay', () => {
       'second lifecycle',
     ]);
     overlay.destroy();
+  });
+
+  it('localizes the log and announces language changes without replacing messages', async () => {
+    vi.useFakeTimers();
+    const previous = getActiveLanguage();
+    const overlay = await createOverlayWithPlayer();
+    try {
+      overlay.updateLiveRegion([{ id: 'first', text: 'original', kind: 'text' }]);
+      vi.advanceTimersByTime(500);
+      const [message] = getLiveRegionMessages();
+      const container = overlay.getContainer()!;
+      const log = container.querySelector('[role="log"]');
+      overlay.toggleUserPause();
+      resolveActiveLanguage('ko');
+      overlay.updateLanguage();
+      expect(log?.getAttribute('aria-label')).toBe('채팅 메시지');
+      expect(container.textContent).toContain('일시정지');
+      overlay.toggleUserPause();
+      resolveActiveLanguage('en');
+      overlay.updateLanguage();
+      expect(log?.getAttribute('aria-label')).toBe('Chat messages');
+      overlay.toggleUserPause();
+      expect(container.textContent).toContain('Paused');
+      expect(container.querySelector('[role="status"]')?.textContent).toBe(
+        'Interface language changed to English'
+      );
+      expect(message?.textContent).toBe('original');
+      expect(getLiveRegionMessages()).toEqual([message]);
+    } finally {
+      resolveActiveLanguage(previous);
+      overlay.destroy();
+    }
   });
 
   it('updateLanguage does not throw when container is null', () => {

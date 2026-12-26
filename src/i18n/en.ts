@@ -178,7 +178,7 @@ export const EN: Record<string, string> = {
   'app.pauseShortcutHint':
     'Press Pause comments again to resume. Video playback is unchanged. Ctrl+Space also works when your input method passes it through.',
   'app.pauseComments': 'Pause comments',
-  'app.langChanged': 'Interface language changed to',
+  'app.langChanged': 'Interface language changed to {language}',
   'app.name': 'Live chat overlay',
   'app.reload': 'Reload overlay',
   'app.settings': 'Chat overlay settings',
