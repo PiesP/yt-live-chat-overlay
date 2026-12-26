@@ -7,7 +7,6 @@ pmOnFail: ignore
 # Keep paired tooling and plugin peer requirements compatible during installs.
 strictPeerDependencies: true
 
-
 # Enforce a 24-hour supply-chain observation window, including registries that
 # omit publication timestamps.
 minimumReleaseAge: 1440
@@ -16,7 +15,7 @@ trustPolicy: no-downgrade
 # Old transitive releases predate widespread provenance; scrutinize recent ones.
 trustPolicyIgnoreAfter: 525600
 catalog:
-  vite: npm:@voidzero-dev/vite-plus-core@8.4.4001
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
   vitest: 5.1.2
   vite-plus: 1.12.0
   '@vitest/coverage-v8': 5.1.2
