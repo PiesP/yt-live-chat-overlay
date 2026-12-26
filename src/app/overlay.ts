@@ -325,6 +325,7 @@ export class Overlay {
       const name = getLocalizedName(lang);
       this.container.setAttribute('aria-label', `${t('app.name')} — ${name}`);
       this.liveRegion?.setAttribute('aria-label', t('chat.messages'));
+      if (this.pauseIndicatorEl) this.pauseIndicatorEl.textContent = t('Paused');
       if (this.languageStatus) {
         this.languageStatus.textContent = t('app.langChanged').replace('{language}', name);
       }

@@ -503,12 +503,17 @@ describe('Overlay', () => {
       const [message] = getLiveRegionMessages();
       const container = overlay.getContainer()!;
       const log = container.querySelector('[role="log"]');
+      overlay.toggleUserPause();
       resolveActiveLanguage('ko');
       overlay.updateLanguage();
       expect(log?.getAttribute('aria-label')).toBe('채팅 메시지');
+      expect(container.textContent).toContain('일시정지');
+      overlay.toggleUserPause();
       resolveActiveLanguage('en');
       overlay.updateLanguage();
       expect(log?.getAttribute('aria-label')).toBe('Chat messages');
+      overlay.toggleUserPause();
+      expect(container.textContent).toContain('Paused');
       expect(container.querySelector('[role="status"]')?.textContent).toBe(
         'Interface language changed to English'
       );
