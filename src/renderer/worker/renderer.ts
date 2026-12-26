@@ -2399,7 +2399,8 @@ export class WorkerRenderer {
                       { text: msg.translatedText, content: [] },
                       getFontString(translationFontSize, 'normal', cfg.fontFamily),
                       translationFontSize,
-                      this.ctx
+                      this.ctx,
+                      'draw'
                     ).above;
               const translationY =
                 sy + msg.height - paddingV - translationHeight + translationAbove;

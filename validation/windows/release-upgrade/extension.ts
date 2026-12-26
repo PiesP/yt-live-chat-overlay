@@ -44,6 +44,7 @@ const PUBLIC_RELEASES = {
 } as const;
 type PublicVersion = keyof typeof PUBLIC_RELEASES;
 type PublicRelease = (typeof PUBLIC_RELEASES)[PublicVersion];
+type CandidateVersion = PublicRelease['candidateVersions'][number];
 const STORAGE_KEY = 'yt-live-chat-overlay-settings';
 const FIXTURE_URL = 'https://www.youtube.com/watch?v=windowsExtensionUpgrade';
 const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
@@ -81,12 +82,13 @@ const FILES = [
   'page-script.js',
   'workers/renderer.js',
 ] as const;
+const V047_FILES = ['LICENSE', 'THIRD_PARTY_NOTICES.txt', ...FILES] as const;
 const DIRECTORIES = ['icons', 'workers'] as const;
 
 type ExtensionInput = {
   schemaVersion: 1;
   previousVersion: PublicVersion;
-  candidateVersion: '0.45.8' | '0.45.9' | '0.46.0' | '0.47.0';
+  candidateVersion: CandidateVersion;
   publicAssetUrl: PublicRelease['url'];
   publicArchive: { path: PublicRelease['archive']; sha256: string };
   previousExtension: { path: PublicRelease['baseline']; inventorySha256: string };
@@ -232,30 +234,29 @@ async function ordinaryParents(root: string, relativePath: string): Promise<void
   }
 }
 
-/** Inspect exactly the Chrome artifact's eight regular files and two parent directories. */
-export async function extensionInventory(root: string): Promise<Inventory> {
+/** Inspect the exact Chrome artifact layout for the version admitted by the upgrade input. */
+export async function extensionInventory(
+  root: string,
+  version: PublicVersion | CandidateVersion
+): Promise<Inventory> {
+  // The existing public ZIPs and older candidates have the frozen eight-file
+  // inventory. The v0.47.0 build additionally ships both distribution notices.
+  const expectedFiles = version === '0.47.0' ? V047_FILES : FILES;
   const top = await lstat(root);
   assert(top.isDirectory() && !top.isSymbolicLink(), 'Extension root is not an ordinary directory');
   const topNames = await readdir(root);
   assert.deepEqual(
     topNames.sort(),
-    [
-      'background.js',
-      'content-script.js',
-      'icons',
-      'manifest.json',
-      'page-script.js',
-      'workers',
-    ].sort(),
+    [...DIRECTORIES, ...expectedFiles.filter((name) => !name.includes('/'))].sort(),
     'Unexpected extension root layout'
   );
   for (const directory of DIRECTORIES) {
     const path = join(root, directory);
     const info = await lstat(path);
     assert(info.isDirectory() && !info.isSymbolicLink(), 'Extension parent is not ordinary');
-    const names = FILES.filter((file) => file.startsWith(`${directory}/`)).map((file) =>
-      file.slice(directory.length + 1)
-    );
+    const names = expectedFiles
+      .filter((file) => file.startsWith(`${directory}/`))
+      .map((file) => file.slice(directory.length + 1));
     assert.deepEqual(
       (await readdir(path)).sort(),
       names.sort(),
@@ -263,9 +264,9 @@ export async function extensionInventory(root: string): Promise<Inventory> {
     );
   }
   const files: Record<string, string> = {};
-  for (const name of FILES)
+  for (const name of expectedFiles)
     files[name] = digest(await boundedFile(join(root, name), MAX_FILE_BYTES));
-  const rows = FILES.map((name) => `${name} ${files[name]}\n`).join('');
+  const rows = expectedFiles.map((name) => `${name} ${files[name]}\n`).join('');
   return { sha256: digest(rows), files };
 }
 
@@ -424,14 +425,14 @@ export async function readExtensionUpgradeInput(root: string): Promise<{
   await ordinaryParents(root, release.baseline);
   const archive = await boundedFile(join(root, release.archive), MAX_ARCHIVE_BYTES);
   assert.equal(digest(archive), input.publicArchive.sha256, 'Public Chrome ZIP SHA-256 differs');
-  const baseline = await extensionInventory(join(root, release.baseline));
+  const baseline = await extensionInventory(join(root, release.baseline), input.previousVersion);
   assert.equal(
     baseline.sha256,
     input.previousExtension.inventorySha256,
     'Public Chrome inventory differs'
   );
   verifyExtensionZip(archive, baseline);
-  const candidate = await extensionInventory(join(root, CANDIDATE));
+  const candidate = await extensionInventory(join(root, CANDIDATE), input.candidateVersion);
   assert.equal(
     candidate.sha256,
     input.candidateExtension.inventorySha256,
@@ -884,7 +885,10 @@ export async function runExtensionUpgrade({
       force: false,
       errorOnExist: true,
     });
-    assert.equal((await extensionInventory(installedPath)).sha256, verified.baseline.sha256);
+    assert.equal(
+      (await extensionInventory(installedPath, verified.input.previousVersion)).sha256,
+      verified.baseline.sha256
+    );
     receipt.activeStage = 'load-public-baseline';
     const loaded = (await cdp.send('Extensions.loadUnpacked', { path: installedPath })) as {
       id?: unknown;
@@ -936,7 +940,7 @@ export async function runExtensionUpgrade({
       errorOnExist: true,
     });
     assert.equal(
-      (await extensionInventory(installedPath)).sha256,
+      (await extensionInventory(installedPath, verified.input.candidateVersion)).sha256,
       verified.candidate.sha256,
       'Installed candidate bytes differ from bundle'
     );
@@ -1036,7 +1040,7 @@ export async function runExtensionUpgrade({
       throw candidateSettingsError;
     }
     assert.equal(
-      (await extensionInventory(installedPath)).sha256,
+      (await extensionInventory(installedPath, verified.input.candidateVersion)).sha256,
       verified.candidate.sha256,
       'Installed candidate bytes changed during upgrade'
     );

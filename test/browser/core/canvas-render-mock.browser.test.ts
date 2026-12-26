@@ -156,7 +156,14 @@ function createMockContext(
       state.measuredTexts.push(text);
       if (measureTextImpl) return measureTextImpl(text, state);
       const fontSize = parseFloat(state.font) || 10;
-      return { width: text.length * fontSize * 0.6 } as TextMetrics;
+      const width = text.length * fontSize * 0.6;
+      return {
+        width,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: width,
+        actualBoundingBoxAscent: 0,
+        actualBoundingBoxDescent: fontSize,
+      } as TextMetrics;
     }),
 
     fillText: vi.fn((text: string, _x, _y, _maxWidth?) => {

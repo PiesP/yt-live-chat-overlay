@@ -1252,8 +1252,10 @@ is `a1b3cf64724f6220b31f3d907dfbb3e63b2356f89ac5eb8a75651811dba13748`;
 verify the downloaded ZIP and `checksums.txt`, then compute both inventory
 digests from the exact public and production candidate bytes. This is input
 preparation, not a completed extension upgrade observation.
-Use `extensionInventory` from the same module to compute the baseline and
-production `dist-extension` inventory digests for the input.
+Use `extensionInventory(path, version)` from the same module with the
+`previousVersion` and `candidateVersion` for the respective inventories.
+The v0.47.0 candidate inventory includes `LICENSE` and `THIRD_PARTY_NOTICES.txt`.
+The older published inventories still contain the original eight files.
 
 The existing `--installation extension` invocation then loads the public
 baseline into a fresh profile, saves a font-size preference through its UI and

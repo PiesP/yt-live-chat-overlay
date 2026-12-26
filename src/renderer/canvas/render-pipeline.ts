@@ -523,7 +523,8 @@ export function drawStage(
                   { text: msg.translatedText, content: [] },
                   getFontString(fontSize, 'normal', ctx.settings.fontFamily),
                   fontSize,
-                  renderCtx
+                  renderCtx,
+                  'draw'
                 ).above;
           const transY = snappedY + msg.height - paddingV - translationHeight + translationAbove;
           const transColor = ctx.regularRenderConfig.color;

@@ -54,6 +54,7 @@ const FILES = [
   'page-script.js',
   'workers/renderer.js',
 ] as const;
+const NOTICES = ['LICENSE', 'THIRD_PARTY_NOTICES.txt'] as const;
 const roots: string[] = [];
 const EXTENSION_ID = 'a'.repeat(32);
 
@@ -162,9 +163,12 @@ async function makeFixture(
     await writeFile(join(baseline, name), previous);
     await writeFile(join(candidate, name), next);
   }
+  if (candidateVersion === '0.47.0') {
+    for (const name of NOTICES) await writeFile(join(candidate, name), `candidate-${name}`);
+  }
   const zip = archive(files);
-  const baselineInventory = await extensionInventory(baseline);
-  const candidateInventory = await extensionInventory(candidate);
+  const baselineInventory = await extensionInventory(baseline, previousVersion);
+  const candidateInventory = await extensionInventory(candidate, candidateVersion);
   const input = {
     schemaVersion: 1,
     previousVersion,
@@ -482,6 +486,10 @@ describe('optional public Chrome extension update inputs', () => {
     expect(checked?.baseline.files['manifest.json']).not.toBe(
       checked?.candidate.files['manifest.json']
     );
+    expect(Object.keys(checked?.baseline.files ?? {})).toEqual([...FILES]);
+    expect(Object.keys(checked?.candidate.files ?? {})).toEqual([...NOTICES, ...FILES]);
+    for (const name of NOTICES)
+      expect(checked?.candidate.files[name]).toBe(sha(`candidate-${name}`));
     for (const overrides of [
       { candidateVersion: '0.46.0' },
       { previousVersion: '0.45.9' },
@@ -500,10 +508,30 @@ describe('optional public Chrome extension update inputs', () => {
     );
   });
 
+  it.each(NOTICES)(
+    'requires and binds the candidate %s bytes without modifying the public layout',
+    async (name) => {
+      const fixture = await makeFixture('0.46.0', '0.47.0');
+      await rm(join(fixture.candidate, name));
+      await expect(readExtensionUpgradeInput(fixture.root)).rejects.toThrow(
+        'Unexpected extension root'
+      );
+      await writeFile(join(fixture.candidate, name), 'changed notice');
+      await expect(readExtensionUpgradeInput(fixture.root)).rejects.toThrow(
+        'Candidate Chrome inventory differs'
+      );
+      await writeFile(join(fixture.candidate, name), `candidate-${name}`);
+      await writeFile(join(fixture.baseline, name), `unexpected-public-${name}`);
+      await expect(readExtensionUpgradeInput(fixture.root)).rejects.toThrow(
+        'Unexpected extension root'
+      );
+    }
+  );
+
   it('rejects a same-version update when the actual inventories are identical', async () => {
     const fixture = await makeFixture('0.45.8');
     for (const name of FILES) await writeFile(join(fixture.candidate, name), fixture.files[name]!);
-    const inventory = await extensionInventory(fixture.candidate);
+    const inventory = await extensionInventory(fixture.candidate, fixture.input.candidateVersion);
     await writeFile(
       join(fixture.root, INPUT),
       JSON.stringify({
@@ -519,7 +547,7 @@ describe('optional public Chrome extension update inputs', () => {
   it('rejects unchanged page execution even if other packaged files changed', async () => {
     const fixture = await makeFixture('0.45.8');
     await writeFile(join(fixture.candidate, 'page-script.js'), fixture.files['page-script.js']!);
-    const inventory = await extensionInventory(fixture.candidate);
+    const inventory = await extensionInventory(fixture.candidate, fixture.input.candidateVersion);
     await writeFile(
       join(fixture.root, INPUT),
       JSON.stringify({
@@ -588,10 +616,12 @@ describe('optional public Chrome extension update inputs', () => {
   it('rejects an extra file or a candidate manifest with the wrong version', async () => {
     const fixture = await makeFixture();
     await writeFile(join(fixture.baseline, 'unexpected.js'), 'x');
-    await expect(extensionInventory(fixture.baseline)).rejects.toThrow('Unexpected extension root');
+    await expect(
+      extensionInventory(fixture.baseline, fixture.input.previousVersion)
+    ).rejects.toThrow('Unexpected extension root');
     await rm(join(fixture.baseline, 'unexpected.js'));
     await writeFile(join(fixture.candidate, 'manifest.json'), fixture.files['manifest.json']!);
-    const changed = await extensionInventory(fixture.candidate);
+    const changed = await extensionInventory(fixture.candidate, fixture.input.candidateVersion);
     await writeFile(
       join(fixture.root, INPUT),
       JSON.stringify({
@@ -616,7 +646,7 @@ describe('optional public Chrome extension update inputs', () => {
 
   it('rejects unapproved or traversing ZIP members', async () => {
     const fixture = await makeFixture();
-    const inventory = await extensionInventory(fixture.baseline);
+    const inventory = await extensionInventory(fixture.baseline, fixture.input.previousVersion);
     verifyExtensionZip(fixture.zip, inventory);
     const unapproved = Buffer.from(fixture.zip);
     const central = unapproved.readUInt32LE(unapproved.length - 22 + 16);

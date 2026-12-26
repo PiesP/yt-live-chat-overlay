@@ -42,28 +42,30 @@ const WIDTH_CACHE_MAX = 1000;
 const WIDTH_CACHE_EVICT_BATCH = Math.floor(WIDTH_CACHE_MAX * 0.1);
 
 /**
- * Cache for font ascent/descent metrics measured against "Mg".
- * Keyed by font string — same font always produces identical ascent/descent,
- * so caching avoids redundant ctx.measureText("Mg") calls in measureTextHeight
- * and bitmap generation hot paths.
+ * Cache for font heights measured against "Mg". Null marks unavailable
+ * metrics that drawing may skip probing until the next layout.
  *
  * The Worker measures "Mg" directly on its OffscreenCanvas context.
  */
-const fontMetricsCache = new Map<string, { ascent: number; descent: number }>();
+const fontMetricsCache = new Map<string, number | null>();
 
 export interface TextTopBounds {
   /** Ink above the Canvas `top` origin (e.g. stacked combining marks). */
   above: number;
   /** Ink below the Canvas `top` origin, including its typographic leading. */
   below: number;
+  /** Height uses a font-size estimate because ink metrics were unavailable. */
+  estimated?: true;
 }
+
+export type TextMeasurementUse = 'layout' | 'draw';
 
 type TextMeasureContext = Pick<
   CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   'font' | 'textBaseline' | 'measureText'
 >;
 
-const topBoundsCache = new Map<string, TextTopBounds>();
+const topBoundsCache = new Map<string, TextTopBounds | null>();
 let measurementGeneration = 0;
 export function getTextMeasurementGeneration(): number {
   return measurementGeneration;
@@ -73,18 +75,26 @@ export const REGULAR_FONT_SAMPLE = 'Mg国한Ágj';
 // Missing glyph metrics need a conservative CJK/fallback-font envelope.
 const REGULAR_HEIGHT_FALLBACK_FACTOR = 1.4;
 
+function estimateTextTopBounds(fontSize: number): TextTopBounds {
+  return { above: 0, below: Math.ceil(fontSize * REGULAR_HEIGHT_FALLBACK_FACTOR), estimated: true };
+}
+
 /** Cached preparation-time measurement in the same coordinate system as drawing. */
 export function measureTextTopBounds(
   font: string,
   fontSize: number,
   text = REGULAR_FONT_SAMPLE,
-  context?: TextMeasureContext
+  context?: TextMeasureContext,
+  use: TextMeasurementUse = 'layout'
 ): TextTopBounds {
   const key = `${font}\u0000${text}`;
   const cached = topBoundsCache.get(key);
   if (cached) return cached;
+  // Bypass a failed probe while painting. Layout can try again and replace it
+  // with real metrics, including when a different Canvas context is available.
+  if (cached === null && use === 'draw') return estimateTextTopBounds(fontSize);
   const ctx = context ?? getCtx();
-  if (!ctx) return { above: 0, below: Math.ceil(fontSize * REGULAR_HEIGHT_FALLBACK_FACTOR) };
+  if (!ctx) return estimateTextTopBounds(fontSize);
   const previousFont = ctx.font;
   const previousBaseline = ctx.textBaseline;
   ctx.font = font;
@@ -104,13 +114,13 @@ export function measureTextTopBounds(
         above: Math.max(0, Math.ceil(metrics.actualBoundingBoxAscent)),
         below: Math.max(0, Math.ceil(metrics.actualBoundingBoxDescent)),
       }
-    : { above: 0, below: Math.ceil(fontSize * REGULAR_HEIGHT_FALLBACK_FACTOR) };
-  if (topBoundsCache.size >= WIDTH_CACHE_MAX) {
+    : null;
+  if (cached === undefined && topBoundsCache.size >= WIDTH_CACHE_MAX) {
     const oldest = topBoundsCache.keys().next().value;
     if (oldest !== undefined) topBoundsCache.delete(oldest);
   }
   topBoundsCache.set(key, bounds);
-  return bounds;
+  return bounds ?? estimateTextTopBounds(fontSize);
 }
 
 /**
@@ -271,48 +281,33 @@ export function measureTextWidth(
 }
 
 /**
- * Retrieve ascent/descent metrics for a font, cached by font string.
- *
- * Uses "Mg" as the representative string — capital M gives a reliable ascent
- * and lowercase g gives a reliable descent. Results are cached because the
- * same font string always produces identical metrics regardless of fontSize.
- *
- * Fallback: fontSize-based estimate when the bounding-box API is unavailable.
- */
-function getFontMetrics(font: string, fontSize: number): { ascent: number; descent: number } {
-  const cached = fontMetricsCache.get(font);
-  if (cached) return cached;
-
-  const ctx = getCtx();
-  if (!ctx) {
-    const fallback = Math.ceil(fontSize * HEIGHT_FALLBACK_FACTOR) / 2;
-    return { ascent: fallback, descent: fallback };
-  }
-
-  ctx.font = font;
-  const m = ctx.measureText('Mg');
-  const ascent = m.actualBoundingBoxAscent ?? m.fontBoundingBoxAscent ?? 0;
-  const descent = m.actualBoundingBoxDescent ?? m.fontBoundingBoxDescent ?? 0;
-
-  const metrics = {
-    ascent: Math.ceil(ascent),
-    descent: Math.ceil(descent),
-  };
-  fontMetricsCache.set(font, metrics);
-  return metrics;
-}
-
-/**
  * Measure the full bounding-box height of the font's rendered glyphs.
  *
  * Uses the cached font metrics (ascent + descent) measured against "Mg".
  * Falls back to a fontSize-based estimate when the bounding-box API is
  * unavailable (very old browsers).
  */
-export function measureTextHeight(font: string, fontSize: number): number {
-  const metrics = getFontMetrics(font, fontSize);
-  if (metrics.ascent > 0 && metrics.descent > 0) {
-    return metrics.ascent + metrics.descent;
+export function measureTextHeight(
+  font: string,
+  fontSize: number,
+  use: TextMeasurementUse = 'layout'
+): number {
+  const cached = fontMetricsCache.get(font);
+  if (typeof cached === 'number') return cached;
+  if (cached !== null || use === 'layout') {
+    const ctx = getCtx();
+    if (ctx) {
+      ctx.font = font;
+      const metrics = ctx.measureText('Mg');
+      const ascent = metrics.actualBoundingBoxAscent ?? metrics.fontBoundingBoxAscent;
+      const descent = metrics.actualBoundingBoxDescent ?? metrics.fontBoundingBoxDescent;
+      const height = Math.ceil(ascent) + Math.ceil(descent);
+      if (ascent > 0 && descent > 0 && Number.isFinite(height)) {
+        fontMetricsCache.set(font, height);
+        return height;
+      }
+      fontMetricsCache.set(font, null);
+    }
   }
   return Math.ceil(fontSize * HEIGHT_FALLBACK_FACTOR);
 }
