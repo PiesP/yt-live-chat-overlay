@@ -11,7 +11,7 @@ export const JA: Record<string, string> = {
   // ── Aria labels / misc ──
   'app.name': 'ライブチャットオーバーレイ',
   Paused: '一時停止',
-  'app.langChanged': 'インターフェース言語が変更されました: ',
+  'app.langChanged': 'インターフェース言語が変更されました: {language}',
 
   // ── Canvas connection status ──
   'status.connecting': '接続中…',

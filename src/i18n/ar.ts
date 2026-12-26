@@ -11,7 +11,7 @@ export const AR: Record<string, string> = {
   // ── Aria labels / misc ──
   'app.name': 'تراكب الدردشة المباشرة',
   Paused: 'متوقف مؤقتًا',
-  'app.langChanged': 'تم تغيير لغة الواجهة إلى: ',
+  'app.langChanged': 'تم تغيير لغة الواجهة إلى: {language}',
 
   // ── Canvas connection status ──
   'status.connecting': 'جارٍ الاتصال…',

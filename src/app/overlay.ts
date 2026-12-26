@@ -70,7 +70,7 @@ export class Overlay {
   /** rAF-based resize coalescing to avoid cascading updates during drag-resize. */
   private resizePending = false;
   private resizeRafId: number | null = null;
-  /** Aria-live region for announcing new chat messages to screen readers. */
+  private languageStatus: HTMLDivElement | null = null;
   private liveRegion: HTMLDivElement | null = null;
   /** Fixed-window batch timer for live region updates. */
   private liveRegionTimer: ReturnType<typeof setTimeout> | null = null;
@@ -249,6 +249,7 @@ export class Overlay {
       this.container.remove();
       this.container = null;
     }
+    this.languageStatus = null;
     this.liveRegion = null;
     this.pauseIndicatorEl = null;
 
@@ -288,6 +289,12 @@ export class Overlay {
     this.liveRegion.className = 'yt-live-chat-overlay-live-region';
     this.liveRegion.style.cssText = SCREEN_READER_CSS;
     this.container.appendChild(this.liveRegion);
+
+    // Announcements must not replace the retained chat transcript.
+    this.languageStatus = document.createElement('div');
+    this.languageStatus.setAttribute('role', 'status');
+    this.languageStatus.style.cssText = SCREEN_READER_CSS;
+    this.container.appendChild(this.languageStatus);
     if (this.isUserPaused) this.showPauseIndicator(true);
 
     // The player can act on Space before a bubbling document listener runs.
@@ -315,18 +322,13 @@ export class Overlay {
       const lang = getActiveLanguage();
       this.container.lang = lang;
       this.container.dir = lang === 'ar' ? 'rtl' : 'ltr';
-      this.container.setAttribute('aria-label', `${t('app.name')} — ${getLocalizedName(lang)}`);
-      this.announceLanguageChange(lang);
+      const name = getLocalizedName(lang);
+      this.container.setAttribute('aria-label', `${t('app.name')} — ${name}`);
+      this.liveRegion?.setAttribute('aria-label', t('chat.messages'));
+      if (this.languageStatus) {
+        this.languageStatus.textContent = t('app.langChanged').replace('{language}', name);
+      }
     }
-  }
-
-  /**
-   * Announce a language change to screen readers via the aria-live region.
-   */
-  private announceLanguageChange(lang: string): void {
-    if (!this.liveRegion) return;
-    const langName = getLocalizedName(lang);
-    this.liveRegion.textContent = `${t('app.langChanged')}${langName}`;
   }
 
   /**
@@ -567,6 +569,7 @@ export class Overlay {
     this.dimensionChangeCallbacks.clear();
     this.userPauseCallbacks.clear();
     this.isUserPaused = false;
+    this.languageStatus = null;
     this.liveRegion = null;
 
     // Prevent pending announcements from crossing runtime lifecycles.

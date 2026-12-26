@@ -11,7 +11,7 @@ export const ZH_CN: Record<string, string> = {
   // ── Aria labels / misc ──
   'app.name': '实时聊天覆盖层',
   Paused: '已暂停',
-  'app.langChanged': '界面语言已更改为：',
+  'app.langChanged': '界面语言已更改为：{language}',
 
   // ── Canvas connection status ──
   'status.connecting': '连接中…',

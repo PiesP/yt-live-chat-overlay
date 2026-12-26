@@ -11,7 +11,7 @@ export const ES: Record<string, string> = {
   // ── Aria labels / misc ──
   'app.name': 'Superposición de chat en vivo',
   Paused: 'Pausado',
-  'app.langChanged': 'Idioma de interfaz cambiado a: ',
+  'app.langChanged': 'Idioma de interfaz cambiado a: {language}',
 
   // ── Canvas connection status ──
   'status.connecting': 'Conectando…',
