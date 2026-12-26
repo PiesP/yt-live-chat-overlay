@@ -1518,7 +1518,7 @@ export class WorkerRenderer {
     for (const msg of this.activeMessages) {
       msg.pausedDuration += messagePauseAdjustment(msg, interval);
     }
-    WorkerRenderer.shiftLaneTimers(this.laneState, interval.durationMs);
+    shiftLaneTimersShared(this.laneState, interval.durationMs);
     this.entryPacing.shift(interval.durationMs);
     this.pauseStartTime = null;
     this.pauseIncludesUserPause = false;
@@ -1904,10 +1904,6 @@ export class WorkerRenderer {
       durationMs,
       speedTier
     );
-  }
-
-  private static shiftLaneTimers(state: LaneAllocationState, ms: number): void {
-    shiftLaneTimersShared(state, ms);
   }
 
   private get effectiveMotionMode(): WorkerConfig['danmakuMode'] {
