@@ -7,8 +7,10 @@ import {
   renderRegularMessage,
   renderSegment,
   type TextBitmapCache,
+  warmTextBitmapCache,
 } from '@renderer/canvas/shared';
 import { LaneAllocator, type LanePlacement } from '@renderer/layout/lane-allocator';
+import { getRegularContentBounds } from '@renderer/layout/row-geometry';
 import { estimateMessageDimensions } from '@renderer/shared';
 import {
   clearTextMeasurementCaches,
@@ -456,8 +458,40 @@ describe('complete ordinary row geometry', () => {
         'fallback',
         ctx as unknown as AnyCanvasContext
       )
-    ).toEqual({ above: 0, below: 45 });
+    ).toEqual({ above: 0, below: 45, estimated: true });
   });
+
+  it.each(['main', 'worker'] as const)(
+    'retries estimated %s row bounds during preparation and reuses them for drawing',
+    (renderer) => {
+      const ctx =
+        renderer === 'main'
+          ? createCanvas(100, 100).getContext('2d')!
+          : new OffscreenCanvas(100, 100).getContext('2d')!;
+      const chat = message('recover ink');
+      const font = 'bold 32px sans-serif';
+      let canMeasureInk = false;
+      const measure = vi.spyOn(ctx, 'measureText').mockImplementation(
+        (text) =>
+          ({
+            actualBoundingBoxAscent: text === chat.text ? (canMeasureInk ? 8 : Number.NaN) : 0,
+            actualBoundingBoxDescent: text === chat.text && canMeasureInk ? 24 : 18,
+          }) as TextMetrics
+      );
+
+      const estimated = getRegularContentBounds(chat, font, 32, ctx);
+      expect(estimated).toEqual({ above: 0, height: 45 });
+      expect(getRegularContentBounds(chat, font, 32, ctx, 'draw')).toBe(estimated);
+      expect(measure).toHaveBeenCalledTimes(2);
+
+      canMeasureInk = true;
+      const measured = getRegularContentBounds(chat, font, 32, ctx);
+      expect(measured).toEqual({ above: 8, height: 32 });
+      expect(getRegularContentBounds(chat, font, 32, ctx)).toBe(measured);
+      expect(getRegularContentBounds(chat, font, 32, ctx, 'draw')).toBe(measured);
+      expect(measure).toHaveBeenCalledTimes(3);
+    }
+  );
 
   it('keeps cached outlined combining-mark pixels identical to direct drawing', () => {
     const bitmaps = new Map<string, CanvasImageSource>();
@@ -492,5 +526,47 @@ describe('complete ordinary row geometry', () => {
     expect(cached.getContext('2d')!.getImageData(0, 0, 400, 200).data).toEqual(
       direct.getContext('2d')!.getImageData(0, 0, 400, 200).data
     );
+  });
+
+  it('draws combining marks directly until valid ink metrics can seed the bitmap cache', () => {
+    const canvas = createCanvas(400, 200);
+    const ctx = canvas.getContext('2d')!;
+    const text = 'a\u0301\u0308\u030d\u0302\u0304\u0305';
+    const bitmaps = new Map<string, CanvasImageSource>();
+    const cache: TextBitmapCache = {
+      get: (key) => bitmaps.get(key),
+      set: (key, value) => {
+        bitmaps.set(key, value);
+        return true;
+      },
+    };
+    const measureText = ctx.measureText.bind(ctx);
+    let canMeasureInk = false;
+    const measure = vi
+      .spyOn(ctx, 'measureText')
+      .mockImplementation((value) =>
+        canMeasureInk
+          ? measureText(value)
+          : ({ width: 20, actualBoundingBoxAscent: Number.NaN } as TextMetrics)
+      );
+    const draw = () =>
+      renderSegment(ctx, text, 20, 40, '#ffffff', 32, 2, 1, cache, (size) =>
+        getFontString(size, 'bold', family)
+      );
+
+    draw();
+    expect(bitmaps.size).toBe(0);
+    const directPixels = ctx.getImageData(0, 0, 400, 200).data;
+    draw();
+    expect(measure).toHaveBeenCalledOnce();
+    expect(bitmaps.size).toBe(0);
+
+    canMeasureInk = true;
+    warmTextBitmapCache(text, 32, 'bold', family, '#ffffff', 2, 1, cache, ctx);
+    expect(bitmaps.size).toBe(1);
+    ctx.clearRect(0, 0, 400, 200);
+    draw();
+    expect(measure).toHaveBeenCalledTimes(2);
+    expect(ctx.getImageData(0, 0, 400, 200).data).toEqual(directPixels);
   });
 });

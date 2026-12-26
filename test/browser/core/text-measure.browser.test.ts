@@ -9,6 +9,7 @@ import {
   clearTextMeasurementCaches,
   getFontString,
   measureBoundingBoxWidth,
+  measureTextHeight,
   measureTextWidth,
   registerTextMeasureCallback,
 } from '@renderer/text-measure';
@@ -316,7 +317,7 @@ describe('text measurement caches', () => {
     }
   });
 
-  it('keeps renderer dimensions finite and cached when Canvas ink bounds are invalid', async () => {
+  it('caches the finite advance width when vertical ink bounds are unavailable', async () => {
     const measureText = vi.fn((text: string) => {
       if (text === 'Mg') {
         return {
@@ -356,9 +357,42 @@ describe('text measurement caches', () => {
       });
       expect(cached).toEqual(first);
       expect(Object.values(first).every(Number.isFinite)).toBe(true);
-      expect(measureText.mock.calls.map(([text]) => text)).toEqual(['hello', 'Mg国한Ágj', 'hello']);
+      expect(measureText.mock.calls.map(([text]) => text)).toEqual([
+        'hello',
+        'Mg国한Ágj',
+        'hello',
+        'Mg国한Ágj',
+        'hello',
+      ]);
     } finally {
       measureTextSpy.mockRestore();
+      clearTextMeasurementCaches();
+    }
+  });
+
+  it('retries unavailable font metrics during layout and caches the validated height', () => {
+    const measure = vi.spyOn(CanvasRenderingContext2D.prototype, 'measureText');
+    measure.mockReturnValue({
+      actualBoundingBoxAscent: Infinity,
+      actualBoundingBoxDescent: 2,
+    } as TextMetrics);
+    const font = '16px sans-serif';
+    try {
+      clearTextMeasurementCaches();
+      expect(measureTextHeight(font, 16)).toBe(18);
+      expect(measureTextHeight(font, 16, 'draw')).toBe(18);
+      expect(measure).toHaveBeenCalledOnce();
+
+      measure.mockReturnValue({
+        actualBoundingBoxAscent: 9.2,
+        actualBoundingBoxDescent: 2.5,
+      } as TextMetrics);
+      expect(measureTextHeight(font, 16)).toBe(13);
+      expect(measureTextHeight(font, 16)).toBe(13);
+      expect(measureTextHeight(font, 16, 'draw')).toBe(13);
+      expect(measure).toHaveBeenCalledTimes(2);
+    } finally {
+      measure.mockRestore();
       clearTextMeasurementCaches();
     }
   });

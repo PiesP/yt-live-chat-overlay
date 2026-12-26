@@ -6,6 +6,7 @@ import {
   getFontString,
   getTextMeasurementGeneration,
   measureTextTopBounds,
+  type TextMeasurementUse,
 } from '@renderer/text-measure';
 import { rendererLayout } from '@util/design-tokens';
 
@@ -29,6 +30,7 @@ const contentBounds = new WeakMap<
     fontSize: number;
     text: string;
     generation: number;
+    estimated: boolean;
     bounds: { height: number; above: number };
   }
 >();
@@ -38,7 +40,8 @@ export function getRegularContentBounds(
   message: ContentLike,
   font: string,
   fontSize: number,
-  context?: MeasureContext
+  context?: MeasureContext,
+  use: TextMeasurementUse = 'layout'
 ): { height: number; above: number } {
   const text = message.content.length ? '' : message.text;
   const generation = getTextMeasurementGeneration();
@@ -48,12 +51,14 @@ export function getRegularContentBounds(
     cached.font === font &&
     cached.fontSize === fontSize &&
     cached.text === text &&
-    cached.generation === generation
+    cached.generation === generation &&
+    (!cached.estimated || use === 'draw')
   )
     return cached.bounds;
-  const base = measureTextTopBounds(font, fontSize, undefined, context);
+  const base = measureTextTopBounds(font, fontSize, undefined, context, use);
   let above = base.above;
   let below = base.below;
+  let estimated = base.estimated === true;
   const texts = message.content.length
     ? message.content.map((segment) =>
         segment.type === 'text'
@@ -63,15 +68,18 @@ export function getRegularContentBounds(
     : [message.text];
   for (const text of texts) {
     if (!text) continue;
-    const bounds = measureTextTopBounds(font, fontSize, text, context);
+    const bounds = measureTextTopBounds(font, fontSize, text, context, use);
     above = Math.max(above, bounds.above);
     below = Math.max(below, bounds.below);
+    estimated ||= bounds.estimated === true;
   }
   const emojiHeight = message.content.some((segment) => segment.type === 'emoji')
     ? Math.round(fontSize * rendererLayout.emojiSize)
     : 0;
   const bounds = { height: Math.max(1, above + below, emojiHeight), above };
-  contentBounds.set(message.content, { font, fontSize, text, generation, bounds });
+  // Retain the prepared row envelope while it is being drawn. The next
+  // layout pass can replace an estimate once real ink metrics are available.
+  contentBounds.set(message.content, { font, fontSize, text, generation, estimated, bounds });
   return bounds;
 }
 

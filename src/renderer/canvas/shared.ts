@@ -32,6 +32,7 @@ import {
   measureTextHeight,
   measureTextTopBounds,
   measureTextWidth,
+  type TextMeasurementUse,
 } from '@renderer/text-measure';
 import { splitGraphemeClusters as splitGraphemeClustersInternal } from '@renderer/text-segmentation';
 import { AUTHOR_PHOTO_SHADOW, rendererLayout, spacing } from '@util/design-tokens';
@@ -60,6 +61,10 @@ export interface ImageCacheLike<T = unknown> {
 }
 
 const MAX_TEXT_BITMAP_DIMENSION = 8192;
+const MAX_BITMAP_MEASUREMENT_FAILURES = 512;
+// Failed probes suppress repeated work while drawing on this context.
+// Prewarming tries again, and a new measurement generation permits a new probe.
+const failedBitmapMeasurements = new WeakMap<AnyCanvasContext, Map<string, number>>();
 /** Weak metadata follows the cached bitmap's lifetime without retaining it. */
 const bitmapTopInsets = new WeakMap<object, number>();
 const bitmapLeftInsets = new WeakMap<object, number>();
@@ -524,7 +529,8 @@ export function prepareWrappedContent(
   fontSize: number,
   measureTextFn: (text: string, direction?: TextDirection) => number,
   context?: Parameters<typeof measureTextTopBounds>[3],
-  outlineWidthPx = 0
+  outlineWidthPx = 0,
+  use: TextMeasurementUse = 'layout'
 ): PreparedWrappedContent {
   const emojiSize = Math.round(fontSize * rendererLayout.emojiSize);
   const measure = (text: string): number => measureTextFn(text, resolveTextDirection(text));
@@ -586,7 +592,7 @@ export function prepareWrappedContent(
       ),
     visibleWidth
   );
-  const base = measureTextTopBounds(font, fontSize, undefined, context);
+  const base = measureTextTopBounds(font, fontSize, undefined, context, use);
   let above = base.above;
   let below = base.below;
   for (const line of visualLines) {
@@ -595,7 +601,7 @@ export function prepareWrappedContent(
       if (!text) continue;
       // An image may fail after preparation, so reserve the visible fallback's
       // ink even while the bitmap is currently available in one renderer.
-      const bounds = measureTextTopBounds(font, fontSize, text, context);
+      const bounds = measureTextTopBounds(font, fontSize, text, context, use);
       above = Math.max(above, bounds.above);
       below = Math.max(below, bounds.below);
     }
@@ -603,7 +609,7 @@ export function prepareWrappedContent(
   const requiredStrokeInset = Math.ceil(Math.max(0, outlineWidthPx) / 2);
   const contentLineHeight = Math.max(
     1,
-    Math.ceil(measureTextHeight(font, fontSize)),
+    Math.ceil(measureTextHeight(font, fontSize, use)),
     above + below,
     emojiSize
   );
@@ -836,38 +842,47 @@ function cacheTextBitmap(
   if (!ctx) return;
 
   ctx.save();
-  ctx.font = font;
-  ctx.direction = direction;
-  ctx.textAlign = 'left';
-  // Canvas resize/reset leaves the source context on the default alphabetic
-  // baseline. Measure with the same baseline used by the cached bitmap so
-  // Latin glyphs with little or no descent still receive their full height.
-  ctx.textBaseline = 'top';
-  const metrics = ctx.measureText(text);
+  let metrics: TextMetrics;
+  try {
+    ctx.font = font;
+    ctx.direction = direction;
+    ctx.textAlign = 'left';
+    // Measure with the same baseline used to draw into the cached bitmap.
+    ctx.textBaseline = 'top';
+    metrics = ctx.measureText(text);
+  } finally {
+    ctx.restore();
+  }
+  const { actualBoundingBoxLeft: left, actualBoundingBoxAscent: ascent } = metrics;
+  let failures = failedBitmapMeasurements.get(ctx);
+  if (
+    !Number.isFinite(left) ||
+    !Number.isFinite(metrics.actualBoundingBoxRight) ||
+    !Number.isFinite(ascent) ||
+    !Number.isFinite(metrics.actualBoundingBoxDescent)
+  ) {
+    if (!failures) {
+      failures = new Map();
+      failedBitmapMeasurements.set(ctx, failures);
+    }
+    if (!failures.has(key) && failures.size >= MAX_BITMAP_MEASUREMENT_FAILURES) {
+      const oldest = failures.keys().next().value;
+      if (oldest !== undefined) failures.delete(oldest);
+    }
+    failures.set(key, getTextMeasurementGeneration());
+    return;
+  }
+  failures?.delete(key);
+
   const textWidth = measureBoundingBoxWidth(metrics);
   // Reserve extra bitmap width for positive letter spacing between code points.
   const lsPx = parseFloat(letterSpacing) || 0;
   const lsExtraWidth = lsPx > 0 ? Math.ceil(Math.max(0, [...text].length - 1) * lsPx) : 0;
-  const bitmapPadding =
-    Math.ceil(strokeWidth / 2) +
-    1 +
-    (Number.isFinite(metrics.actualBoundingBoxLeft)
-      ? Math.ceil(Math.max(0, metrics.actualBoundingBoxLeft))
-      : 0);
+  const bitmapPadding = Math.ceil(strokeWidth / 2) + 1 + Math.ceil(Math.max(0, left));
   const width = Math.ceil(textWidth + bitmapPadding * 2 + lsExtraWidth);
-  const above = Number.isFinite(metrics.actualBoundingBoxAscent)
-    ? Math.max(0, Math.ceil(metrics.actualBoundingBoxAscent))
-    : 0;
-  const bitmapTextHeight =
-    Number.isFinite(metrics.actualBoundingBoxAscent) &&
-    Number.isFinite(metrics.actualBoundingBoxDescent)
-      ? getSafeTextHeight(metrics, fontSize)
-      : (() => {
-          const bounds = measureTextTopBounds(font, fontSize, text, ctx);
-          return bounds.above + bounds.below;
-        })();
+  const above = Math.max(0, Math.ceil(ascent));
+  const bitmapTextHeight = getSafeTextHeight(metrics, fontSize);
   const height = Math.ceil(bitmapTextHeight + bitmapPadding * 2);
-  ctx.restore();
 
   // Match the current canvas backing-store density. The caller includes this
   // normalized value in the cache identity so a resize cannot reuse a bitmap
@@ -989,38 +1004,27 @@ export function renderSegment(
   if (outlineWidthPx > 0 && outlineOpacity > 0 && text.length >= 3) {
     const dpr = getCanvasDpr(ctx);
     const key = `${font}|dpr:${dpr}|${direction}|${text}|${color}|${Math.round(strokeWidth)}|${outlineClass}|${letterSpacing}`;
-    const bitmap = textBitmapCache.get(key);
+    let bitmap = textBitmapCache.get(key);
+    if (!bitmap && failedBitmapMeasurements.get(ctx)?.get(key) !== getTextMeasurementGeneration()) {
+      cacheTextBitmap(
+        key,
+        text,
+        font,
+        fontSize,
+        color,
+        strokeWidth,
+        strokeColor,
+        ctx,
+        dpr,
+        textBitmapCache,
+        letterSpacing,
+        direction
+      );
+
+      bitmap = textBitmapCache.get(key);
+    }
     if (bitmap) {
       drawBitmapAtCssSize(ctx, bitmap, x, y, bitmapLeftInsets.get(bitmap) ?? bitmapOriginInset);
-      return;
-    }
-
-    // Cache miss — render to offscreen canvas and cache
-    cacheTextBitmap(
-      key,
-      text,
-      font,
-      fontSize,
-      color,
-      strokeWidth,
-      strokeColor,
-      ctx,
-      dpr,
-      textBitmapCache,
-      letterSpacing,
-      direction
-    );
-
-    // Immediately use the freshly cached bitmap to avoid fallthrough overhead
-    const freshBitmap = textBitmapCache.get(key);
-    if (freshBitmap) {
-      drawBitmapAtCssSize(
-        ctx,
-        freshBitmap,
-        x,
-        y,
-        bitmapLeftInsets.get(freshBitmap) ?? bitmapOriginInset
-      );
       return;
     }
   }
@@ -1189,7 +1193,8 @@ function renderContentSegments(
     { text: '', content: segments },
     font,
     fontSize,
-    ctx
+    ctx,
+    'draw'
   ).height;
   const emojiY = y - textAbove + Math.round((textHeight - emojiSize) / 2);
   const visualPieces = resolveScrollingContent(
@@ -1577,7 +1582,8 @@ export function renderRegularMessage(
         { text: message.author, content: [] },
         getFontString(authorFontSize, fontWeight as FontWeight, fontFamily),
         authorFontSize,
-        ctx
+        ctx,
+        'draw'
       )
     );
     textY += spacing.xs;
@@ -1608,7 +1614,13 @@ export function renderRegularMessage(
     ctx.restore();
     return;
   }
-  const textAbove = getRegularContentBounds(displayed, getFontFn(fontSize), fontSize, ctx).above;
+  const textAbove = getRegularContentBounds(
+    displayed,
+    getFontFn(fontSize),
+    fontSize,
+    ctx,
+    'draw'
+  ).above;
   textY += textAbove;
 
   if (overrideText) {
@@ -1712,7 +1724,8 @@ export function renderWrappedContentSegments<
       fontSize,
       measureWrappedText,
       ctx,
-      outlineWidthPx
+      outlineWidthPx,
+      'draw'
     );
   const visibleLineCount = layout.lines.length;
   if (visibleLineCount === 0) {

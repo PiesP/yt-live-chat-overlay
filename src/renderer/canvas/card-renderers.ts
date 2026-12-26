@@ -195,7 +195,7 @@ function renderCardHeaderTag(
       getFontFn
     );
 
-  const headerHeight = measureTextHeight(headerFont, headerFontSize);
+  const headerHeight = measureTextHeight(headerFont, headerFontSize, 'draw');
   return tagY + headerHeight + (config.headerTag.marginBottom ?? 0);
 }
 
@@ -236,7 +236,7 @@ function renderCardBadge(
   // renderSegment always uses textBaseline='top' (bitmap cache + fallback),
   // so we must compute the Y coordinate for top-aligned text that is
   // visually centered within the badge rectangle.
-  const textHeight = measureTextHeight(badgeFont, badgeFontSize);
+  const textHeight = measureTextHeight(badgeFont, badgeFontSize, 'draw');
   const textY = y + (badgeHeight - textHeight) / 2;
   ctx.textBaseline = 'top';
   ctx.textAlign = 'left';
