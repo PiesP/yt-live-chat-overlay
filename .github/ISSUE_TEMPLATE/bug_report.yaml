@@ -5,8 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for taking the time to report a bug.
-        Please provide as much detail as possible so we can reproduce and fix it.
+        Describe the problem and how to reproduce it. Please do not submit patches.
 
   - type: input
     id: summary
