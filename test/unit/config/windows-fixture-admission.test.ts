@@ -8,6 +8,8 @@ import { describe, expect, it } from 'vite-plus/test';
 import * as profileModule from '../../../validation/windows/profile.ts';
 
 const {
+  emptyPaidCardSession,
+  readPaidCardInk,
   exactDeclaredMessageIdsReady,
   installFixtureWorkerProbe,
   readFixtureAdmissionDiagnostic,
@@ -16,6 +18,63 @@ const {
 } = profileModule;
 
 const ids = ['ko', 'ja', 'rtl', 'emoji', 'paid', 'member'];
+
+describe('isolated Super Chat fixture', () => {
+  it('keeps earlier message IDs, active allocations and queued messages out of the probe', () => {
+    const lines = [
+      'Rcvd: 0 | Alloc: 0 | Shown≥0 | Uncertain: 0',
+      'Queue: 0 | Burst: normal',
+      'Active: 0 | Lane: 0%',
+    ];
+    let previousMessage = false;
+    const ready = runInNewContext('(' + emptyPaidCardSession.toString() + ')', {
+      window: { __ytChatOverlay: { getSettings: () => ({ enabled: true }) } },
+      document: {
+        querySelector: (selector: string) =>
+          selector.endsWith('canvas') || previousMessage ? {} : null,
+        querySelectorAll: () => lines.map((textContent) => ({ textContent })),
+      },
+    });
+    expect(ready()).toBe(true);
+    previousMessage = true;
+    expect(ready()).toBe(false);
+    previousMessage = false;
+    for (const [index, stale] of [
+      [0, 'Rcvd: 1 | Alloc: 6 | Shown≥3 | Uncertain: 0'],
+      [1, 'Queue: 1 | Burst: normal'],
+      [2, 'Active: 1 | Lane: 1%'],
+    ] as const) {
+      const old = lines[index] ?? '';
+      lines[index] = stale;
+      expect(ready()).toBe(false);
+      lines[index] = old;
+    }
+    expect(ready()).toBe(true);
+  });
+
+  it('requires a fresh cache draw and counts alpha above the threshold outside the card', () => {
+    const rect = { left: 1, right: 5, top: 1, bottom: 6 };
+    let alpha = 8;
+    class Canvas {
+      width = 7;
+      height = 8;
+      getContext() {
+        return {
+          getImageData: (x: number) => ({ data: x === 3 ? [20, 30, 180, 255] : [0, 0, 0, alpha] }),
+        };
+      }
+    }
+    const probe = runInNewContext('(' + readPaidCardInk.toString() + ')', {
+      HTMLCanvasElement: Canvas,
+      window: { __ytAcceptancePaidCardProbe: { cachedBitmapDraws: 2, rects: [rect] } },
+      document: { querySelector: () => new Canvas() },
+    });
+    expect(probe(2)).toBeNull();
+    expect(probe(1)).toMatchObject({ cachedBitmapDraws: 1, outsideAlphaPixels: 0, rect });
+    alpha = 9;
+    expect(probe(1)).toMatchObject({ outsideAlphaPixels: 1 });
+  });
+});
 
 describe('installed Windows fixture admission', () => {
   it('waits for the exact duplicate-free declared ID set regardless of activation order', () => {

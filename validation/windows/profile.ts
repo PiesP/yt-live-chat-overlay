@@ -1262,6 +1262,49 @@ async function configureThroughSettingsUi(
   return { defaultPreviewState, compactPreviewState, localizedPreviewState, interactionState };
 }
 
+export function emptyPaidCardSession(): boolean {
+  const lines = Array.from(
+    document.querySelectorAll('#yt-chat-overlay-debug > div'),
+    (element) => element.textContent ?? ''
+  );
+  return Boolean(
+    window.__ytChatOverlay?.getSettings().enabled &&
+    document.querySelector('#yt-live-chat-overlay canvas') &&
+    !document.querySelector('#yt-live-chat-overlay .yt-live-chat-overlay-live-region > p') &&
+    /^(?:Rcvd: 0 \| Alloc: 0 \| Shown≥0 \| Uncertain: 0|Rcvd: 0 \| Rndr: 0)$/u.test(
+      lines[0] ?? ''
+    ) &&
+    lines.some((line) => line.startsWith('Queue: 0 |')) &&
+    lines.some((line) => line.startsWith('Active: 0 |'))
+  );
+}
+
+export function readPaidCardInk(before: number) {
+  const element = document.querySelector('#yt-live-chat-overlay canvas');
+  const probe = window.__ytAcceptancePaidCardProbe;
+  if (!(element instanceof HTMLCanvasElement) || !probe || probe.cachedBitmapDraws <= before)
+    return null;
+  const context = element.getContext('2d');
+  if (!context) return null;
+  const candidates = probe.rects.filter((rect) => {
+    const x = Math.floor((rect.left + rect.right) / 2);
+    const y = Math.floor(rect.top) + 2;
+    if (x < 0 || x >= element.width || y < 0 || y >= element.height) return false;
+    const [red, green, blue, alpha] = context.getImageData(x, y, 1, 1).data;
+    return (alpha ?? 0) >= 128 && (blue ?? 0) > (green ?? 0) + 10 && (blue ?? 0) > (red ?? 0) + 10;
+  });
+  const rect = candidates[0];
+  if (candidates.length !== 1 || !rect) return null;
+  const startX = Math.min(element.width, Math.ceil(rect.right) + 1);
+  const startY = Math.max(0, Math.floor(rect.top));
+  const endY = Math.min(element.height, Math.ceil(rect.bottom));
+  if (startX >= element.width || startY >= endY) return null;
+  const pixels = context.getImageData(startX, startY, element.width - startX, endY - startY).data;
+  let outsideAlphaPixels = 0;
+  for (let i = 3; i < pixels.length; i += 4) if ((pixels[i] ?? 0) > 8) outsideAlphaPixels++;
+  return { cachedBitmapDraws: probe.cachedBitmapDraws - before, outsideAlphaPixels, rect };
+}
+
 async function verifyIsolatedPaidCardInk(page: Page, output: string) {
   const previousSettings = await page.evaluate(() => {
     const settings = window.__ytChatOverlay?.getSettings?.();
@@ -1272,16 +1315,47 @@ async function verifyIsolatedPaidCardInk(page: Page, output: string) {
       showSuperChatAmount: settings.showSuperChatAmount,
     };
   });
-  await page.evaluate(async () => {
-    const app = window.__ytChatOverlay;
-    if (!app?.restartRuntime || !app.applySettings)
-      throw new Error('Runtime restart hook is unavailable');
-    app.applySettings({
-      danmakuMode: 'top',
-      showAuthor: { ...app.getSettings().showAuthor, superChat: false },
-      showSuperChatAmount: false,
+  // A same-watch restart carries pending messages, including replay after a visual
+  // settings change. Retire the old session before changing either fixture's layout.
+  const startEmptySession = async (settings: typeof previousSettings) => {
+    await page.evaluate(() => {
+      const app = window.__ytChatOverlay;
+      if (!app?.getSettings().enabled) throw new Error('Expected an active overlay');
+      app.applySettings({ enabled: false });
     });
-    await app.restartRuntime();
+    await page
+      .locator('#yt-live-chat-overlay canvas')
+      .waitFor({ state: 'detached', timeout: 5_000 });
+    await Promise.all([
+      page.waitForEvent('console', {
+        predicate: (message) =>
+          message.type() === 'info' &&
+          message.text().includes('[RuntimeManager] runtime.session.started'),
+        timeout: 15_000,
+      }),
+      page.evaluate((layout) => {
+        const app = window.__ytChatOverlay;
+        if (!app || app.getSettings().enabled) throw new Error('Overlay did not retire');
+        app.applySettings({ ...layout, enabled: true });
+      }, settings),
+    ]);
+    await page.waitForFunction(emptyPaidCardSession, undefined, { timeout: 10_000 });
+    const actual = await page.evaluate(() => {
+      const current = window.__ytChatOverlay?.getSettings();
+      return {
+        danmakuMode: current?.danmakuMode,
+        showAuthor: current?.showAuthor,
+        showSuperChatAmount: current?.showSuperChatAmount,
+      };
+    });
+    assert.deepEqual(actual, settings, 'Unexpected isolated fixture settings');
+  };
+  await startEmptySession({
+    danmakuMode: 'top',
+    showAuthor: { ...previousSettings.showAuthor, superChat: false },
+    showSuperChatAmount: false,
+  });
+  await page.evaluate(() => {
     if (window.__ytAcceptancePaidCardProbe) window.__ytAcceptancePaidCardProbe.rects.length = 0;
   });
   const paused = page.locator('#yt-live-chat-overlay').getByText('Paused', { exact: true });
@@ -1305,42 +1379,9 @@ async function verifyIsolatedPaidCardInk(page: Page, output: string) {
       document.querySelector('#yt-chat-overlay-debug > div')?.textContent ?? ''
     )
   );
-  const resultHandle = await page.waitForFunction(
-    (before) => {
-      const element = document.querySelector('#yt-live-chat-overlay canvas');
-      const probe = window.__ytAcceptancePaidCardProbe;
-      if (!(element instanceof HTMLCanvasElement) || !probe || probe.cachedBitmapDraws <= before)
-        return null;
-      const context = element.getContext('2d');
-      if (!context) return null;
-      const candidates = probe.rects.filter((rect) => {
-        const x = Math.floor((rect.left + rect.right) / 2);
-        const y = Math.floor(rect.top) + 2;
-        if (x < 0 || x >= element.width || y < 0 || y >= element.height) return false;
-        const [red, green, blue, alpha] = context.getImageData(x, y, 1, 1).data;
-        return (
-          (alpha ?? 0) >= 128 && (blue ?? 0) > (green ?? 0) + 10 && (blue ?? 0) > (red ?? 0) + 10
-        );
-      });
-      const rect = candidates[0];
-      if (candidates.length !== 1 || !rect) return null;
-      const startX = Math.min(element.width, Math.ceil(rect.right) + 1);
-      const startY = Math.max(0, Math.floor(rect.top));
-      const endY = Math.min(element.height, Math.ceil(rect.bottom));
-      if (startX >= element.width || startY >= endY) return null;
-      const pixels = context.getImageData(
-        startX,
-        startY,
-        element.width - startX,
-        endY - startY
-      ).data;
-      let outsideAlphaPixels = 0;
-      for (let i = 3; i < pixels.length; i += 4) if ((pixels[i] ?? 0) > 8) outsideAlphaPixels++;
-      return { cachedBitmapDraws: probe.cachedBitmapDraws - before, outsideAlphaPixels, rect };
-    },
-    previousDraws,
-    { timeout: 10_000 }
-  );
+  const resultHandle = await page.waitForFunction(readPaidCardInk, previousDraws, {
+    timeout: 10_000,
+  });
   const result = await resultHandle.jsonValue();
   await resultHandle.dispose();
   assert(result, 'Isolated outlined Super Chat probe returned no result');
@@ -1360,13 +1401,7 @@ async function verifyIsolatedPaidCardInk(page: Page, output: string) {
     path: join(output, 'yt-paid-card-ink.png'),
     animations: 'disabled',
   });
-  await page.evaluate(async (settings) => {
-    const app = window.__ytChatOverlay;
-    if (!app?.applySettings || !app.restartRuntime)
-      throw new Error('Runtime restart hook is unavailable');
-    app.applySettings(settings);
-    await app.restartRuntime();
-  }, previousSettings);
+  await startEmptySession(previousSettings);
   return { ...result, accessibleMessageId };
 }
 

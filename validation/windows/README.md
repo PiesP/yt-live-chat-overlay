@@ -549,6 +549,11 @@ preview, Canvas, and page. The injected userscript fixture selects the main-thre
 and additionally captures `yt-paid-card-ink.png`: an isolated outlined Super Chat body must
 use cached bitmap rendering without ink beyond its right card boundary. Author and amount
 labels are hidden for that check so they cannot satisfy the cached-body assertion.
+Changing visual settings can replay queued chat on a same-watch restart. Before
+the ink check and again before sustained viewing, the fixture disables the overlay,
+waits for the old Canvas to detach, then enables it with the next layout. It
+requires a new session start, empty message and rendering counters, an empty
+queue and the expected settings before injecting the next messages.
 A missing artifact, failed readiness assertion, page error, console error, or incomplete
 render rejects the run.
 The initial chat check waits for all six declared IDs exactly, regardless of
