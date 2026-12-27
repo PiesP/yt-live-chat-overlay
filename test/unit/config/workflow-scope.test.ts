@@ -194,6 +194,21 @@ describe('workflow change classification', () => {
     });
   });
 
+  it.each([
+    'workflow-decision/action.yaml',
+    'workflow-decision/index.mjs',
+    'workflow-decision/decision.ts',
+    'validate-semgrep-sarif/index.mjs',
+    'validate-semgrep-sarif/validate.ts',
+  ])('selects quality, unit, and both CodeQL scopes for the local Action %s', (file) => {
+    expect(classify([`.github/actions/${file}`])).toMatchObject({
+      quality: true,
+      unit: true,
+      codeql_actions: true,
+      codeql_javascript: true,
+    });
+  });
+
   it('routes reviewed scanner metadata changes', () => {
     expect(classify(['scripts/ci/pinned-tools.json'])).toMatchObject({
       osv: true,

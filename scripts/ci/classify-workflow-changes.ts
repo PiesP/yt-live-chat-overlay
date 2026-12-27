@@ -108,7 +108,15 @@ export function classifyWorkflowChanges(
     } else if (path.startsWith('.github/workflows/')) {
       mark('quality', 'unit', 'semgrep', 'codeql_actions', 'pinned_tools');
     } else if (path.startsWith('.github/actions/')) {
-      mark('quality', 'unit', 'build', 'semgrep', 'codeql_actions', 'pinned_tools');
+      mark(
+        'quality',
+        'unit',
+        'build',
+        'semgrep',
+        'codeql_actions',
+        'codeql_javascript',
+        'pinned_tools'
+      );
     } else if (path === '.github/settings.yml') {
       mark('quality', 'unit', 'semgrep', 'codeql_actions');
     } else if (
