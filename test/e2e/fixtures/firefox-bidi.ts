@@ -7,12 +7,14 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { firefox } from '@playwright/test';
-import puppeteer, {
-  type Browser,
-  type ConsoleMessage,
-  type HTTPRequest,
-  type Page,
-} from 'puppeteer-core';
+
+import {
+  connectFirefoxBidiSocket,
+  FirefoxBidiCommandTimeout,
+  FirefoxBidiConnection,
+  FirefoxBidiProtocolError,
+  readFirefoxLog,
+} from '../../../validation/windows/firefox-bidi.ts';
 
 const STARTUP_TIMEOUT_MS = 15_000;
 const COMMAND_TIMEOUT_MS = 15_000;
@@ -128,7 +130,10 @@ export async function cleanupFirefoxProfile(
   }
 }
 
-type FirefoxBrowserCleanup = Pick<Browser, 'close' | 'uninstallExtension'>;
+interface FirefoxBrowserCleanup {
+  close(): Promise<void>;
+  uninstallExtension(extensionId: string): Promise<void>;
+}
 
 export async function closeFirefoxResources(
   browser: FirefoxBrowserCleanup,
@@ -212,47 +217,202 @@ function waitForEndpoint(child: ChildProcess, readStderr: () => string): Promise
   });
 }
 
+type MockYouTubeOptions = Parameters<FirefoxBidiSession['serveMockYouTube']>[0];
+
+function mockYouTubeResponse(url: URL, navigation: boolean, options: MockYouTubeOptions) {
+  let body: string | undefined;
+  let contentType: string;
+  if (navigation) {
+    const isWatchPage = url.pathname === '/watch' || url.pathname.startsWith('/live/');
+    body = isWatchPage ? options.watchHtml : options.nonWatchHtml;
+    contentType = 'text/html; charset=utf-8';
+  } else if (url.pathname.startsWith('/youtubei/v1/live_chat/')) {
+    body = options.chatResponseJson;
+    contentType = 'application/json; charset=utf-8';
+  } else {
+    contentType = '';
+  }
+  if (body === undefined) return { statusCode: 204, reasonPhrase: 'No Content' };
+  return {
+    statusCode: 200,
+    reasonPhrase: 'OK',
+    headers: [{ name: 'content-type', value: { type: 'string', value: contentType } }],
+    body: { type: 'string', value: body },
+  };
+}
+
+export async function respondToFirefoxMockRequest(
+  connection: Pick<FirefoxBidiConnection, 'command'>,
+  params: Record<string, unknown>,
+  options: MockYouTubeOptions
+): Promise<void> {
+  const data = params.request;
+  if (
+    typeof data !== 'object' ||
+    data === null ||
+    !('request' in data) ||
+    typeof data.request !== 'string' ||
+    !('url' in data) ||
+    typeof data.url !== 'string'
+  ) {
+    throw new Error('network.beforeRequestSent contained malformed request data');
+  }
+
+  const request = data.request;
+  const url = new URL(data.url);
+  const response =
+    url.hostname === 'www.youtube.com'
+      ? mockYouTubeResponse(url, typeof params.navigation === 'string', options)
+      : undefined;
+  try {
+    await connection.command(response ? 'network.provideResponse' : 'network.continueRequest', {
+      request,
+      ...response,
+    });
+  } catch (error: unknown) {
+    // The request came from a blocked event, but Firefox can retire it before processing our reply.
+    if (
+      !(error instanceof FirefoxBidiProtocolError) ||
+      error.code !== 'no such request' ||
+      error.message !== `no such request: Blocked request with id ${request} not found`
+    ) {
+      throw error;
+    }
+  }
+}
+
+function consoleArgument(argument: unknown): unknown {
+  if (typeof argument !== 'object' || argument === null || !('type' in argument)) return undefined;
+  const value = 'value' in argument ? argument.value : undefined;
+  switch (argument.type) {
+    case 'array':
+    case 'set': {
+      if (!Array.isArray(value)) return undefined;
+      const entries = value.map(consoleArgument);
+      return argument.type === 'set' ? new Set(entries) : entries;
+    }
+    case 'map':
+    case 'object': {
+      if (!Array.isArray(value)) return undefined;
+      const entries = value.map(
+        ([key, entry]: [unknown, unknown]) =>
+          [typeof key === 'string' ? key : consoleArgument(key), consoleArgument(entry)] as const
+      );
+      return argument.type === 'map' ? new Map(entries) : Object.fromEntries(entries);
+    }
+    case 'null':
+      return null;
+    case 'number':
+      return Number(value);
+    case 'bigint':
+      return BigInt(value as string);
+    case 'date':
+      return new Date(value as string);
+    case 'regexp': {
+      const { pattern, flags } = value as { pattern: string; flags: string };
+      return new RegExp(pattern, flags);
+    }
+    case 'promise':
+      return {};
+    case 'boolean':
+    case 'string':
+      return value;
+    default:
+      return undefined;
+  }
+}
+
+const consoleGroups: ReadonlyMap<string, string> = new Map([
+  ['group', 'startGroup'],
+  ['groupCollapsed', 'startGroupCollapsed'],
+  ['groupEnd', 'endGroup'],
+]);
+
+class FirefoxFixtureConnection extends FirefoxBidiConnection {
+  async closeBrowser(): Promise<void> {
+    try {
+      if (this.connected) await this.command('browser.close');
+    } finally {
+      this.detachSocket();
+      this.socket.close();
+    }
+  }
+}
+
 class FirefoxBidiSessionImpl implements FirefoxBidiSession {
   readonly pageErrors: string[] = [];
   readonly pageLogs: Array<{ args?: unknown; level: string; text: string }> = [];
   private closed = false;
   private extensionId: string | null = null;
   private readonly eventErrors: string[] = [];
-  private readonly pendingLogs = new Set<Promise<void>>();
-  private requestListener: ((request: HTTPRequest) => void) | null = null;
+  private intercepting = false;
+
+  private readonly child: ChildProcess;
+  private readonly childClosed: Promise<void>;
+  private readonly connection: FirefoxFixtureConnection;
+  private readonly profileDir: string;
 
   constructor(
-    private readonly child: ChildProcess,
-    private readonly childClosed: Promise<void>,
-    private readonly browser: Browser,
-    private readonly page: Page,
-    private readonly profileDir: string
+    child: ChildProcess,
+    childClosed: Promise<void>,
+    connection: FirefoxFixtureConnection,
+    profileDir: string
   ) {
-    page.on('console', this.handleConsole);
-    page.on('pageerror', this.handlePageError);
+    this.child = child;
+    this.childClosed = childClosed;
+    this.connection = connection;
+    this.profileDir = profileDir;
   }
 
-  private readonly handleConsole = (message: ConsoleMessage): void => {
-    const entry: { args?: unknown; level: string; text: string } = {
-      level: message.type(),
-      text: message.text(),
-    };
-    if (this.pageLogs.length >= 200) this.pageLogs.shift();
-    this.pageLogs.push(entry);
-    if (entry.level === 'error') this.pageErrors.push(entry.text);
-    const pending = Promise.all(message.args().map((argument) => argument.jsonValue()))
-      .then((args) => {
-        entry.args = args;
-      })
-      .catch((error: unknown) => {
-        entry.args = [`Firefox page log arguments unavailable: ${errorMessage(error)}`];
-      });
-    this.pendingLogs.add(pending);
-    void pending.finally(() => this.pendingLogs.delete(pending));
-  };
+  async initialize(): Promise<void> {
+    const created = await this.connection.command<{
+      capabilities?: { browserName?: string; browserVersion?: string };
+    }>('session.new', {
+      capabilities: { alwaysMatch: { unhandledPromptBehavior: { default: 'ignore' } } },
+    });
+    const capabilities = created?.capabilities;
+    if (capabilities?.browserName?.toLowerCase() !== 'firefox' || !capabilities.browserVersion) {
+      throw new Error('The Playwright Firefox binary did not report its Firefox identity');
+    }
 
-  private readonly handlePageError = (error: unknown): void => {
-    this.pageErrors.push(errorMessage(error));
+    const tree = await this.connection.command<{ contexts?: { context: string; url: string }[] }>(
+      'browsingContext.getTree',
+      { maxDepth: 0 }
+    );
+    const initial = tree.contexts?.find(({ url }) => url === 'about:blank');
+    if (!initial?.context) throw new Error('Firefox did not expose the initial about:blank page');
+    this.connection.context = initial.context;
+    this.connection.on('log.entryAdded', this.handleLog);
+    await this.connection.command('session.subscribe', {
+      contexts: [initial.context],
+      events: ['log.entryAdded'],
+    });
+    await this.connection.command('browsingContext.setViewport', {
+      context: initial.context,
+      viewport: { height: 800, width: 1280 },
+    });
+  }
+
+  private readonly handleLog = (params: Record<string, unknown>): void => {
+    if (this.closed) return;
+    const log = readFirefoxLog(params);
+    if (log.type === 'javascript') {
+      this.pageErrors.push(log.text);
+      return;
+    }
+    if (log.type !== 'console') return;
+
+    const method = typeof params.method === 'string' ? params.method : log.level;
+    const level = consoleGroups.get(method) ?? method;
+    if (this.pageLogs.length >= 200) this.pageLogs.shift();
+    let args: unknown;
+    try {
+      args = Array.isArray(params.args) ? params.args.map(consoleArgument) : [];
+    } catch (error: unknown) {
+      args = [`Firefox page log arguments unavailable: ${errorMessage(error)}`];
+    }
+    this.pageLogs.push({ args, level, text: log.text });
+    if (level === 'error') this.pageErrors.push(log.text);
   };
 
   private assertHealthy(): void {
@@ -261,11 +421,7 @@ class FirefoxBidiSessionImpl implements FirefoxBidiSession {
     if (this.closed || this.child.exitCode !== null || this.child.signalCode !== null) {
       throw new Error('Firefox BiDi session is closed');
     }
-  }
-
-  private async flushPageLogs(): Promise<void> {
-    await Promise.all(this.pendingLogs);
-    this.assertHealthy();
+    this.connection.assertHealthy();
   }
 
   clearPageLogs(): void {
@@ -274,16 +430,16 @@ class FirefoxBidiSessionImpl implements FirefoxBidiSession {
 
   async evaluateJson<T>(expression: string): Promise<T> {
     this.assertHealthy();
-    // Expressions are fixed test source. Serialize inside the page to retain the
-    // previous fixture's JSON value contract across the BiDi result boundary.
-    const json = await this.page.evaluate(
-      `Promise.resolve(${expression}).then((value) => JSON.stringify(value))`
-    );
-    if (typeof json !== 'string') {
-      throw new Error(`Firefox page evaluation returned ${typeof json}, expected a JSON string`);
+    try {
+      const result = await this.connection.evaluateJson(expression);
+      this.assertHealthy();
+      return result as T;
+    } catch (error: unknown) {
+      if (error instanceof FirefoxBidiCommandTimeout) {
+        throw new Error(`${error.method} timed out`, { cause: error });
+      }
+      throw error;
     }
-    await this.flushPageLogs();
-    return JSON.parse(json) as T;
   }
 
   async waitFor(
@@ -311,6 +467,7 @@ class FirefoxBidiSessionImpl implements FirefoxBidiSession {
         ) {
           throw error;
         }
+        this.assertHealthy();
         lastError = errorMessage(error);
       }
       await delay(Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
@@ -320,91 +477,74 @@ class FirefoxBidiSessionImpl implements FirefoxBidiSession {
     );
   }
 
-  async serveMockYouTube(options: {
-    chatResponseJson?: string;
-    nonWatchHtml: string;
-    watchHtml: string;
-  }): Promise<void> {
+  async serveMockYouTube(options: MockYouTubeOptions): Promise<void> {
     this.assertHealthy();
-    if (this.requestListener) throw new Error('Firefox request interception is already active');
-    await this.page.setRequestInterception(true);
-    this.requestListener = (request): void => {
-      void this.respondToRequest(request, options).catch((error: unknown) => {
+    if (this.intercepting) throw new Error('Firefox request interception is already active');
+    this.intercepting = true;
+    const beforeRequest = async (params: Record<string, unknown>): Promise<void> => {
+      if (params.isBlocked !== true || this.closed) return;
+      try {
+        await respondToFirefoxMockRequest(this.connection, params, options);
+      } catch (error: unknown) {
         this.eventErrors.push(`Firefox request interception: ${errorMessage(error)}`);
-      });
+      }
     };
-    this.page.on('request', this.requestListener);
-  }
-
-  private async respondToRequest(
-    request: HTTPRequest,
-    options: { chatResponseJson?: string; nonWatchHtml: string; watchHtml: string }
-  ): Promise<void> {
-    const url = new URL(request.url());
-    if (url.hostname !== 'www.youtube.com') {
-      await request.continue();
-      return;
-    }
-    if (request.isNavigationRequest()) {
-      const isWatchPage = url.pathname === '/watch' || url.pathname.startsWith('/live/');
-      await request.respond({
-        status: 200,
-        contentType: 'text/html; charset=utf-8',
-        body: isWatchPage ? options.watchHtml : options.nonWatchHtml,
+    this.connection.on('network.beforeRequestSent', beforeRequest);
+    const contexts = [this.connection.context];
+    try {
+      await this.connection.command('session.subscribe', {
+        contexts,
+        events: ['network.beforeRequestSent'],
       });
-      return;
-    }
-    if (
-      options.chatResponseJson !== undefined &&
-      url.pathname.startsWith('/youtubei/v1/live_chat/')
-    ) {
-      await request.respond({
-        status: 200,
-        contentType: 'application/json; charset=utf-8',
-        body: options.chatResponseJson,
+      const result = await this.connection.command<{ intercept?: string }>('network.addIntercept', {
+        contexts,
+        phases: ['beforeRequestSent'],
       });
-      return;
+      if (typeof result?.intercept !== 'string') {
+        throw new Error('Firefox did not return the deterministic network intercept id');
+      }
+    } catch (error: unknown) {
+      this.connection.off('network.beforeRequestSent', beforeRequest);
+      this.intercepting = false;
+      throw error;
     }
-    await request.respond({ status: 204 });
   }
 
   async installExtension(
     extensionPath = resolve(process.cwd(), 'dist-extension-firefox')
   ): Promise<string> {
     this.assertHealthy();
-    const { id: extensionId } = await this.browser.installExtension(extensionPath);
+    const extensionId = await this.connection.installExtension(extensionPath);
     this.extensionId = extensionId;
     return extensionId;
   }
 
   async navigate(url: string): Promise<void> {
     this.assertHealthy();
-    await this.page.goto(url, { waitUntil: 'load', timeout: COMMAND_TIMEOUT_MS });
+    await this.connection.navigate(url);
+    this.assertHealthy();
   }
 
   async reload(): Promise<void> {
     this.assertHealthy();
-    await this.page.reload({ waitUntil: 'load', timeout: COMMAND_TIMEOUT_MS });
+    await this.connection.reload();
+    this.assertHealthy();
   }
 
   async captureScreenshot(): Promise<Buffer> {
     this.assertHealthy();
-    const screenshot = await boundedOperation(
-      this.page.screenshot({ type: 'png' }),
-      5_000,
-      'Firefox screenshot timed out'
-    );
-    return Buffer.from(screenshot);
+    return this.connection.captureScreenshot(5_000);
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.page.off('console', this.handleConsole);
-    this.page.off('pageerror', this.handlePageError);
-    if (this.requestListener) this.page.off('request', this.requestListener);
+    this.connection.off('log.entryAdded', this.handleLog);
     await closeFirefoxResources(
-      this.browser,
+      {
+        uninstallExtension: (id) => this.connection.uninstallExtension(id),
+        close: () => this.connection.closeBrowser(),
+      },
       this.child,
       this.childClosed,
       this.profileDir,
@@ -436,48 +576,21 @@ export async function launchFirefoxBidi(): Promise<FirefoxBidiSession> {
     stderr = `${stderr}${chunk.toString('utf8')}`.slice(-16_384);
   });
 
-  let browser: Browser | null = null;
   let session: FirefoxBidiSessionImpl | null = null;
   try {
     const endpoint = await waitForEndpoint(child, () => stderr);
-    browser = await puppeteer.connect({
-      browserWSEndpoint: endpoint,
-      protocol: 'webDriverBiDi',
-      protocolTimeout: COMMAND_TIMEOUT_MS,
-      defaultViewport: { width: 1280, height: 800 },
-    });
-    const pages = await browser.pages();
-    const page = pages.find((candidate) => candidate.url() === 'about:blank');
-    if (!page) throw new Error('Firefox did not expose the initial about:blank page');
-    page.setDefaultTimeout(COMMAND_TIMEOUT_MS);
-    page.setDefaultNavigationTimeout(COMMAND_TIMEOUT_MS);
-    session = new FirefoxBidiSessionImpl(child, childClosed, browser, page, profileDir);
-    await page.setViewport({ height: 800, width: 1280 });
+    const socket = await connectFirefoxBidiSocket(endpoint, STARTUP_TIMEOUT_MS);
+    const connection = new FirefoxFixtureConnection(socket, COMMAND_TIMEOUT_MS);
+    session = new FirefoxBidiSessionImpl(child, childClosed, connection, profileDir);
+    await session.initialize();
     return session;
   } catch (error: unknown) {
-    const errors: unknown[] = [error];
-    if (session) {
-      try {
-        await session.close();
-      } catch (cleanupError: unknown) {
-        errors.push(cleanupError);
-      }
-    } else {
-      if (browser) {
-        try {
-          await closeFirefoxResources(browser, child, childClosed, profileDir, null);
-        } catch (cleanupError: unknown) {
-          errors.push(cleanupError);
-        }
-      } else {
-        try {
-          await cleanupFirefoxProfile(child, childClosed, profileDir);
-        } catch (cleanupError: unknown) {
-          errors.push(cleanupError);
-        }
-      }
+    try {
+      if (session) await session.close();
+      else await cleanupFirefoxProfile(child, childClosed, profileDir);
+    } catch (cleanupError: unknown) {
+      throw new AggregateError([error, cleanupError], 'Firefox launch and cleanup failed');
     }
-    if (errors.length > 1) throw new AggregateError(errors, 'Firefox launch and cleanup failed');
     throw error;
   }
 }

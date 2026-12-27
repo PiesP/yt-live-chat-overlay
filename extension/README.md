@@ -66,8 +66,9 @@ Development and release checks should use a currently supported Firefox release.
 
 `pnpm test:e2e` builds both extension packages and runs installed-extension tests
 in Chromium and Firefox. The Firefox fixture uses the Firefox binary pinned by
-Playwright and connects Puppeteer to its native WebDriver BiDi endpoint. The
-fixture keeps the temporary add-on's ID for removal when the session ends.
+Playwright and connects to its native WebDriver BiDi endpoint through the
+product's TypeScript client. The fixture creates an isolated browser profile and
+keeps the temporary add-on's ID for removal when the session ends.
 It checks content-script injection, settings storage across reload, API chat
 rendering and SPA cleanup on a deterministic YouTube fixture. After reload it
 accepts either Worker startup or a handled Worker load failure. A successful

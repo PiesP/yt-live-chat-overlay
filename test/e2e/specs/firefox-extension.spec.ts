@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 
 import { expect, test } from '@playwright/test';
@@ -349,6 +351,89 @@ test.describe('Firefox extension runtime', () => {
     if (failed) throw primaryFailure;
   });
 
+  // oxlint-disable-next-line no-empty-pattern -- This fixture owns its browser and loopback server.
+  test('routes fixture requests, captures the viewport, and preserves page diagnostics', async ({}) => {
+    const browser = await launchFirefoxBidi();
+    const server = createServer((_request, response) => {
+      response.setHeader('content-type', 'text/html; charset=utf-8');
+      response.end('<title>Loopback pass-through</title>');
+    });
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Firefox fixture listener has no port');
+      const mock = {
+        nonWatchHtml: '<title>Non-watch fixture</title>',
+        watchHtml: '<title>Watch fixture</title>',
+      };
+      const chatResponseJson = JSON.stringify({ message: '한글 😀' });
+      await browser.serveMockYouTube({ ...mock, chatResponseJson });
+      await expect(browser.serveMockYouTube(mock)).rejects.toThrow('already active');
+      expect(await browser.evaluateJson('location.href')).toBe('about:blank');
+
+      await browser.navigate('https://www.youtube.com/feed/trending');
+      expect(await browser.evaluateJson('document.title')).toBe('Non-watch fixture');
+      await browser.navigate('https://www.youtube.com/live/mock-video');
+      expect(await browser.evaluateJson('document.title')).toBe('Watch fixture');
+      const responses = await browser.evaluateJson(`(async () => {
+        const chat = await fetch('/youtubei/v1/live_chat/get_live_chat');
+        const other = await fetch('/unused');
+        return [chat.status, chat.headers.get('content-type'), await chat.json(), other.status, await other.text()];
+      })()`);
+      expect(responses).toEqual([
+        200,
+        'application/json; charset=utf-8',
+        { message: '한글 😀' },
+        204,
+        '',
+      ]);
+
+      await browser.navigate(`http://127.0.0.1:${address.port}/`);
+      expect(await browser.evaluateJson('document.title')).toBe('Loopback pass-through');
+      const screenshot = await browser.captureScreenshot();
+      expect(screenshot.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+      expect([screenshot.readUInt32BE(16), screenshot.readUInt32BE(20)]).toEqual([1280, 800]);
+
+      await browser.evaluateJson(`(() => {
+        console.warn('diagnostic-warning', { fallback: { reason: 'worker-load-error' } });
+        console.error('diagnostic-console-error');
+        setTimeout(() => { throw new Error('diagnostic-uncaught-error'); }, 0);
+        return true;
+      })()`);
+      await expect
+        .poll(() => browser.pageErrors)
+        .toEqual([
+          'diagnostic-console-error',
+          expect.stringContaining('diagnostic-uncaught-error'),
+        ]);
+      expect(browser.pageLogs).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            level: 'warn',
+            text: expect.stringContaining('diagnostic-warning'),
+            args: ['diagnostic-warning', { fallback: { reason: 'worker-load-error' } }],
+          }),
+        ])
+      );
+      browser.clearPageLogs();
+      expect(browser.pageLogs).toEqual([]);
+      expect(browser.pageErrors).toHaveLength(2);
+
+      await expect(browser.waitFor('false', 'a missing fixture condition', 100)).rejects.toThrow(
+        'Timed out waiting for a missing fixture condition'
+      );
+      expect(await browser.evaluateJson('true')).toBe(true);
+    } finally {
+      try {
+        await browser.close();
+      } finally {
+        await server[Symbol.asyncDispose]();
+      }
+    }
+  });
+
   // oxlint-disable-next-line no-empty-pattern -- The native BiDi fixture owns its Firefox process.
   test('rejects an invalid extension and keeps a healthy session after a script timeout', async ({}) => {
     const browser = await launchFirefoxBidi();
@@ -360,9 +445,11 @@ test.describe('Firefox extension runtime', () => {
       await expect(browser.installExtension(FIREFOX_EXTENSION_PATH)).resolves.toBe(
         FIREFOX_EXTENSION_ID
       );
-      await expect(browser.evaluateJson('new Promise(() => {})')).rejects.toThrow(
+      const timedOut = expect(browser.evaluateJson('new Promise(() => {})')).rejects.toThrow(
         'script.evaluate timed out'
       );
+      expect(await browser.evaluateJson('true')).toBe(true);
+      await timedOut;
       expect(await browser.evaluateJson('true')).toBe(true);
     } catch (error: unknown) {
       failure = error;
