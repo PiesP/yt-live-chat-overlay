@@ -90,11 +90,12 @@ updates:
       - "automated"
     reviewers:
       - "PiesP"
-    # This repository-owned Action is pinned to reviewed executable bytes.
+    # These repository-owned Actions are pinned to reviewed executable bytes.
     # Untagged repository commits do not constitute Action updates; advance
-    # both workflow references after reviewing its execution closure.
+    # each pin after reviewing the corresponding executable files.
     ignore:
       - dependency-name: "PiesP/yt-live-chat-overlay/.github/actions/validate-semgrep-sarif"
+      - dependency-name: "PiesP/yt-live-chat-overlay/.github/actions/workflow-decision"
     groups:
       codeql:
         patterns:
