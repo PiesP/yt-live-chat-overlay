@@ -1,0 +1,6 @@
+name: Validate workflow decision
+description: Validate the results of the security workflow jobs selected for the event
+
+runs:
+  using: node24
+  main: index.mjs
