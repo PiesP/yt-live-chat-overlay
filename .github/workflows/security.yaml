@@ -79,12 +79,14 @@ jobs:
     name: Classify security changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
-      osv: ${{ steps.scope.outputs.osv }}
-      semgrep: ${{ steps.scope.outputs.semgrep }}
-      codeql_actions: ${{ steps.scope.outputs.codeql_actions }}
-      codeql_javascript: ${{ steps.scope.outputs.codeql_javascript }}
-      pinned_tools: ${{ steps.scope.outputs.pinned_tools }}
+      osv: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.osv || 'true' }}
+      semgrep: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.semgrep || 'true' }}
+      codeql_actions: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.codeql_actions || 'true' }}
+      codeql_javascript: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.codeql_javascript || 'true' }}
+      pinned_tools: ${{ steps.scope.outcome == 'success' && steps.scope.outputs.pinned_tools || 'true' }}
     steps:
       - name: Prepare remediated Node trust
         uses: PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623
@@ -108,35 +110,11 @@ jobs:
 
       - name: Classify changed paths
         id: scope
-        if: ${{ always() }}
-        env:
-          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
-          RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-        run: |
-          set -euo pipefail
-          classifier=scripts/ci/classify-workflow-changes.ts
-          case "$EVENT_NAME" in
-            pull_request | merge_group)
-              classifier="$RUNNER_TEMP/trusted-classify-workflow-changes.ts"
-              if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || \
-                ! git show "$BASE_SHA:scripts/ci/classify-workflow-changes.ts" > "$classifier"; then
-                classifier=
-              fi
-              ;;
-          esac
-
-          if [[ "$CHECKOUT_OUTCOME" == "success" && "$RUNTIME_OUTCOME" == "success" && -n "$classifier" ]] &&
-            node --experimental-strip-types "$classifier"; then
-            exit 0
-          fi
-
-          echo "Change classification failed; enabling every security scope." >&2
-          for scope in all quality unit core e2e build osv semgrep codeql_actions codeql_javascript pinned_tools; do
-            echo "$scope=true" >> "$GITHUB_OUTPUT"
-          done
+        if: ${{ steps.checkout.outcome == 'success' && steps.runtime.outcome == 'success' }}
+        continue-on-error: true
+        uses: PiesP/browser-core/automation/actions/classify-changes@4bd33a16f92e6913b948f8130c67222b8217263d
+        with:
+          profile: overlay
 
   pinned-tools:
     name: 🔄 Pinned tool freshness

@@ -452,28 +452,32 @@ describe('workflow scope integration', () => {
       expect(section).toContain("needs.changes.result != 'success'");
     }
 
-    for (const workflow of [ci, security]) {
+    for (const [workflow, outputs] of [
+      [ci, ['quality', 'unit', 'core', 'e2e', 'build']],
+      [security, ['osv', 'semgrep', 'codeql_actions', 'codeql_javascript', 'pinned_tools']],
+    ] as const) {
       const changes = jobSection(workflow, 'changes');
-      expect(changes).toContain('continue-on-error: true');
-      expect(changes).toContain('CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}');
-      expect(changes).toContain('>> "$GITHUB_OUTPUT"');
-    }
-  });
-
-  it('executes the change classifier from the trusted base revision for PR-like events', () => {
-    const ci = readFileSync(resolve(root, '.github/workflows/ci.yaml'), 'utf8');
-    const security = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
-
-    for (const workflow of [ci, security]) {
-      const changes = jobSection(workflow, 'changes');
-      expect(changes).toContain('pull_request | merge_group');
-      expect(changes).toContain('git show "$BASE_SHA:scripts/ci/classify-workflow-changes.ts"');
-      expect(changes).toContain('node --experimental-strip-types "$classifier"');
-      expect(changes).toContain("install-dependencies: 'false'");
-      expect(changes).toContain('RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}');
+      expect(changes).toContain('permissions:\n      contents: read\n    outputs:');
+      expect(changes.match(/continue-on-error: true/g)).toHaveLength(3);
+      expect(changes).toContain("if: ${{ steps.checkout.outcome == 'success' }}");
       expect(changes).toContain(
-        'for scope in all quality unit core e2e build osv semgrep codeql_actions codeql_javascript pinned_tools'
+        "if: ${{ steps.checkout.outcome == 'success' && steps.runtime.outcome == 'success' }}"
       );
+      expect(changes).toContain("install-dependencies: 'false'");
+      expect(changes).toContain('fetch-depth: 0');
+      expect(changes).toContain('persist-credentials: false');
+      expect(changes).toContain('submodules: false');
+      expect(changes).toContain('id: runtime');
+      expect(changes.indexOf('id: runtime')).toBeLessThan(changes.indexOf('id: scope'));
+      expect(changes).toContain(
+        'uses: PiesP/browser-core/automation/actions/classify-changes@4bd33a16f92e6913b948f8130c67222b8217263d\n        with:\n          profile: overlay'
+      );
+      expect(changes).not.toContain('run:');
+      for (const key of outputs) {
+        expect(changes).toContain(
+          `      ${key}: \${{ steps.scope.outcome == 'success' && steps.scope.outputs.${key} || 'true' }}`
+        );
+      }
     }
   });
 });
