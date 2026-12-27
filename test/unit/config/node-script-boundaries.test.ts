@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -81,6 +82,72 @@ describe('Node script boundaries', () => {
       const result = spawnSync(process.execPath, ['--check', path], { encoding: 'utf8' });
       expect(result.status, `${path}: ${result.stderr}`).toBe(0);
     }
+  });
+
+  it.skipIf(
+    process.platform === 'win32' || !existsSync('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
+  )('runs the viewing fixture CLI with only FFmpeg on PATH and stops at a failed scene', () => {
+    const directory = fixtureRoot();
+    const script = join(directory, 'generate-viewing-experience.ts');
+    const bin = join(directory, 'bin');
+    copyFileSync(join(root, 'validation/windows/fixtures/generate-viewing-experience.ts'), script);
+    mkdirSync(bin);
+    const imported = spawnSync(
+      nodeBinary,
+      ['--input-type=module', '-e', 'await import("./generate-viewing-experience.ts")'],
+      {
+        cwd: directory,
+        env: { ...process.env, PATH: bin },
+        encoding: 'utf8',
+      }
+    );
+    expect(imported.status, imported.stderr).toBe(0);
+    expect(imported.stdout).toBe('');
+    const run = (failScene?: string) =>
+      spawnSync(nodeBinary, [script], {
+        cwd: bin,
+        env: { ...process.env, PATH: bin, FAIL_SCENE: failScene },
+        encoding: 'utf8',
+      });
+    const unavailable = run();
+    expect(unavailable.status).toBe(1);
+    expect(unavailable.stdout).toBe('');
+    expect(unavailable.stderr).toBe('');
+
+    symlinkSync(nodeBinary, join(bin, 'node'));
+    writeFileSync(
+      join(bin, 'ffmpeg'),
+      `#!/usr/bin/env node
+const { writeFileSync } = require('node:fs');
+const { basename } = require('node:path');
+const output = process.argv.at(-1);
+if (basename(output) === process.env.FAIL_SCENE) {
+  console.error('encode failed');
+  process.exitCode = 23;
+} else {
+  writeFileSync(output, basename(output));
+}
+`,
+      { mode: 0o700 }
+    );
+
+    const failed = run('viewing-dark.mp4');
+    expect(failed.status).toBe(23);
+    expect(failed.stdout).toBe('');
+    expect(failed.stderr.trim()).toBe('encode failed');
+    expect(readdirSync(directory).filter((name) => name.endsWith('.mp4'))).toEqual([
+      'viewing-bright.mp4',
+    ]);
+
+    const result = run();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trimEnd().split('\n')).toEqual(
+      ['bright', 'dark', 'detailed'].map((scene) => {
+        const name = `viewing-${scene}.mp4`;
+        const digest = createHash('sha256').update(name).digest('hex');
+        return `${digest}  ${join(directory, name)}`;
+      })
+    );
   });
 
   it.each(nodeScripts)('imports %s without CLI work, output, or writes', (relativePath) => {

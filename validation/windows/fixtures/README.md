@@ -10,8 +10,13 @@ created. After an actual autoplay rejection, trusted Play must decode this
 same input and advance its time and frames before the capture-based tests run.
 
 The separate ignored `viewing-*.mp4` clips belong to the #327 viewing baseline.
-Generate them with `generate-viewing-experience.sh`; `viewing-experience.ts` pins
+In a disposable checkout, run
+`node validation/windows/fixtures/generate-viewing-experience.ts`. The generator
+requires FFmpeg with `libx264` and the `drawtext` filter, plus DejaVu Sans at
+`/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf`. `viewing-experience.ts` pins
 their hashes, and `profile.json` includes their exact bytes in the Windows bundle.
+The encoder can select different thread counts when CPU affinity changes.
+Compare all three digests before replacing any previously verified clips.
 Do not substitute this flat teal autoplay input for moving-video readability.
 
 To regenerate the input, review the resulting streams and update the fixture's

@@ -429,9 +429,10 @@ establish installed extension or live-page behavior.
 
 For the #327 viewing-experience baseline, generate the three ignored, owned
 12-second moving-video inputs with
-`validation/windows/fixtures/generate-viewing-experience.sh`. The script requires
-FFmpeg with `libx264` and DejaVu Sans; verify its printed SHA-256 values against
-`viewing-experience.ts` before bundling. The clips are 640 × 360 H.264 MP4,
+`node validation/windows/fixtures/generate-viewing-experience.ts` from the
+repository root. The generator requires FFmpeg with `libx264` and DejaVu Sans.
+Verify its printed SHA-256 values against `viewing-experience.ts` before
+bundling. The clips are 640 × 360 H.264 MP4,
 each with a burned subtitle area. They provide bright, dark, and noisy detailed
 motion; they are controlled examples, not a sample of public YouTube videos.
 Create the ignored `validation/windows/inputs/viewing-experience.json` with exactly
