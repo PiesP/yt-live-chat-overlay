@@ -1,6 +1,18 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -138,6 +150,27 @@ function runDecision(
     encoding: 'utf8',
     env: Object.fromEntries(Object.keys(declaredEnv).map((key) => [key, fixture[key]])),
   });
+}
+
+function actionBlob(path: string): string {
+  const flags = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const fd = openSync(path, constants.O_RDONLY | flags);
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    const entry = lstatSync(path, { bigint: true });
+    if (
+      !opened.isFile() ||
+      !entry.isFile() ||
+      opened.ino !== entry.ino ||
+      opened.dev !== entry.dev
+    ) {
+      throw new Error('Expected the opened regular Action file');
+    }
+    const content = readFileSync(fd);
+    return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function runSummaryReport(script: string): string {
@@ -426,12 +459,7 @@ describe('workflow scope integration', () => {
       Object.keys(reviewedBlobs).sort()
     );
     for (const [file, expected] of Object.entries(reviewedBlobs)) {
-      const path = resolve(root, decisionPath, file);
-      expect(lstatSync(path).isFile()).toBe(true);
-      const content = readFileSync(path);
-      expect(
-        createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex')
-      ).toBe(expected);
+      expect(actionBlob(resolve(root, decisionPath, file))).toBe(expected);
     }
     for (const parent of ['.github', '.github/actions', decisionPath]) {
       expect(existsSync(resolve(root, parent, 'package.json'))).toBe(false);
@@ -450,6 +478,21 @@ describe('workflow scope integration', () => {
         .filter((line) => line.includes('uses:') && line.includes(decisionPath))
     ).toEqual([`        uses: ${decisionPin}`, `        uses: ${decisionPin}`]);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects links to an otherwise approved Action file',
+    () => {
+      const scratch = mkdtempSync(resolve(tmpdir(), 'action-blob-'));
+      try {
+        const alias = resolve(scratch, 'index.mjs');
+        symlinkSync(resolve(root, decisionPath, 'index.mjs'), alias);
+        expect(() => actionBlob(alias)).toThrow();
+        expect(() => actionBlob(scratch)).toThrow();
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }
+  );
 
   it.each(['osv', 'security'] as const)(
     'passes only the inputs for %s through trusted Node',
