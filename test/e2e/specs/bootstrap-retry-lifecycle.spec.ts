@@ -16,8 +16,7 @@ const INITIAL_VIDEO_ID: string = new URL(MOCK_WATCH_URL).searchParams.get('v') ?
 if (!INITIAL_VIDEO_ID) throw new Error('Missing video ID in mock watch URL');
 
 const NEXT_VIDEO_ID = 'bootstrap-video-b';
-const SHORT_TEST_TIMEOUT_MS = 500;
-const TERMINATION_PENDING_TIMEOUT_MS = 10_000;
+const NAVIGATION_SETTLE_MS = 600;
 const STOP_SETTLE_MS = 2_500;
 
 interface BootstrapProbe {
@@ -44,9 +43,8 @@ function installBootstrapProbe(options: {
   scenario: ProbeScenario;
   initialVideoId: string;
   nextVideoId: string;
-  shortTimeoutMs: number;
 }): void {
-  const { scenario, initialVideoId, nextVideoId, shortTimeoutMs } = options;
+  const { scenario, initialVideoId, nextVideoId } = options;
   const buildWatchHtml = (videoId: string): string => {
     const ytcfg = {
       INNERTUBE_API_KEY: `key-${videoId}`,
@@ -95,20 +93,22 @@ function installBootstrapProbe(options: {
     return true;
   };
 
+  let requestDeadline: AbortController | undefined;
   const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
   Object.defineProperty(AbortSignal, 'timeout', {
     configurable: true,
     value: (milliseconds: number) => {
-      if (milliseconds === 20_000) {
-        probe.timeoutRequests.push(milliseconds);
-        return nativeTimeout(shortTimeoutMs);
-      }
-      return nativeTimeout(milliseconds);
+      if (milliseconds !== 20_000) return nativeTimeout(milliseconds);
+      probe.timeoutRequests.push(milliseconds);
+      requestDeadline = new AbortController();
+      return AbortSignal.any([requestDeadline.signal, nativeTimeout(milliseconds)]);
     },
   });
 
   const nativeFetch = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const deadline = requestDeadline;
+    requestDeadline = undefined;
     const inputUrl = input instanceof Request ? input.url : String(input);
     const url = new URL(inputUrl, location.href);
 
@@ -123,6 +123,7 @@ function installBootstrapProbe(options: {
           (scenario === 'navigation-cancels-retry' && attempt <= 2) ||
           (scenario === 'termination-cancels-retry' && attempt === 2));
       if (shouldStall) {
+        if (!deadline) throw new Error('Watch HTML request omitted its 20s deadline');
         return new Response(
           new ReadableStream<Uint8Array>({
             start(controller) {
@@ -131,10 +132,15 @@ function installBootstrapProbe(options: {
               const deferUntilReleased =
                 (scenario === 'navigation-cancels-retry' && attempt === 2) ||
                 (scenario === 'termination-cancels-retry' && attempt === 2);
+              const expire = () => {
+                deadline.abort(new DOMException('Watch HTML deadline elapsed', 'TimeoutError'));
+              };
               if (deferUntilReleased) {
                 pendingWatchReleases.set(videoId, () => {
                   controller.enqueue(new TextEncoder().encode(buildWatchHtml(videoId)));
                   controller.close();
+                  // A later deadline must not replace the session cancellation.
+                  expire();
                 });
                 probe.pendingWatchBodies.push(videoId);
               }
@@ -160,6 +166,12 @@ function installBootstrapProbe(options: {
                 abortBody();
               } else {
                 signal.addEventListener('abort', abortBody, { once: true });
+              }
+
+              // Expire the initial stalled body after the browser starts reading it.
+              // Keep late bodies pending until the session has cancelled their request.
+              if (!deferUntilReleased) {
+                window.setTimeout(expire, 0);
               }
 
               if (
@@ -224,10 +236,6 @@ async function setupBootstrapPage(page: Page, scenario: ProbeScenario): Promise<
     scenario,
     initialVideoId: INITIAL_VIDEO_ID,
     nextVideoId: NEXT_VIDEO_ID,
-    shortTimeoutMs:
-      scenario === 'termination-cancels-retry'
-        ? TERMINATION_PENDING_TIMEOUT_MS
-        : SHORT_TEST_TIMEOUT_MS,
   });
   await setupMockPageRoute(page);
   await page.addInitScript(installYTMock, {
@@ -267,7 +275,10 @@ test.describe('initial bootstrap retry lifecycle', () => {
       .poll(async () => (await getProbe(page))?.runtimeStartedVideoIds ?? [], { timeout: 15_000 })
       .toEqual([NEXT_VIDEO_ID]);
 
-    await page.waitForTimeout(SHORT_TEST_TIMEOUT_MS + 100);
+    await expect
+      .poll(async () => (await getProbe(page))?.lateWatchResponsesReleased ?? [])
+      .toContain(INITIAL_VIDEO_ID);
+    await page.waitForTimeout(NAVIGATION_SETTLE_MS);
 
     const probe = await getProbe(page);
     expect(probe?.watchRequests[INITIAL_VIDEO_ID]).toBe(2);
