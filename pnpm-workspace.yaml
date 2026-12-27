@@ -21,12 +21,9 @@ catalog:
   '@vitest/coverage-v8': 5.1.2
   '@vitest/browser-playwright': 5.1.2
 overrides:
-  # Only native Firefox BiDi is used; the patched barrel defers the unused CDP mapper.
-  'puppeteer-core@26.3.0>chromium-bidi': '-'
   # The published bidi-js runtime is self-contained. Only its manifest refers to this loader.
   'bidi-js@1.1.0>require-from-string': '-'
   vite@*: 'catalog:'
   vitest@*: 'catalog:'
 patchedDependencies:
   playwright-core@1.66.1: patches/playwright-core@1.66.1.patch
-  puppeteer-core@26.3.0: patches/puppeteer-core@26.3.0.patch

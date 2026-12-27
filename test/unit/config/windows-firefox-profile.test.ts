@@ -796,6 +796,27 @@ describe('Windows Firefox installation profile', () => {
     expect(session.evaluateJson).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps transport disconnection out of the owned Firefox session API', () => {
+    const { session } = createBidiSession(() => {});
+    expect(session).not.toHaveProperty('disconnect');
+    expect(session.close).toBeTypeOf('function');
+  });
+
+  it('ignores a late response to one timed-out command while another remains pending', async () => {
+    const sent: number[] = [];
+    const { respond, session } = createBidiSession(({ id }) => sent.push(id));
+    const expired = expect(session.command('script.evaluate', {}, 1)).rejects.toBeInstanceOf(
+      FirefoxBidiCommandTimeout
+    );
+    const pending = session.command('session.status');
+    await expired;
+
+    expect(sent).toEqual([1, 2]);
+    respond({ id: 1, type: 'success', result: { ready: false } });
+    respond({ id: 2, type: 'success', result: { ready: true } });
+    await expect(pending).resolves.toEqual({ ready: true });
+  });
+
   it('probes status then context tree with 2000 ms bounds and treats a protocol error as a response', async () => {
     const sent: string[] = [];
     let respond: (message: Record<string, unknown>) => void = () => {};

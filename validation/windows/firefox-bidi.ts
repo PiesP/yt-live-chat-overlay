@@ -161,10 +161,13 @@ export class WindowsFirefoxProcessQueryError extends Error {
   }
 }
 
-class FirefoxBidiProtocolError extends Error {
-  constructor(message: string) {
-    super(message);
+export class FirefoxBidiProtocolError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(`${code}: ${message}`);
     this.name = 'FirefoxBidiProtocolError';
+    this.code = code;
   }
 }
 
@@ -927,14 +930,14 @@ export async function waitForWindowsEndpoint(
   }
 }
 
-function connectWebSocket(endpoint: string) {
+export function connectFirefoxBidiSocket(endpoint: string, timeoutMs = STARTUP_TIMEOUT_MS) {
   return new Promise<WebSocket>((resolveSocket, rejectSocket) => {
     const socket = new WebSocket(endpoint);
     const timeout = setTimeout(() => {
       cleanup();
       socket.close();
       rejectSocket(new Error('Timed out connecting to the Firefox BiDi endpoint'));
-    }, STARTUP_TIMEOUT_MS);
+    }, timeoutMs);
     const cleanup = () => {
       clearTimeout(timeout);
       socket.removeEventListener('open', onOpen);
@@ -953,26 +956,18 @@ function connectWebSocket(endpoint: string) {
   });
 }
 
-export class FirefoxBidiSession {
-  pageErrors: FirefoxLog[] = [];
-  pageLogs: FirefoxLog[] = [];
-  observedLogs: FirefoxLog[] = [];
-  omittedLogCount = 0;
-  browserName = 'Firefox';
-  browserVersion = 'unknown';
-  platformName = 'unknown';
+// Shared protocol transport. Browser launch, profile ownership and log policy stay with each caller.
+export class FirefoxBidiConnection {
   context = 'pending';
-  #child: ChildProcess;
-  #closed = false;
-  #unresponsive = false;
-  #timeoutProbe: Promise<FirefoxBidiTimeoutProbe> | null = null;
+  protected closed = false;
+  protected readonly socket: WebSocket;
+  readonly #commandTimeoutMs: number;
   #commandId = 0;
   #eventErrors: string[] = [];
   #eventListeners = new Map<
     string,
     Set<(params: Record<string, unknown>) => void | Promise<void>>
   >();
-  #logSubscribed = false;
   #pendingCommands = new Map<
     number,
     {
@@ -981,31 +976,23 @@ export class FirefoxBidiSession {
       timeout: NodeJS.Timeout;
     }
   >();
-  #profileDir: string;
-  #ownership: FirefoxOwnership;
-  #root: string;
-  #socket: WebSocket;
 
-  constructor({
-    child,
-    socket,
-    root,
-    profileDir,
-    ownership,
-  }: {
-    child: ChildProcess;
-    socket: WebSocket;
-    root: string;
-    profileDir: string;
-    ownership: FirefoxOwnership;
-  }) {
-    this.#child = child;
-    this.#socket = socket;
-    this.#root = root;
-    this.#profileDir = profileDir;
-    this.#ownership = ownership;
+  constructor(socket: WebSocket, commandTimeoutMs = COMMAND_TIMEOUT_MS) {
+    this.socket = socket;
+    this.#commandTimeoutMs = commandTimeoutMs;
     socket.addEventListener('message', this.#handleMessage);
     socket.addEventListener('close', this.#handleClose);
+  }
+
+  get connected() {
+    return !this.closed && this.socket.readyState === WebSocket.OPEN;
+  }
+
+  protected detachSocket() {
+    this.closed = true;
+    this.#handleClose();
+    this.socket.removeEventListener('message', this.#handleMessage);
+    this.socket.removeEventListener('close', this.#handleClose);
   }
 
   #handleMessage = (event: MessageEvent) => {
@@ -1026,7 +1013,8 @@ export class FirefoxBidiSession {
       if (message.type === 'error') {
         pending.reject(
           new FirefoxBidiProtocolError(
-            `${String(message.error ?? 'BiDi error')}: ${String(message.message ?? '')}`
+            String(message.error ?? 'BiDi error'),
+            String(message.message ?? '')
           )
         );
       } else {
@@ -1053,7 +1041,7 @@ export class FirefoxBidiSession {
 
   #handleClose = () => {
     const error = new Error('Firefox BiDi socket closed');
-    if (!this.#closed) this.#eventErrors.push(error.message);
+    if (!this.closed) this.#eventErrors.push(error.message);
     for (const pending of this.#pendingCommands.values()) {
       clearTimeout(pending.timeout);
       pending.reject(error);
@@ -1061,38 +1049,34 @@ export class FirefoxBidiSession {
     this.#pendingCommands.clear();
   };
 
-  #on(method: string, listener: (params: Record<string, unknown>) => void | Promise<void>) {
+  on(method: string, listener: (params: Record<string, unknown>) => void | Promise<void>) {
     const listeners = this.#eventListeners.get(method) ?? new Set<typeof listener>();
     listeners.add(listener);
     this.#eventListeners.set(method, listeners);
   }
 
-  #off(method: string, listener: (params: Record<string, unknown>) => void | Promise<void>) {
+  off(method: string, listener: (params: Record<string, unknown>) => void | Promise<void>) {
     const listeners = this.#eventListeners.get(method);
     listeners?.delete(listener);
     if (listeners?.size === 0) this.#eventListeners.delete(method);
   }
 
-  #assertHealthy() {
+  assertHealthy() {
     const [eventError] = this.#eventErrors;
     if (eventError) throw new Error(`Firefox BiDi event handler failed: ${eventError}`);
-  }
-
-  clearPageLogs() {
-    this.pageLogs.length = 0;
   }
 
   command<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
-    timeoutMs = COMMAND_TIMEOUT_MS
+    timeoutMs = this.#commandTimeoutMs
   ): Promise<T> {
     try {
-      this.#assertHealthy();
+      this.assertHealthy();
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)));
     }
-    if (this.#closed || this.#socket.readyState !== WebSocket.OPEN) {
+    if (this.closed || this.socket.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error(`Cannot send ${method}: Firefox BiDi session is closed`));
     }
 
@@ -1111,7 +1095,7 @@ export class FirefoxBidiSession {
         timeout,
       });
       try {
-        this.#socket.send(JSON.stringify({ id, method, params }));
+        this.socket.send(JSON.stringify({ id, method, params }));
       } catch (error) {
         clearTimeout(timeout);
         this.#pendingCommands.delete(id);
@@ -1120,17 +1104,134 @@ export class FirefoxBidiSession {
     });
   }
 
+  async evaluateJson(expression: string, timeoutMs?: number): Promise<unknown> {
+    const response = await this.command<{
+      type?: string;
+      exceptionDetails?: { text?: string };
+      result?: { type?: string; value?: string };
+    }>(
+      'script.evaluate',
+      {
+        awaitPromise: true,
+        expression: `Promise.resolve(${expression}).then((value) => JSON.stringify(value))`,
+        target: { context: this.context },
+      },
+      timeoutMs
+    );
+    if (response.type === 'exception') {
+      throw new Error(
+        `Firefox page evaluation failed: ${response.exceptionDetails?.text ?? 'unknown exception'}`
+      );
+    }
+    const remote = response.result;
+    if (!remote) throw new Error('Firefox page evaluation omitted its result');
+    if (remote.type !== 'string' || typeof remote.value !== 'string') {
+      throw new Error(`Firefox page evaluation returned ${remote.type}, expected a JSON string`);
+    }
+    return JSON.parse(remote.value);
+  }
+
+  async installExtension(extensionPath: string) {
+    const result = await this.command<{ extension?: string }>(
+      'webExtension.install',
+      extensionInstallParameters(extensionPath)
+    );
+    if (typeof result?.extension !== 'string') {
+      throw new Error('Firefox did not return the installed extension id');
+    }
+    return result.extension;
+  }
+
+  async uninstallExtension(extensionId: string) {
+    await this.command('webExtension.uninstall', extensionUninstallParameters(extensionId));
+  }
+
+  async navigate(
+    url: string,
+    {
+      wait = 'complete',
+      timeoutMs = this.#commandTimeoutMs,
+    }: { wait?: string; timeoutMs?: number } = {}
+  ) {
+    await this.command(
+      'browsingContext.navigate',
+      {
+        context: this.context,
+        url,
+        wait,
+      },
+      timeoutMs
+    );
+  }
+
+  async reload() {
+    await this.command('browsingContext.reload', {
+      context: this.context,
+      wait: 'complete',
+    });
+  }
+
+  async captureScreenshot(timeoutMs = 10_000) {
+    const result = await this.command<{ data: string }>(
+      'browsingContext.captureScreenshot',
+      { context: this.context, origin: 'viewport' },
+      timeoutMs
+    );
+    return Buffer.from(result.data, 'base64');
+  }
+}
+
+export class FirefoxBidiSession extends FirefoxBidiConnection {
+  pageErrors: FirefoxLog[] = [];
+  pageLogs: FirefoxLog[] = [];
+  observedLogs: FirefoxLog[] = [];
+  omittedLogCount = 0;
+  browserName = 'Firefox';
+  browserVersion = 'unknown';
+  platformName = 'unknown';
+  #child: ChildProcess;
+  #unresponsive = false;
+  #timeoutProbe: Promise<FirefoxBidiTimeoutProbe> | null = null;
+  #logSubscribed = false;
+  #profileDir: string;
+  #ownership: FirefoxOwnership;
+  #root: string;
+
+  constructor({
+    child,
+    socket,
+    root,
+    profileDir,
+    ownership,
+  }: {
+    child: ChildProcess;
+    socket: WebSocket;
+    root: string;
+    profileDir: string;
+    ownership: FirefoxOwnership;
+  }) {
+    super(socket);
+    this.#child = child;
+    this.#root = root;
+    this.#profileDir = profileDir;
+    this.#ownership = ownership;
+  }
+
+  clearPageLogs() {
+    this.pageLogs.length = 0;
+  }
+
   probeAfterTimeout(): Promise<FirefoxBidiTimeoutProbe> {
     if (this.#timeoutProbe) return this.#timeoutProbe;
     this.#timeoutProbe = (async () => {
       const socketState =
-        this.#socket.readyState === WebSocket.CONNECTING
+        this.socket.readyState === WebSocket.CONNECTING
           ? 'connecting'
-          : this.#socket.readyState === WebSocket.OPEN
+          : this.socket.readyState === WebSocket.OPEN
             ? 'open'
-            : this.#socket.readyState === WebSocket.CLOSING
+            : this.socket.readyState === WebSocket.CLOSING
               ? 'closing'
-              : this.#socket.readyState === WebSocket.CLOSED
+              : this.socket.readyState === WebSocket.CLOSED
                 ? 'closed'
                 : 'unknown';
       const commands: FirefoxBidiTimeoutProbe['commands'] = [];
@@ -1181,33 +1282,6 @@ export class FirefoxBidiSession {
     return this.#timeoutProbe;
   }
 
-  async evaluateJson(expression: string, timeoutMs?: number): Promise<unknown> {
-    const response = await this.command<{
-      type?: string;
-      exceptionDetails?: { text?: string };
-      result?: { type?: string; value?: string };
-    }>(
-      'script.evaluate',
-      {
-        awaitPromise: true,
-        expression: `Promise.resolve(${expression}).then((value) => JSON.stringify(value))`,
-        target: { context: this.context },
-      },
-      timeoutMs
-    );
-    if (response.type === 'exception') {
-      throw new Error(
-        `Firefox page evaluation failed: ${response.exceptionDetails?.text ?? 'unknown exception'}`
-      );
-    }
-    const remote = response.result;
-    if (!remote) throw new Error('Firefox page evaluation omitted its result');
-    if (remote.type !== 'string' || typeof remote.value !== 'string') {
-      throw new Error(`Firefox page evaluation returned ${remote.type}, expected a JSON string`);
-    }
-    return JSON.parse(remote.value);
-  }
-
   abandonAfterAdmissionTimeout() {
     this.#unresponsive = true;
   }
@@ -1216,7 +1290,7 @@ export class FirefoxBidiSession {
     const deadline = Date.now() + timeoutMs;
     let lastError = null;
     while (Date.now() < deadline) {
-      this.#assertHealthy();
+      this.assertHealthy();
       try {
         if (await this.evaluateJson(expression)) return;
         lastError = null;
@@ -1233,7 +1307,7 @@ export class FirefoxBidiSession {
 
   async subscribeLogs() {
     if (this.#logSubscribed) return;
-    this.#on('log.entryAdded', (params) => {
+    this.on('log.entryAdded', (params) => {
       // The retained total bounds each phase too; overflow is a qualification failure.
       const entry = readFirefoxLog(params);
       if (this.pageLogs.length < 2000) this.pageLogs.push(entry);
@@ -1306,76 +1380,27 @@ export class FirefoxBidiSession {
     };
 
     await this.subscribeLogs();
-    this.#on('network.beforeRequestSent', beforeRequest);
+    this.on('network.beforeRequestSent', beforeRequest);
     await this.command('session.subscribe', { events: ['network.beforeRequestSent'] });
     const result = await this.command<{ intercept?: string }>('network.addIntercept', {
       phases: ['beforeRequestSent'],
       urlPatterns: [{ type: 'pattern', protocol: 'https', hostname: 'www.youtube.com' }],
     });
     if (typeof result?.intercept !== 'string') {
-      this.#off('network.beforeRequestSent', beforeRequest);
+      this.off('network.beforeRequestSent', beforeRequest);
       throw new Error('Firefox did not return the deterministic network intercept id');
     }
     let stopped = false;
     return async () => {
       if (stopped) return;
       stopped = true;
-      this.#off('network.beforeRequestSent', beforeRequest);
+      this.off('network.beforeRequestSent', beforeRequest);
       await this.command('network.removeIntercept', { intercept: result.intercept });
     };
   }
 
-  async installExtension(extensionPath: string) {
-    const result = await this.command<{ extension?: string }>(
-      'webExtension.install',
-      extensionInstallParameters(extensionPath)
-    );
-    if (typeof result?.extension !== 'string') {
-      throw new Error('Firefox did not return the installed extension id');
-    }
-    return result.extension;
-  }
-
-  async uninstallExtension(extensionId: string) {
-    await this.command('webExtension.uninstall', extensionUninstallParameters(extensionId));
-  }
-
-  async navigate(
-    url: string,
-    {
-      wait = 'complete',
-      timeoutMs = COMMAND_TIMEOUT_MS,
-    }: { wait?: string; timeoutMs?: number } = {}
-  ) {
-    await this.command(
-      'browsingContext.navigate',
-      {
-        context: this.context,
-        url,
-        wait,
-      },
-      timeoutMs
-    );
-  }
-
-  async reload() {
-    await this.command('browsingContext.reload', {
-      context: this.context,
-      wait: 'complete',
-    });
-  }
-
-  async captureScreenshot() {
-    const result = await this.command<{ data: string }>(
-      'browsingContext.captureScreenshot',
-      { context: this.context, origin: 'viewport' },
-      10_000
-    );
-    return Buffer.from(result.data, 'base64');
-  }
-
   async close() {
-    if (this.#closed) return;
+    if (this.closed) return;
     let shutdownError: unknown;
     let cleanupError: unknown;
     try {
@@ -1387,7 +1412,7 @@ export class FirefoxBidiSession {
           throw error;
         }
       }
-      if (!this.#unresponsive && this.#socket.readyState === WebSocket.OPEN) {
+      if (!this.#unresponsive && this.socket.readyState === WebSocket.OPEN) {
         await Promise.race([
           this.command('session.end', {}, CLOSE_TIMEOUT_MS).catch(() => undefined),
           delay(CLOSE_TIMEOUT_MS),
@@ -1396,19 +1421,14 @@ export class FirefoxBidiSession {
     } catch (error) {
       shutdownError = error;
     } finally {
-      this.#closed = true;
-      this.#handleClose();
       try {
         await cleanupFirefoxResources({
           child: this.#child,
-          detachSocket: () => {
-            this.#socket.removeEventListener('message', this.#handleMessage);
-            this.#socket.removeEventListener('close', this.#handleClose);
-          },
+          detachSocket: () => this.detachSocket(),
           profileDir: this.#profileDir,
           ownership: this.#ownership,
           root: this.#root,
-          socket: this.#socket,
+          socket: this.socket,
         });
       } catch (error) {
         cleanupError = error;
@@ -1466,7 +1486,7 @@ export async function launchFirefoxBidi({
       process.platform === 'win32'
         ? await waitForWindowsEndpoint(child, ownership)
         : await waitForEndpoint(child, () => output);
-    const socket = await connectWebSocket(endpoint);
+    const socket = await connectFirefoxBidiSocket(endpoint);
     session = new FirefoxBidiSession({ child, socket, root: taskRoot, profileDir, ownership });
     const created = await session.command<{
       capabilities?: { browserName?: string; browserVersion?: string; platformName?: string };

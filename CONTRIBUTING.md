@@ -98,10 +98,12 @@ CI uploads Playwright traces for failed attempts when one was captured. Use the
 failed attempt's trace. The native Firefox BiDi extension client retains its
 own screenshots and logs outside Playwright's instrumentation.
 
-The Firefox fixture uses the browser's native BiDi endpoint. When updating
-Puppeteer, review the patch and dependency closure, run the Firefox projects,
-check public API types and scan with OSV. Remove the patch and mapper override
-together when the supported upstream closure meets install policy.
+The Firefox extension fixture starts Playwright's pinned Firefox binary and
+uses the product's native BiDi transport. The fixture owns its headless process,
+temporary profile, mocked requests and page diagnostics. Changes to the shared
+transport also require the focused Windows Firefox helper tests. Run the
+Firefox extension project to verify temporary add-on installation, fixture
+routing, evaluation deadlines and process cleanup on the pinned browser.
 
 The browser cache was retired after [issue #232](https://github.com/PiesP/yt-live-chat-overlay/issues/232)
 found no clear benefit on the tested runners. Compare misses, hits and
