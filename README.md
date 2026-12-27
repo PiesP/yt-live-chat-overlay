@@ -108,9 +108,10 @@ reports.
 
 ## Project documentation
 
-This project is developed with assistance from AI tools.
+One maintainer develops this project with AI assistance. External pull requests
+and patches are not accepted.
 
-See [Contributing](./CONTRIBUTING.md) for development setup and validation, and
+See the [development guide](./CONTRIBUTING.md) for development setup and validation, and
 the [extension guide](./extension/README.md) for extension architecture, builds,
 and unpacked loading.
 
