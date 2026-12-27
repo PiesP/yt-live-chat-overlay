@@ -1,23 +1,22 @@
-# Contributing
+# Feedback and development
 
 ## Contribution policy
 
-External bug reports and feature requests are welcome through GitHub Issues.
-External pull requests are not accepted. Implementation, documentation,
-maintenance, and release decisions belong to the maintainer and authorized
-automation. Describe the problem and desired behavior, not a patch.
+A single maintainer develops and reviews changes with AI assistance.
+Report bugs and request features through GitHub Issues. Describe what
+happened, what you expected and why it matters. External pull requests
+and patches are not accepted. The maintainer decides what to implement
+and release. Authorized automation may open internal pull requests.
 Report vulnerabilities privately under the repository's security policy.
 Reports do not guarantee implementation, individual support, or a timeline.
 This policy does not restrict rights granted by the applicable license.
 
-Thanks for improving **YouTube Live Chat Overlay**. Source, comments, commit
-messages, and issue content should be written in English. Supported root README
-translations may be written in Korean or Japanese when they remain aligned with
-`README.md`.
+Please write issues in English. Internal code, comments and commit messages
+also use English. Keep the Korean and Japanese READMEs aligned with `README.md`.
 
 ## Report an issue
 
-Use the repository issue templates and include:
+Use the [issue forms](https://github.com/PiesP/yt-live-chat-overlay/issues/new/choose) and include:
 
 - Distribution: userscript, Chromium extension, or Firefox extension
 - Release version, browser, OS, and userscript manager when applicable
@@ -29,6 +28,8 @@ Do not report vulnerability details publicly. Follow the
 [security policy](./.github/SECURITY.md).
 
 ## Development setup
+
+The following instructions cover local builds and internal maintenance.
 
 Workflow jobs prepare the official remediated OS CA store before their first
 JavaScript Action and select it through workflow-scoped Node TLS settings. The
@@ -108,7 +109,7 @@ Small workflow shell blocks remain runner bootstrap, checkout, output, and actio
 
 Git hooks remain Bash because Git invokes them before pinned Node setup. Browser, Git and vendor binaries are tools rather than handwritten project languages.
 
-Use the narrowest relevant check while working, `pnpm verify` before a pull
+Use the narrowest relevant check while working, `pnpm verify` before an internal pull
 request and `pnpm verify:full` for publication-level or browser behavior
 changes. A fixture run does not establish live YouTube, Windows, hosted-CI or
 public-release evidence.
