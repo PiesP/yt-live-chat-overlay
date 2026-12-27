@@ -68,7 +68,6 @@ updates:
       build:
         patterns:
           - "typescript"
-          - "vite-plugin-monkey"
           - "@types/*"
         update-types:
           - "minor"

@@ -52,11 +52,7 @@ declare global {
     ytcfg?: { data_?: Record<string, unknown> };
   }
 
-  /**
-   * Minimal type declarations for Tampermonkey GM storage APIs.
-   * Full types are provided by vite-plugin-monkey/client when grant is set,
-   * but we need these declarations available at all times for the storage adapter.
-   */
+  /** Userscript manager APIs used by the storage and menu adapters. */
   function GM_setValue(key: string, value: string): void;
   function GM_getValue(key: string, defaultValue?: string): string | undefined;
   function GM_deleteValue(key: string): void;
