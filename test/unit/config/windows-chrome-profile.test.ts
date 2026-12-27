@@ -22,6 +22,7 @@ import type { BrowserContext, BrowserType, Page } from '@playwright/test';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import * as chromeInstallModule from '../../../validation/windows/chrome-install.ts';
+import { UnsettledChromeTerminationError } from '../../../validation/windows/chrome-process.ts';
 import * as firefoxInstallModule from '../../../validation/windows/firefox-install.ts';
 import * as installProfileModule from '../../../validation/windows/install-profile.ts';
 import * as liveRenderingModule from '../../../validation/windows/live-rendering.ts';
@@ -1538,10 +1539,11 @@ describe('installed Chrome acceptance outcomes', () => {
     });
   });
 
-  it('terminates only the retained browser tree when both Playwright closes fail', async () => {
+  it('uses the retained browser tree exit proof when both Playwright closes fail', async () => {
     const paths = await fixture();
-    const terminateProcessTree = vi.fn(async () => {});
+    const terminateProcessTree = vi.fn(async () => ({ alreadyExited: false }));
     const checkProcessAlive = vi.fn().mockResolvedValue(true);
+    const waitForExit = vi.fn().mockResolvedValue(false);
     const result = { cleanup: {} };
     await expect(
       cleanupChromeInstallation(
@@ -1566,13 +1568,14 @@ describe('installed Chrome acceptance outcomes', () => {
         {
           checkProcessAlive,
           terminateProcessTree,
-          waitForExit: vi.fn().mockResolvedValue(true),
+          waitForExit,
         }
       )
     ).rejects.toThrow(AggregateError);
 
     expect(terminateProcessTree).toHaveBeenCalledOnce();
     expect(terminateProcessTree).toHaveBeenCalledWith(456);
+    expect(waitForExit).not.toHaveBeenCalled();
     await expect(stat(paths.profile)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(result.cleanup).toMatchObject({
       browserProcessExited: true,
@@ -1585,10 +1588,50 @@ describe('installed Chrome acceptance outcomes', () => {
     });
   });
 
+  it('requires independent exit proof when termination returns no verified result', async () => {
+    const paths = await fixture();
+    const terminateProcessTree = vi.fn().mockResolvedValue(undefined);
+    const waitForExit = vi.fn().mockResolvedValue(false);
+    const result = { cleanup: {} };
+
+    await expect(
+      cleanupChromeInstallation(
+        { ...paths, result, browserProcessId: 456, cdp: null, extensionId: null },
+        { terminateProcessTree, waitForExit }
+      )
+    ).rejects.toMatchObject({
+      errors: [expect.objectContaining({ message: 'Owned Chrome exit proof is unavailable' })],
+    });
+
+    expect(terminateProcessTree).toHaveBeenCalledOnce();
+    expect(waitForExit).toHaveBeenCalledTimes(2);
+    expect(result.cleanup).toMatchObject({ browserProcessExited: false, profilePreserved: true });
+    await expect(stat(paths.profile)).resolves.toBeDefined();
+  });
+
+  it('preserves the profile when taskkill settlement is unknown', async () => {
+    const paths = await fixture();
+    const unsettled = new UnsettledChromeTerminationError(new Error('PowerShell timed out'));
+    const waitForExit = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const result = { cleanup: {} };
+
+    await expect(
+      cleanupChromeInstallation(
+        { ...paths, result, browserProcessId: 456, cdp: null, extensionId: null },
+        { terminateProcessTree: vi.fn().mockRejectedValue(unsettled), waitForExit }
+      )
+    ).rejects.toMatchObject({ errors: [unsettled] });
+
+    expect(waitForExit).toHaveBeenCalledOnce();
+    expect(result.cleanup).toMatchObject({ browserProcessExited: false, profilePreserved: true });
+    await expect(stat(paths.profile)).resolves.toBeDefined();
+  });
+
   it('preserves the owned profile when browser-tree termination cannot be proven', async () => {
     const paths = await fixture();
+    const denied = Object.assign(new Error('Access denied'), { code: 'EPERM' });
     const terminateProcessTree = vi.fn(async () => {
-      throw new Error('tree remains');
+      throw denied;
     });
     const result = { cleanup: {} };
     await expect(
@@ -1614,7 +1657,7 @@ describe('installed Chrome acceptance outcomes', () => {
         {
           checkProcessAlive: vi.fn().mockResolvedValue(true),
           terminateProcessTree,
-          waitForExit: vi.fn().mockResolvedValue(false),
+          waitForExit: vi.fn().mockRejectedValue(denied),
         }
       )
     ).rejects.toThrow(AggregateError);
@@ -1628,6 +1671,12 @@ describe('installed Chrome acceptance outcomes', () => {
     expect(evidence.cleanup).toMatchObject({
       browserProcessExited: false,
       profilePreserved: true,
+      errorTypes: [
+        { stage: 'context-close', errorType: 'Error' },
+        { stage: 'browser-close', errorType: 'Error' },
+        { stage: 'browser-process-exit-check', errorType: 'Error' },
+        { stage: 'browser-process-tree-termination', errorType: 'Error' },
+      ],
     });
   });
 });
