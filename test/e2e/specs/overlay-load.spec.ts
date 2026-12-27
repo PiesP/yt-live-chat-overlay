@@ -25,6 +25,20 @@ import {
   USERSCRIPT_PATH,
 } from '../fixtures/test-utils';
 
+interface PlayerLookupObservation {
+  observed: number;
+  observedAt: number;
+  revealedAt: number;
+  attachedAt: number;
+  unrelatedMutations: number;
+}
+
+declare global {
+  interface Window {
+    __playerLookupFixture?: PlayerLookupObservation;
+  }
+}
+
 test.describe('YT Live Chat Overlay E2E', () => {
   test.beforeAll(() => {
     if (!existsSync(USERSCRIPT_PATH)) {
@@ -83,12 +97,19 @@ test.describe('YT Live Chat Overlay E2E', () => {
       });
       await page.addInitScript(() => {
         const NativeObserver = window.MutationObserver;
-        const state = { observed: 0, revealedAt: 0, attachedAt: 0, unrelatedMutations: 0 };
-        (window as unknown as { __playerLookupFixture: typeof state }).__playerLookupFixture =
-          state;
+        const state = {
+          observed: 0,
+          observedAt: 0,
+          revealedAt: 0,
+          attachedAt: 0,
+          unrelatedMutations: 0,
+        };
+        window.__playerLookupFixture = state;
         window.MutationObserver = class extends NativeObserver {
           override observe(target: Node, options?: MutationObserverInit): void {
-            if (target === document.body && options?.childList && options.subtree) state.observed++;
+            if (target === document.body && options?.childList && options.subtree) {
+              if (++state.observed === 1) state.observedAt = performance.now();
+            }
             super.observe(target, options);
           }
         };
@@ -96,24 +117,12 @@ test.describe('YT Live Chat Overlay E2E', () => {
       await page.addInitScript(installYTMock, { defaults: DEFAULT_SETTINGS });
       await injectUserscript(page);
       await page.goto(MOCK_WATCH_URL, { waitUntil: 'domcontentloaded' });
-      await page.waitForFunction(() => {
-        const state = (window as unknown as { __playerLookupFixture?: { observed: number } })
-          .__playerLookupFixture;
-        return (state?.observed ?? 0) > 0;
-      });
-      // Let startup-owned DOM writes settle before isolating the reveal window.
-      await page.waitForTimeout(300);
-      if (mode === 'style-late') await page.waitForTimeout(7500);
-      await page.evaluate((kind) => {
-        const state = (
-          window as unknown as {
-            __playerLookupFixture: {
-              revealedAt: number;
-              attachedAt: number;
-              unrelatedMutations: number;
-            };
-          }
-        ).__playerLookupFixture;
+      await page.waitForFunction((kind) => {
+        // Settings UI startup is now waiting for the player. The late case still
+        // exercises the real lookup after its initial observation window.
+        const state = window.__playerLookupFixture;
+        if (!state || state.observed === 0) return false;
+        if (kind === 'style-late' && performance.now() - state.observedAt < 7500) return false;
         const player =
           document.querySelector<HTMLElement>('#movie_player') ?? document.createElement('div');
         const observer = new MutationObserver((records) => {
@@ -141,25 +150,14 @@ test.describe('YT Live Chat Overlay E2E', () => {
           player.style.cssText = 'width:800px;height:450px;position:relative';
           document.querySelector('#player-container')?.append(player);
         }
+        return true;
       }, mode);
-      await page.waitForFunction(() => {
-        const state = (window as unknown as { __playerLookupFixture?: { attachedAt: number } })
-          .__playerLookupFixture;
-        return (state?.attachedAt ?? 0) > 0;
+      await page.waitForFunction(() => (window.__playerLookupFixture?.attachedAt ?? 0) > 0);
+      const observation = await page.evaluate(() => {
+        const state = window.__playerLookupFixture;
+        if (!state) throw new Error('Player lookup fixture observation was unavailable');
+        return state;
       });
-      const observation = await page.evaluate(
-        () =>
-          (
-            window as unknown as {
-              __playerLookupFixture: {
-                observed: number;
-                revealedAt: number;
-                attachedAt: number;
-                unrelatedMutations: number;
-              };
-            }
-          ).__playerLookupFixture
-      );
       await test.info().attach('player-lookup-observation', {
         body: JSON.stringify({ mode, ...observation }),
         contentType: 'application/json',

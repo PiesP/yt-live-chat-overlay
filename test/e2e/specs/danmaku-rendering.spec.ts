@@ -10,6 +10,7 @@
  */
 
 import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { expect, type Page, test } from '@playwright/test';
@@ -35,6 +36,10 @@ import {
 
 const BIDI_EMOJI_URL = 'https://yt3.ggpht.com/e2e-bidi-emoji=s32';
 const BIDI_EMOJI_PATH = resolve(process.cwd(), 'extension/icons/icon128.png');
+
+function writeCanvasScreenshot(path: string, pngDataUrl: string): Promise<void> {
+  return writeFile(path, pngDataUrl.slice('data:image/png;base64,'.length), 'base64');
+}
 
 interface BidiCanvasTextEvent {
   kind: 'text';
@@ -376,22 +381,21 @@ test.describe('Danmaku Rendering', () => {
         };
       });
 
-    await expect.poll(measureGlyphHeights, { timeout: 5000 }).not.toBeNull();
+    const sample: { current?: NonNullable<Awaited<ReturnType<typeof measureGlyphHeights>>> } = {};
     await expect
       .poll(
         async () => {
-          const measurements = await measureGlyphHeights();
-          if (!measurements || measurements.referenceAlpha === 0) return 0;
-          return measurements.renderedAlpha / measurements.referenceAlpha;
+          const frame = await measureGlyphHeights();
+          if (!frame || !frame.referenceAlpha) return 0;
+          sample.current = frame;
+          return frame.renderedAlpha / frame.referenceAlpha;
         },
         { timeout: 5000 }
       )
       .toBeGreaterThanOrEqual(0.95);
-    const glyphHeights = await measureGlyphHeights();
-
-    expect(glyphHeights).not.toBeNull();
-    expect(glyphHeights!.rendered).toBeGreaterThanOrEqual(glyphHeights!.reference - 1);
-    expect(glyphHeights!.renderedAlpha / glyphHeights!.referenceAlpha).toBeGreaterThanOrEqual(0.95);
+    const glyphHeights = sample.current;
+    if (!glyphHeights) throw new Error('Missing glyph measurement');
+    expect(glyphHeights.rendered).toBeGreaterThanOrEqual(glyphHeights.reference - 1);
   });
 
   test('keeps letter-spaced text and a missing emoji fallback from overlapping neighbors', async ({
@@ -1202,13 +1206,12 @@ test.describe('Danmaku Rendering', () => {
     );
 
     const canvas = page.locator(`#${OVERLAY_ID} canvas`);
-    const readCardBounds = (): Promise<{
-      background: { minX: number; minY: number; maxX: number; maxY: number; count: number } | null;
-      text: { minX: number; minY: number; maxX: number; maxY: number; count: number } | null;
-    }> =>
-      canvas.evaluate((element: HTMLCanvasElement) => {
-        const context = element.getContext('2d');
-        if (!context) return { background: null, text: null };
+    await expect(canvas).toBeVisible();
+    const frame = await page.waitForFunction(
+      (overlayId) => {
+        const element = document.querySelector<HTMLCanvasElement>(`#${overlayId} canvas`);
+        const context = element?.getContext('2d');
+        if (!element || !context) return null;
         const image = context.getImageData(0, 0, element.width, element.height);
         type Bounds = {
           minX: number;
@@ -1248,26 +1251,26 @@ test.describe('Danmaku Rendering', () => {
             }
           }
         }
-        return {
-          background: background.count > 0 ? background : null,
-          text: text.count > 0 ? text : null,
-        };
-      });
+        if (background.count === 0 || text.count === 0) return null;
+        return { background, text, png: element.toDataURL() };
+      },
+      OVERLAY_ID,
+      { timeout: 5000, polling: 50 }
+    );
+    const bounds = await frame.jsonValue();
+    await frame.dispose();
+    if (!bounds) throw new Error('Canvas frame with a message background was unavailable');
+    expect(bounds.background.count).toBeGreaterThan(200);
+    expect(bounds.text.count).toBeGreaterThan(20);
+    expect(bounds.background.minX).toBeLessThan(bounds.text.minX);
+    expect(bounds.background.minY).toBeLessThan(bounds.text.minY);
+    expect(bounds.background.maxX).toBeGreaterThan(bounds.text.maxX);
+    expect(bounds.background.maxY).toBeGreaterThan(bounds.text.maxY);
 
-    await expect.poll(readCardBounds, { timeout: 5000 }).toMatchObject({
-      background: { count: expect.any(Number) },
-      text: { count: expect.any(Number) },
-    });
-    const bounds = await readCardBounds();
-    expect(bounds.background).not.toBeNull();
-    expect(bounds.text).not.toBeNull();
-    expect(bounds.background!.count).toBeGreaterThan(200);
-    expect(bounds.text!.count).toBeGreaterThan(20);
-    expect(bounds.background!.minX).toBeLessThan(bounds.text!.minX);
-    expect(bounds.background!.minY).toBeLessThan(bounds.text!.minY);
-    expect(bounds.background!.maxX).toBeGreaterThan(bounds.text!.maxX);
-    expect(bounds.background!.maxY).toBeGreaterThan(bounds.text!.maxY);
-
+    await writeCanvasScreenshot(
+      testInfo.outputPath('regular-message-background-measured.png'),
+      bounds.png
+    );
     await canvas.screenshot({ path: testInfo.outputPath('regular-message-background.png') });
 
     const overlayErrors = runtimeErrors.filter((error) =>
@@ -1328,41 +1331,68 @@ test.describe('Danmaku Rendering', () => {
       );
 
     const canvas = page.locator(`#${OVERLAY_ID} canvas`);
-    const readInkBounds = (): Promise<{
-      minY: number;
-      maxY: number;
-      height: number;
-      count: number;
-    } | null> =>
-      canvas.evaluate((element: HTMLCanvasElement) => {
-        const context = element.getContext('2d');
-        if (!context) return null;
-        const image = context.getImageData(0, 0, element.width, element.height);
-        let minY = image.height;
-        let maxY = -1;
-        let count = 0;
-        for (let offset = 3; offset < image.data.length; offset += 4) {
-          if (image.data[offset]! <= 20) continue;
-          const y = Math.floor((offset - 3) / 4 / image.width);
-          minY = Math.min(minY, y);
-          maxY = Math.max(maxY, y);
-          count++;
-        }
-        return count > 0 ? { minY, maxY, height: image.height, count } : null;
-      });
+    const waitForInk = (background: 'red' | 'blue' | null) =>
+      page.waitForFunction(
+        ({ overlayId, background }) => {
+          const element = document.querySelector<HTMLCanvasElement>(`#${overlayId} canvas`);
+          const context = element?.getContext('2d');
+          if (!element || !context) return null;
+          const image = context.getImageData(0, 0, element.width, element.height);
+          let minY = image.height;
+          let maxY = -1;
+          let count = 0;
+          let hasBackground = false;
+          for (let offset = 3; offset < image.data.length; offset += 4) {
+            if (image.data[offset]! <= 20) continue;
+            // The connection indicator can paint before the first comment.
+            // Identify the requested card without filtering its position.
+            const red = image.data[offset - 3]!;
+            const green = image.data[offset - 2]!;
+            const blue = image.data[offset - 1]!;
+            if (
+              green < 80 &&
+              (background === 'red' ? red > 180 && blue < 80 : blue > 180 && red < 80)
+            ) {
+              hasBackground = true;
+            }
+            const y = Math.floor((offset - 3) / 4 / image.width);
+            minY = Math.min(minY, y);
+            maxY = Math.max(maxY, y);
+            count++;
+          }
+          if (!background) return count === 0;
+          return hasBackground
+            ? { minY, maxY, height: image.height, count, png: element.toDataURL() }
+            : null;
+        },
+        { overlayId: OVERLAY_ID, background },
+        { timeout: background ? 5000 : 7000, polling: 50 }
+      );
+    const captureInk = async (background: 'red' | 'blue') => {
+      await expect(canvas).toBeVisible();
+      const frame = await waitForInk(background);
+      const bounds = await frame.jsonValue();
+      await frame.dispose();
+      if (!bounds || bounds === true)
+        throw new Error('Canvas frame with visible ink was unavailable');
+      return bounds;
+    };
 
     await appendComment('e2e-fixed-top', 'TOP SAFE ZONE');
     await expect(page.locator('#yt-chat-overlay-debug > div').first()).toHaveText(
       /^Rcvd: 1 \| Alloc: 1 \| Shown≥\d+ \| Uncertain: \d+$/u
     );
-    await expect.poll(readInkBounds, { timeout: 5000 }).not.toBeNull();
-    const topBounds = await readInkBounds();
-    expect(topBounds).not.toBeNull();
-    expect(topBounds!.count).toBeGreaterThan(100);
-    expect(topBounds!.maxY).toBeLessThan(topBounds!.height / 2);
+    const topBounds = await captureInk('red');
+    expect(topBounds.count).toBeGreaterThan(100);
+    expect(topBounds.maxY).toBeLessThan(topBounds.height / 2);
+    await writeCanvasScreenshot(
+      testInfo.outputPath('fixed-top-position-measured.png'),
+      topBounds.png
+    );
     await canvas.screenshot({ path: testInfo.outputPath('fixed-top-position.png') });
 
-    await expect.poll(readInkBounds, { timeout: 7000 }).toBeNull();
+    const clearedFrame = await waitForInk(null);
+    await clearedFrame.dispose();
     await applySettings(page, {
       backgroundColors: { normal: '#0000FFB3' },
       danmakuMode: 'bottom',
@@ -1381,12 +1411,14 @@ test.describe('Danmaku Rendering', () => {
     await expect(page.locator('#yt-chat-overlay-debug > div').first()).toHaveText(
       /^Rcvd: 1 \| Alloc: 1 \| Shown≥\d+ \| Uncertain: \d+$/u
     );
-    await expect.poll(readInkBounds, { timeout: 5000 }).not.toBeNull();
-    const bottomBounds = await readInkBounds();
-    expect(bottomBounds).not.toBeNull();
-    expect(bottomBounds!.count).toBeGreaterThan(100);
-    expect(bottomBounds!.minY).toBeGreaterThan(bottomBounds!.height / 2);
-    expect(bottomBounds!.minY).toBeGreaterThan(topBounds!.maxY);
+    const bottomBounds = await captureInk('blue');
+    expect(bottomBounds.count).toBeGreaterThan(100);
+    expect(bottomBounds.minY).toBeGreaterThan(bottomBounds.height / 2);
+    expect(bottomBounds.minY).toBeGreaterThan(topBounds.maxY);
+    await writeCanvasScreenshot(
+      testInfo.outputPath('fixed-bottom-position-measured.png'),
+      bottomBounds.png
+    );
     await canvas.screenshot({ path: testInfo.outputPath('fixed-bottom-position.png') });
 
     const overlayErrors = runtimeErrors.filter((error) =>
