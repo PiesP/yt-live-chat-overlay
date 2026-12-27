@@ -17,7 +17,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 const root = resolve(import.meta.dirname, '../../..');
 const workflow = readFileSync(join(root, '.github/workflows/security.yaml'), 'utf8');
-const section = workflow.match(/^ {2}semgrep:\n[\s\S]*?(?=^ {2}security-summary:)/m)?.[0];
+const section = workflow.match(/^ {2}semgrep:\n[\s\S]*?(?=^ {2}[a-z][\w-]*:)/m)?.[0];
 if (!section) throw new Error('Missing Semgrep workflow job');
 const action = join(root, '.github/actions/validate-semgrep-sarif/index.mjs');
 const runtime = process.env.SEMGREP_ACTION_NODE ?? process.execPath;
@@ -345,8 +345,20 @@ describe('Semgrep workflow composition', () => {
 
   it('keeps self-Action updates under manual review while other Actions remain scheduled', () => {
     const dependabot = readFileSync(join(root, '.github/dependabot.yaml'), 'utf8');
-    const actions = dependabot.split('  - package-ecosystem: "github-actions"\n')[1];
-    expect(actions).toContain('    ignore:\n      - dependency-name: "' + actionName + '"');
+    const actions = dependabot
+      .split('  - package-ecosystem: "github-actions"\n')[1]
+      ?.split('\n  - ')[0];
+    const ignored = actions?.split('\n    ignore:\n')[1]?.split('\n    groups:\n')[0];
+    expect(
+      ignored
+        ?.trim()
+        .split('\n')
+        .map((line) => line.trim())
+        .sort()
+    ).toEqual([
+      `- dependency-name: "${actionName}"`,
+      '- dependency-name: "PiesP/yt-live-chat-overlay/.github/actions/workflow-decision"',
+    ]);
     expect(actions).toContain('      actions:\n');
     expect(actions).toContain('          - "*"');
   });

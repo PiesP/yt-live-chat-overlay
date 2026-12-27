@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 
@@ -7,6 +9,50 @@ import { describe, expect, it } from 'vite-plus/test';
 
 const root = resolve(import.meta.dirname, '../../..');
 const classifier = resolve(root, 'scripts/ci/classify-workflow-changes.ts');
+const securityWorkflow = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
+const decisionPath = '.github/actions/workflow-decision';
+const decisionAction = `PiesP/yt-live-chat-overlay/${decisionPath}`;
+const decisionPin = `${decisionAction}@2e1a728e3055008965ca9ff48ae2656897874cb5`;
+const trustPin =
+  'PiesP/browser-core/automation/actions/prepare-node-trust@381b4ca733494cf069212cd0d16458389a83c623';
+const reviewedBlobs = {
+  'action.yaml': '9928fcd6aee75faadd2b16537286c15be84486f9',
+  'index.mjs': 'a6d8e3f4974f20c600f176c350f8462629e3ce64',
+  'decision.ts': 'fd4c3d4be6c55617ccd9d45259488b66678f9065',
+};
+const osvResultJobs = {
+  CHANGES_RESULT: 'changes',
+  PIN_METADATA_RESULT: 'pin-metadata',
+  OSV_PR_RESULT: 'osv-scan-pr',
+  OSV_FULL_RESULT: 'osv-scan-dispatch',
+};
+const securityResultJobs = {
+  ...osvResultJobs,
+  PINNED_TOOLS_RESULT: 'pinned-tools',
+  CODEQL_RESULT: 'codeql',
+  SEMGREP_RESULT: 'semgrep',
+};
+const securityScopes = {
+  OSV_SCOPE: 'osv',
+  SEMGREP_SCOPE: 'semgrep',
+  CODEQL_ACTIONS_SCOPE: 'codeql_actions',
+  CODEQL_JAVASCRIPT_SCOPE: 'codeql_javascript',
+  PINNED_TOOLS_SCOPE: 'pinned_tools',
+};
+const decisionJobs = {
+  osv: {
+    job: 'osv-required',
+    step: 'Validate event-selected OSV result',
+    results: osvResultJobs,
+    scopes: { OSV_SCOPE: 'osv' },
+  },
+  security: {
+    job: 'security-decision',
+    step: 'Evaluate event-specific security results',
+    results: securityResultJobs,
+    scopes: securityScopes,
+  },
+} as const;
 
 function jobSection(workflow: string, job: string): string {
   const section = workflow.match(new RegExp(`  ${job}:\\n[\\s\\S]*?(?=\\n  [a-z][\\w-]*:|$)`))?.[0];
@@ -14,9 +60,14 @@ function jobSection(workflow: string, job: string): string {
   return section;
 }
 
+function stepSection(job: string, name: string): string {
+  const step = job.split(`      - name: ${name}\n`)[1]?.split('\n      - ')[0];
+  if (!step) throw new Error(`Missing workflow step: ${name}`);
+  return step;
+}
+
 function stepCondition(job: string, name: string): string {
-  const step = job.split(`      - name: ${name}\n`)[1]?.split('\n      - name: ')[0];
-  const condition = step?.match(/^\s+if: \$\{\{ (.+) \}\}$/mu)?.[1];
+  const condition = stepSection(job, name).match(/^\s+if: \$\{\{ (.+) \}\}$/mu)?.[1];
   if (!condition) throw new Error(`Missing step condition: ${name}`);
   return condition;
 }
@@ -27,54 +78,91 @@ function selectedStep(condition: string, result: string, quality: string, unit: 
   }) as boolean;
 }
 
-function runSecuritySummary(event: string, results: Record<string, string> = {}) {
-  const workflow = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
-  const script = jobSection(workflow, 'security-summary').split('        run: |\n')[1];
-  if (!script) throw new Error('Security summary script not found');
+function stepEnv(step: string): Record<string, string> {
+  const lines = step.match(/^ {8}env:\n((?:^ {10}.+\n?)+)/m)?.[1];
+  if (!lines) throw new Error('Missing step environment');
+  const entries = [...lines.matchAll(/^ {10}([A-Z_]+): (.+)$/gm)].map((match) => [
+    match[1],
+    match[2],
+  ]);
+  const env = Object.fromEntries(entries) as Record<string, string>;
+  expect(Object.keys(env)).toHaveLength(lines.trimEnd().split('\n').length);
+  return env;
+}
 
-  return spawnSync('bash', ['-c', script.replace(/^ {10}/gm, '')], {
+function validateJob(job: string, expectedNeeds: readonly string[]): void {
+  expect(job).toContain('    if: ${{ always() }}\n');
+  expect(job).toContain('    permissions: {}\n');
+  expect(
+    job
+      .match(/^    needs:\s*\[([^\]]+)\]/m)?.[1]
+      ?.split(', ')
+      .sort()
+  ).toEqual([...expectedNeeds].sort());
+}
+
+function resultEnv(jobs: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(jobs).map(([variable, job]) => [variable, `\${{ needs.${job}.result }}`])
+  );
+}
+
+function runDecision(
+  mode: keyof typeof decisionJobs,
+  event: string,
+  results: Record<string, string> = {}
+) {
+  const { job, step } = decisionJobs[mode];
+  const declaredEnv = stepEnv(stepSection(jobSection(securityWorkflow, job), step));
+  const fixture: Record<string, string | undefined> = {
+    WORKFLOW_DECISION: declaredEnv.WORKFLOW_DECISION,
+    EVENT_NAME: event,
+    CHANGES_RESULT: 'success',
+    PIN_METADATA_RESULT: 'success',
+    PINNED_TOOLS_RESULT: ['push', 'schedule', 'workflow_dispatch'].includes(event)
+      ? 'success'
+      : 'skipped',
+    OSV_PR_RESULT: event === 'pull_request' ? 'success' : 'skipped',
+    OSV_FULL_RESULT: event === 'pull_request' ? 'skipped' : 'success',
+    CODEQL_RESULT: 'success',
+    SEMGREP_RESULT: 'success',
+    OSV_SCOPE: 'true',
+    SEMGREP_SCOPE: 'true',
+    CODEQL_ACTIONS_SCOPE: 'true',
+    CODEQL_JAVASCRIPT_SCOPE: 'true',
+    PINNED_TOOLS_SCOPE: 'true',
+    ...results,
+  };
+  return spawnSync(process.execPath, [resolve(root, decisionPath, 'index.mjs')], {
+    cwd: tmpdir(),
     encoding: 'utf8',
-    env: {
-      ...process.env,
-      GITHUB_STEP_SUMMARY: '/dev/null',
-      EVENT_NAME: event,
-      CHANGES_RESULT: 'success',
-      PIN_METADATA_RESULT: 'success',
-      PINNED_TOOLS_RESULT: ['push', 'schedule', 'workflow_dispatch'].includes(event)
-        ? 'success'
-        : 'skipped',
-      OSV_PR_RESULT: event === 'pull_request' ? 'success' : 'skipped',
-      OSV_FULL_RESULT: event === 'pull_request' ? 'skipped' : 'success',
-      CODEQL_RESULT: 'success',
-      SEMGREP_RESULT: 'success',
-      OSV_SCOPE: 'true',
-      SEMGREP_SCOPE: 'true',
-      CODEQL_ACTIONS_SCOPE: 'true',
-      CODEQL_JAVASCRIPT_SCOPE: 'true',
-      PINNED_TOOLS_SCOPE: 'true',
-      ...results,
-    },
+    env: Object.fromEntries(Object.keys(declaredEnv).map((key) => [key, fixture[key]])),
   });
 }
 
-function runOsVRequired(event: string, results: Record<string, string> = {}) {
-  const workflow = readFileSync(resolve(root, '.github/workflows/security.yaml'), 'utf8');
-  const script = jobSection(workflow, 'osv-required').split('        run: |\n')[1];
-  if (!script) throw new Error('Required OSV decision script not found');
-
-  return spawnSync('bash', ['-c', script.replace(/^ {10}/gm, '')], {
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      EVENT_NAME: event,
-      CHANGES_RESULT: 'success',
-      PIN_METADATA_RESULT: 'success',
-      OSV_SCOPE: 'true',
-      OSV_PR_RESULT: event === 'pull_request' ? 'success' : 'skipped',
-      OSV_FULL_RESULT: event === 'pull_request' ? 'skipped' : 'success',
-      ...results,
-    },
-  });
+function runSummaryReport(script: string): string {
+  const directory = mkdtempSync(resolve(tmpdir(), 'security-summary-'));
+  const output = resolve(directory, 'report.md');
+  try {
+    const rendered = spawnSync('bash', ['-c', script], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GITHUB_STEP_SUMMARY: output,
+        CHANGES_RESULT: 'success',
+        PIN_METADATA_RESULT: 'failure',
+        PINNED_TOOLS_RESULT: 'skipped',
+        OSV_PR_RESULT: 'cancelled',
+        OSV_FULL_RESULT: 'skipped',
+        CODEQL_RESULT: 'success',
+        SEMGREP_RESULT: 'failure',
+      },
+    });
+    expect(rendered.status, rendered.stderr).toBe(0);
+    return readFileSync(output, 'utf8');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 type Scope =
@@ -333,10 +421,117 @@ describe('workflow scope integration', () => {
     }
   );
 
+  it('binds both decision calls to the reviewed Action execution closure', () => {
+    expect(readdirSync(resolve(root, decisionPath)).sort()).toEqual(
+      Object.keys(reviewedBlobs).sort()
+    );
+    for (const [file, expected] of Object.entries(reviewedBlobs)) {
+      const path = resolve(root, decisionPath, file);
+      expect(lstatSync(path).isFile()).toBe(true);
+      const content = readFileSync(path);
+      expect(
+        createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex')
+      ).toBe(expected);
+    }
+    for (const parent of ['.github', '.github/actions', decisionPath]) {
+      expect(existsSync(resolve(root, parent, 'package.json'))).toBe(false);
+    }
+    const manifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as {
+      type?: string;
+      imports?: unknown;
+      exports?: unknown;
+    };
+    expect(manifest.type).toBe('module');
+    expect(manifest.imports).toBeUndefined();
+    expect(manifest.exports).toBeUndefined();
+    expect(
+      securityWorkflow
+        .split('\n')
+        .filter((line) => line.includes('uses:') && line.includes(decisionPath))
+    ).toEqual([`        uses: ${decisionPin}`, `        uses: ${decisionPin}`]);
+  });
+
+  it.each(['osv', 'security'] as const)(
+    'passes only the inputs for %s through trusted Node',
+    (mode) => {
+      const { job, step, results, scopes } = decisionJobs[mode];
+      const section = jobSection(securityWorkflow, job);
+      validateJob(section, Object.values(results));
+      expect(section.match(/^ {6}- .+$/gm)).toEqual([
+        `      - uses: ${trustPin}`,
+        `      - name: ${step}`,
+      ]);
+      expect(section).toContain(`      - uses: ${trustPin}\n        id: node_trust\n`);
+      expect(section).not.toMatch(/^ {8}(if|run|with|continue-on-error):/m);
+      const launcher = stepSection(section, step);
+      expect(launcher).toContain(`        uses: ${decisionPin}\n`);
+      expect(stepEnv(launcher)).toEqual({
+        WORKFLOW_DECISION: mode,
+        EVENT_NAME: '${{ github.event_name }}',
+        ...resultEnv(results),
+        ...Object.fromEntries(
+          Object.entries(scopes).map(([variable, output]) => [
+            variable,
+            `\${{ needs.changes.outputs.${output} }}`,
+          ])
+        ),
+      });
+    }
+  );
+
+  it.each(['success', 'failure', 'skipped', 'cancelled'])(
+    'records seven scan results independently when the security decision is %s',
+    (decision) => {
+      const summary = jobSection(securityWorkflow, 'security-summary');
+      const reportStep = 'Record scan outcomes independently of the decision runtime';
+      const verdictStep = 'Require a successful security decision';
+      validateJob(summary, [...Object.values(securityResultJobs), 'security-decision']);
+      expect(summary.match(/^ {6}- .+$/gm)).toEqual([
+        `      - name: ${reportStep}`,
+        `      - name: ${verdictStep}`,
+      ]);
+      expect(summary).not.toMatch(/^ {8}(uses|with|continue-on-error):/m);
+      const report = stepSection(summary, reportStep);
+      expect(report).not.toMatch(/^ {8}if:/m);
+      expect(stepEnv(report)).toEqual(resultEnv(securityResultJobs));
+      const script = report.split('        run: |\n')[1]?.replace(/^ {10}/gm, '');
+      if (!script) throw new Error('Missing shell report');
+      expect(runSummaryReport(script)).toBe(
+        [
+          '## Security scan results',
+          '',
+          '| Check | Result |',
+          '| --- | --- |',
+          '| Change classification | success |',
+          '| Reviewed scanner images | failure |',
+          '| Pinned tool freshness | skipped |',
+          '| OSV PR diff | cancelled |',
+          '| OSV full | skipped |',
+          '| CodeQL | success |',
+          '| Semgrep | failure |',
+          '',
+        ].join('\n')
+      );
+      const condition = stepCondition(summary, verdictStep);
+      expect(condition).toBe("always() && needs.security-decision.result != 'success'");
+      const runs = runInNewContext(
+        condition.replace('needs.security-decision', 'needs.securityDecision'),
+        {
+          always: () => true,
+          needs: { securityDecision: { result: decision } },
+        }
+      ) as boolean;
+      expect(runs).toBe(decision !== 'success');
+      expect(stepSection(summary, verdictStep).trim().split('\n').at(-1)?.trim()).toBe(
+        'run: exit 1'
+      );
+    }
+  );
+
   it.each(['pull_request', 'merge_group', 'push', 'schedule', 'workflow_dispatch'])(
     'validates the actual scanner results for %s without manual status publishing',
     (event) => {
-      const result = runSecuritySummary(event);
+      const result = runDecision('security', event);
       expect(result.status, result.stderr).toBe(0);
       const required = [
         'CHANGES_RESULT',
@@ -350,7 +545,7 @@ describe('workflow scope integration', () => {
       }
       for (const check of required) {
         for (const outcome of ['failure', 'cancelled', 'skipped', '']) {
-          expect(runSecuritySummary(event, { [check]: outcome }).status, check).toBe(1);
+          expect(runDecision('security', event, { [check]: outcome }).status, check).toBe(1);
         }
       }
       for (const scope of [
@@ -360,46 +555,46 @@ describe('workflow scope integration', () => {
         'CODEQL_JAVASCRIPT_SCOPE',
         'PINNED_TOOLS_SCOPE',
       ]) {
-        expect(runSecuritySummary(event, { [scope]: '' }).status, scope).toBe(1);
-        expect(runSecuritySummary(event, { [scope]: 'unknown' }).status, scope).toBe(1);
+        expect(runDecision('security', event, { [scope]: '' }).status, scope).toBe(1);
+        expect(runDecision('security', event, { [scope]: 'unknown' }).status, scope).toBe(1);
       }
       const alternate = event === 'pull_request' ? 'OSV_FULL_RESULT' : 'OSV_PR_RESULT';
-      expect(runSecuritySummary(event, { [alternate]: 'success' }).status).toBe(1);
+      expect(runDecision('security', event, { [alternate]: 'success' }).status).toBe(1);
     }
   );
 
   it.each(['pull_request', 'merge_group', 'push', 'schedule', 'workflow_dispatch'])(
     'keeps the legacy OSV context event-selected for %s',
     (event) => {
-      expect(runOsVRequired(event).status).toBe(0);
+      expect(runDecision('osv', event).status).toBe(0);
       for (const input of [
         'CHANGES_RESULT',
         'PIN_METADATA_RESULT',
         'OSV_SCOPE',
         event === 'pull_request' ? 'OSV_PR_RESULT' : 'OSV_FULL_RESULT',
       ]) {
-        expect(runOsVRequired(event, { [input]: '' }).status, input).toBe(1);
+        expect(runDecision('osv', event, { [input]: '' }).status, input).toBe(1);
       }
       const alternate = event === 'pull_request' ? 'OSV_FULL_RESULT' : 'OSV_PR_RESULT';
-      expect(runOsVRequired(event, { [alternate]: 'success' }).status).toBe(1);
+      expect(runDecision('osv', event, { [alternate]: 'success' }).status).toBe(1);
     }
   );
 
   it('rejects unsupported security events', () => {
-    expect(runSecuritySummary('unknown').status).toBe(1);
-    expect(runOsVRequired('unknown').status).toBe(1);
+    expect(runDecision('security', 'unknown').status).toBe(1);
+    expect(runDecision('osv', 'unknown').status).toBe(1);
   });
 
   it('preserves an explicitly classified unaffected-path no-op', () => {
     expect(
-      runSecuritySummary('pull_request', {
+      runDecision('security', 'pull_request', {
         OSV_SCOPE: 'false',
         SEMGREP_SCOPE: 'false',
         CODEQL_ACTIONS_SCOPE: 'false',
         CODEQL_JAVASCRIPT_SCOPE: 'false',
       }).status
     ).toBe(0);
-    expect(runOsVRequired('pull_request', { OSV_SCOPE: 'false' }).status).toBe(0);
+    expect(runDecision('osv', 'pull_request', { OSV_SCOPE: 'false' }).status).toBe(0);
   });
 
   it('keeps every required check name and explicit no-op path in CI and Security', () => {

@@ -125,9 +125,14 @@ the Action pin, refresh the test-only snapshots under
 SHA-256 values. Run the classification and workflow-scope unit suites.
 The automation pin is independent of the runtime gitlink.
 
-Shell still runs bootstrap, checkout and launch steps and evaluates the
-required OSV and security summaries. These jobs interpret every selected and
-skipped result without a checkout or a project runtime.
+Shell handles bootstrap, checkout and launch steps. The required OSV check and
+the security decision call the repository-owned `workflow-decision` Action at
+the same reviewed commit. After the trust primer, the runner's Node 24 loads
+erasable TypeScript directly. The two decision jobs have empty token permissions
+and pass only event, result and classification values. A separate shell-only
+job writes the seven-row security summary before enforcing the security decision
+result. See [OSV workflow ownership and validation](docs/osv-workflow.md) for
+pin maintenance and rollback.
 `scripts/release/verify-publication.ts` owns the locked release Latest and
 existing-asset guard. The workflow invokes it before the publish action.
 
