@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { win32 } from 'node:path';
 
 const COMMAND_TIMEOUT_MS = 3_000;
 const POLL_MS = 100;
+const TASKKILL_EXIT_TIMEOUT_MS = 1_000;
+const POWERSHELL_STARTUP_ALLOWANCE_MS = 2_000;
+const TASKKILL_SETTLED = 'taskkill settled';
+// Use the same lossless creation time for port inspection, capture, and termination.
+export const CIM_CHROME_PROCESS_FIELDS = [
+  'ProcessId',
+  "@{Name='CreationDate';Expression={if($null -ne $_.CreationDate){[string]$_.CreationDate.ToUniversalTime().Ticks}}}",
+  'ExecutablePath',
+  'CommandLine',
+].join(',');
 
 interface WindowsProcessRecord {
   ProcessId: unknown;
@@ -27,6 +37,17 @@ export interface ChromeProcessIdentity {
   executablePath: string;
   commandLine: string;
   profile: string;
+}
+
+export interface ChromeProcessExit {
+  alreadyExited: boolean;
+}
+
+export class UnsettledChromeTerminationError extends Error {
+  constructor(cause: unknown) {
+    super('Could not confirm that Windows taskkill settled', { cause });
+    this.name = 'UnsettledChromeTerminationError';
+  }
 }
 
 type QueryProcess = (processId: number, timeoutMs?: number) => Promise<WindowsProcessRecord | null>;
@@ -106,66 +127,108 @@ export function isOwnedChromeProcess(
   );
 }
 
-function queryWindowsProcess(
-  processId: number,
-  timeoutMs = COMMAND_TIMEOUT_MS
-): Promise<WindowsProcessRecord | null> {
+function cimProcessLookup(processId: number): string {
   validatePid(processId);
-  const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${processId}';if($null -eq $p){'null'}else{$p|Select-Object ProcessId,CreationDate,ExecutablePath,CommandLine|ConvertTo-Json -Compress}`;
-  return new Promise<WindowsProcessRecord | null>((resolveQuery, rejectQuery) => {
+  return `Get-CimInstance Win32_Process -Filter 'ProcessId = ${processId}' -ErrorAction Stop`;
+}
+
+function runPowerShell(
+  script: string,
+  timeoutMs: number,
+  { requireTaskkillSettlement = false } = {}
+): Promise<string> {
+  return new Promise<string>((resolveCommand, rejectCommand) => {
     execFile(
       executable('WindowsPowerShell\\v1.0\\powershell.exe'),
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
       { encoding: 'utf8', maxBuffer: 65_536, timeout: timeoutMs, windowsHide: true },
-      (error, stdout) => {
-        if (error) rejectQuery(error);
-        else {
-          try {
-            const parsed: unknown = JSON.parse(stdout.trim().replace(/^\uFEFF/u, ''));
-            if (parsed === null) {
-              resolveQuery(null);
-            } else if (typeof parsed === 'object' && !Array.isArray(parsed)) {
-              resolveQuery({
-                ProcessId: 'ProcessId' in parsed ? parsed.ProcessId : undefined,
-                CreationDate: 'CreationDate' in parsed ? parsed.CreationDate : undefined,
-                ExecutablePath: 'ExecutablePath' in parsed ? parsed.ExecutablePath : undefined,
-                CommandLine: 'CommandLine' in parsed ? parsed.CommandLine : undefined,
-              });
-            } else {
-              rejectQuery(new Error('Invalid Windows process query response'));
-            }
-          } catch (parseError) {
-            rejectQuery(parseError);
-          }
-        }
+      (error, stdout, stderr) => {
+        if (
+          requireTaskkillSettlement &&
+          stdout.trim().split(/\r?\n/u).at(-1) !== TASKKILL_SETTLED
+        ) {
+          rejectCommand(new UnsettledChromeTerminationError(error));
+        } else if (error) rejectCommand(error);
+        else if (stderr.trim()) rejectCommand(new Error('Windows process command wrote to stderr'));
+        else resolveCommand(stdout);
       }
     );
   });
 }
 
-function taskkillTree(processId: number): Promise<void> {
-  validatePid(processId);
-  return new Promise<void>((resolveKill, rejectKill) => {
-    const child = spawn(executable('taskkill.exe'), ['/PID', String(processId), '/T', '/F'], {
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    const timeout = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {}
-      rejectKill(new Error('Timed out terminating the owned Chrome process tree'));
-    }, COMMAND_TIMEOUT_MS);
-    child.once('error', (error) => {
-      clearTimeout(timeout);
-      rejectKill(error);
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timeout);
-      if (code === 0) resolveKill();
-      else rejectKill(new Error(`taskkill failed for owned Chrome process ${processId} (${code})`));
-    });
-  });
+async function queryWindowsProcess(
+  processId: number,
+  timeoutMs = COMMAND_TIMEOUT_MS
+): Promise<WindowsProcessRecord | null> {
+  const stdout = await runPowerShell(
+    `$ErrorActionPreference='Stop'
+$p=${cimProcessLookup(processId)}
+if ($null -eq $p) { 'null' }
+else { $p | Select-Object ${CIM_CHROME_PROCESS_FIELDS} | ConvertTo-Json -Compress }`,
+    timeoutMs
+  );
+  const parsed: unknown = JSON.parse(stdout.trim().replace(/^\uFEFF/u, ''));
+  if (parsed === null) return null;
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid Windows process query response');
+  }
+  return {
+    ProcessId: 'ProcessId' in parsed ? parsed.ProcessId : undefined,
+    CreationDate: 'CreationDate' in parsed ? parsed.CreationDate : undefined,
+    ExecutablePath: 'ExecutablePath' in parsed ? parsed.ExecutablePath : undefined,
+    CommandLine: 'CommandLine' in parsed ? parsed.CommandLine : undefined,
+  };
+}
+
+async function taskkillTree(identity: ChromeProcessIdentity): Promise<void> {
+  const { processId, creationDate, executablePath, commandLine } = identity;
+  const expected = Buffer.from(
+    JSON.stringify({
+      creationDate,
+      executablePath,
+      commandLine,
+      taskkill: executable('taskkill.exe'),
+    })
+  ).toString('base64');
+  // Keeping the process handle open prevents PID reuse between the CIM check and taskkill.
+  const script = `$ErrorActionPreference='Stop'
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$process = $null
+$killer = $null
+$settled = $true
+try {
+  $expected = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${expected}')) | ConvertFrom-Json
+  $process = [Diagnostics.Process]::GetProcessById(${processId})
+  $null = $process.Handle
+  $p = ${cimProcessLookup(processId)} -OperationTimeoutSec 2
+  if ($null -eq $p) { return }
+  $current = $p | Select-Object ${CIM_CHROME_PROCESS_FIELDS}
+  if ($current.ProcessId -ne ${processId} -or $current.CreationDate -cne $expected.creationDate -or
+      $current.ExecutablePath -ine $expected.executablePath -or $current.CommandLine -cne $expected.commandLine) {
+    throw 'Chrome process identity changed; refusing taskkill'
+  }
+  if ($clock.ElapsedMilliseconds -ge ${COMMAND_TIMEOUT_MS}) {
+    throw 'Timed out verifying the owned Chrome process before taskkill'
+  }
+  $settled = $false
+  $killer = Start-Process -FilePath $expected.taskkill -ArgumentList '/PID','${processId}','/T','/F' -NoNewWindow -PassThru
+  $settled = $killer.WaitForExit(${COMMAND_TIMEOUT_MS})
+  if (-not $settled) {
+    try { $killer.Kill() }
+    finally { $settled = $killer.WaitForExit(${TASKKILL_EXIT_TIMEOUT_MS}) }
+    throw 'Timed out terminating the owned Chrome process tree'
+  }
+  if ($killer.ExitCode -ne 0) { throw "taskkill failed for owned Chrome process ${processId} ($($killer.ExitCode))" }
+} finally {
+  if ($null -ne $killer) { $killer.Dispose() }
+  if ($null -ne $process) { $process.Dispose() }
+  if ($settled) { '${TASKKILL_SETTLED}' }
+}`;
+  await runPowerShell(
+    script,
+    2 * COMMAND_TIMEOUT_MS + TASKKILL_EXIT_TIMEOUT_MS + POWERSHELL_STARTUP_ALLOWANCE_MS,
+    { requireTaskkillSettlement: true }
+  );
 }
 
 export async function captureOwnedChromeProcess(
@@ -204,9 +267,9 @@ export async function terminateOwnedChromeProcess(
   }: {
     delay?: (ms: number) => Promise<void>;
     queryProcess?: QueryProcess;
-    terminateTree?: (processId: number) => Promise<void>;
+    terminateTree?: (identity: ChromeProcessIdentity) => Promise<void>;
   } = {}
-): Promise<{ alreadyExited: boolean }> {
+): Promise<ChromeProcessExit> {
   validatePid(identity?.processId);
   if (!identity) throw new Error('Browser process identity is required');
   const current = await queryProcess(identity.processId);
@@ -216,8 +279,9 @@ export async function terminateOwnedChromeProcess(
   }
   let terminationError: unknown;
   try {
-    await terminateTree(identity.processId);
+    await terminateTree(identity);
   } catch (error) {
+    if (error instanceof UnsettledChromeTerminationError) throw error;
     terminationError = error;
   }
   const deadline = Date.now() + COMMAND_TIMEOUT_MS;
@@ -225,7 +289,14 @@ export async function terminateOwnedChromeProcess(
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) break;
     const remaining = await queryProcess(identity.processId, remainingMs);
-    if (remaining === null || !isOwnedChromeProcess(remaining, identity)) {
+    // Executable and command-line access may fail while the same process is still present.
+    if (
+      remaining === null ||
+      (remaining.ProcessId === identity.processId &&
+        typeof remaining.CreationDate === 'string' &&
+        /^[1-9][0-9]{0,18}$/u.test(remaining.CreationDate) &&
+        remaining.CreationDate !== identity.creationDate)
+    ) {
       return { alreadyExited: false };
     }
     await delay(POLL_MS);
