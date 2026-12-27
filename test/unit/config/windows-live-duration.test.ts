@@ -351,6 +351,7 @@ describe('natural Chrome ownership boundaries', () => {
         terminateProcessTree: vi.fn(async (value: unknown) => {
           expect(value).toBe(identity);
           ordering.push('terminate-tree');
+          return { alreadyExited: false };
         }),
         removeProfile: vi.fn(async () => {
           ordering.push('remove-profile');

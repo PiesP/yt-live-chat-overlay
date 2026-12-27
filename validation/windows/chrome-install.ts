@@ -26,8 +26,12 @@ import {
   readChatRequestDeadlineSelector,
   runChatRequestDeadline,
 } from './chat-request-deadline.ts';
-import type { ChromeProcessIdentity } from './chrome-process.ts';
-import { captureOwnedChromeProcess, terminateOwnedChromeProcess } from './chrome-process.ts';
+import type { ChromeProcessExit, ChromeProcessIdentity } from './chrome-process.ts';
+import {
+  UnsettledChromeTerminationError,
+  captureOwnedChromeProcess,
+  terminateOwnedChromeProcess,
+} from './chrome-process.ts';
 import { runChromiumBootstrapBoundaries } from './chromium-bootstrap-boundaries.ts';
 import {
   beginChromiumNetworkDiagnostics,
@@ -2567,7 +2571,7 @@ export async function cleanupChromeInstallation(
     waitForExit,
   }: {
     checkProcessAlive?: (processId: number) => Promise<boolean>;
-    terminateProcessTree?: (processId: number) => Promise<unknown>;
+    terminateProcessTree?: (processId: number) => Promise<ChromeProcessExit>;
     waitForExit?: (processId: number, timeoutMs: number) => Promise<boolean>;
   } = {}
 ) {
@@ -2614,28 +2618,23 @@ export async function cleanupChromeInstallation(
       recordError('browser-process-exit-check', error);
     }
     if (!browserProcessExited) {
-      let terminationError: unknown;
-      let terminationErrorStage: string | undefined;
       try {
-        await terminateProcessTree(browserProcessId);
-      } catch (error) {
-        terminationError = error;
-        terminationErrorStage = 'browser-process-tree-termination';
-      }
-      try {
-        browserProcessExited = waitForExit
-          ? await waitForExit(browserProcessId, PROCESS_EXIT_TIMEOUT_MS)
-          : await waitForProcessExit(browserProcessId, checkProcessAlive);
-      } catch (error) {
-        terminationError ??= error;
-        terminationErrorStage ??= 'browser-process-exit-check';
-        browserProcessExited = false;
-      }
-      if (!browserProcessExited) {
-        recordError(
-          terminationErrorStage ?? 'browser-process-tree-exit',
-          terminationError ?? new Error('Task-owned browser process tree did not terminate')
-        );
+        const exit = await terminateProcessTree(browserProcessId);
+        assert(typeof exit?.alreadyExited === 'boolean', 'Owned Chrome exit proof is unavailable');
+        browserProcessExited = true;
+      } catch (terminationError) {
+        if (!(terminationError instanceof UnsettledChromeTerminationError)) {
+          try {
+            browserProcessExited = waitForExit
+              ? await waitForExit(browserProcessId, PROCESS_EXIT_TIMEOUT_MS)
+              : await waitForProcessExit(browserProcessId, checkProcessAlive);
+          } catch (error) {
+            recordError('browser-process-exit-check', error);
+          }
+        }
+        if (!browserProcessExited) {
+          recordError('browser-process-tree-termination', terminationError);
+        }
       }
     }
   } else if (!browserProcessExited) {

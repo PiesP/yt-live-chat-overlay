@@ -16,8 +16,9 @@ import {
   readOwnedBrowserProcessId,
   removeOwnedChromeProfile,
 } from './chrome-install.ts';
-import type { ChromeProcessIdentity } from './chrome-process.ts';
+import type { ChromeProcessExit, ChromeProcessIdentity } from './chrome-process.ts';
 import {
+  CIM_CHROME_PROCESS_FIELDS,
   captureOwnedChromeProcess,
   isOwnedChromeProcess,
   terminateOwnedChromeProcess,
@@ -414,7 +415,7 @@ export function inspectFixedPort(
     processId === undefined
       ? '$record=$null'
       : `$record=Get-CimInstance Win32_Process -Filter 'ProcessId = ${processId}' ` +
-        '-ErrorAction Stop | Select-Object ProcessId,CreationDate,ExecutablePath,CommandLine',
+        `-ErrorAction Stop | Select-Object ${CIM_CHROME_PROCESS_FIELDS}`,
     '@{connections=$connections;process=$record}|ConvertTo-Json -Compress -Depth 4',
   ].join(';');
   return new Promise((resolveInspection, rejectInspection) => {
@@ -839,7 +840,7 @@ export async function cleanupFailedNaturalChrome(
   }: {
     removeProfile?: typeof removeOwnedChromeProfile;
     stopChild?: typeof stopUnidentifiedChild;
-    terminateProcessTree?: (identity: ChromeProcessIdentity) => Promise<unknown>;
+    terminateProcessTree?: (identity: ChromeProcessIdentity) => Promise<ChromeProcessExit>;
   } = {}
 ) {
   const errors: unknown[] = [];
@@ -853,7 +854,8 @@ export async function cleanupFailedNaturalChrome(
   };
   if (browserProcessIdentity) {
     try {
-      await terminateProcessTree(browserProcessIdentity);
+      const exit = await terminateProcessTree(browserProcessIdentity);
+      assert(typeof exit?.alreadyExited === 'boolean', 'Owned Chrome exit proof is unavailable');
       cleanup.processTreeExited = true;
     } catch (error) {
       errors.push(error);
