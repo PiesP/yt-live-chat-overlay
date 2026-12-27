@@ -80,6 +80,14 @@ After `verify:full`, the final userscript build is the development build used
 by E2E. Use the [release verification procedure](docs/release-verification.md)
 for public assets.
 
+The [userscript build](tooling/vite/configs/userscript.ts) writes one unminified
+IIFE with an explicit grant list, the full license banner and a Main renderer
+fallback. Production emits the same header as a standalone `.meta.js` file.
+Development keeps the versioned download URL and omits the metadata file.
+Use inline asset imports for this target. The build rejects a second output
+before writing metadata. The [build tests](test/unit/config/userscript-release.test.ts)
+inspect both artifacts and the standalone asset boundary.
+
 ### Workflow and subprocess entrypoints
 
 Inspect [CI](.github/workflows/ci.yaml), [Security](.github/workflows/security.yaml)
@@ -257,6 +265,11 @@ deterministic fixtures. Before a release, also complete the
 YouTube page in a currently supported Firefox release.
 
 ## Dependency updates
+
+The shipped modules in `bidi-js@1.1.0` do not import the declared
+`require-from-string` loader. The scoped workspace override omits it.
+Recheck both published entry points and the renderer tests on upgrade.
+Remove the override if the dependency is dropped or becomes necessary.
 
 The repository intentionally follows current stable tools after a 24-hour
 cooling window. Keep pnpm trust, build-script, and transitive-source controls

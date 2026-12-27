@@ -1,5 +1,5 @@
 /**
- * Userscript build preset for vite-plugin-monkey based output.
+ * Standalone, unminified userscript build.
  *
  * Applied by the primary vite.config.ts for userscript builds.
  *
