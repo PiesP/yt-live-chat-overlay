@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -11,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { expect, it } from 'vite-plus/test';
@@ -113,7 +114,7 @@ it('has no output, Git process, or output-file side effect when imported', () =>
   });
 });
 
-it('keeps calls independent and runs through a symlink with all 13 outputs', () => {
+it('keeps calls independent and runs through a symlink with every declared output', () => {
   const source = classifyWorkflowChanges(['--paths', 'src/app/page-watcher.ts']);
   const docs = classifyWorkflowChanges(['--paths', 'README.md']);
   expect(source.has('quality')).toBe(true);
@@ -137,15 +138,39 @@ it('keeps calls independent and runs through a symlink with all 13 outputs', () 
   });
 });
 
-it('selects all scopes when the trusted base has no TypeScript classifier', () => {
-  for (const filename of ['ci.yaml', 'security.yaml']) {
+function reviewedAction(directory: string): string {
+  const inputs = [
+    ['action.yaml', '60a9e6ecf0564be24f08428485ec24cb0a1e5e9131f1c380933ffe1a65005823'],
+    ['classify.ts', 'a91a05f9bc11b8062ccb2b41e485854c2772c243b7b727115de99ea8b6ae65bc'],
+  ] as const;
+  for (const [name, digest] of inputs) {
+    const bytes = readFileSync(
+      resolve(import.meta.dirname, '../../fixtures/classifier-provider', `${name}.txt`)
+    );
+    expect(createHash('sha256').update(bytes).digest('hex'), name).toBe(digest);
+    writeFileSync(join(directory, name), bytes);
+  }
+  const action = readFileSync(join(directory, 'action.yaml'), 'utf8');
+  const command = action.match(/^ {6}run: (.+)$/m)?.[1];
+  if (!command) throw new Error('Missing classifier launcher');
+  return command;
+}
+
+it.each(['ci.yaml', 'security.yaml'])(
+  '%s classifies the trusted base and never executes the proposed classifier',
+  (filename) => {
     fixture((cwd) => {
       write(cwd, 'README.md');
-      const base = commit(cwd, 'base without classifier');
+      const missing = commit(cwd, 'base without classifier');
+      const path = 'scripts/ci/classify-workflow-changes.ts';
+      write(cwd, path, readFileSync(classifier, 'utf8'));
+      const trusted = commit(cwd, 'trusted classifier');
+      write(cwd, 'README.md', 'updated\n');
+      const docs = commit(cwd, 'documentation');
       const marker = join(cwd, 'candidate-ran');
       write(
         cwd,
-        'scripts/ci/classify-workflow-changes.ts',
+        path,
         `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'executed');\n`
       );
       const head = commit(cwd, 'candidate classifier');
@@ -154,33 +179,39 @@ it('selects all scopes when the trusted base has no TypeScript classifier', () =
         'utf8'
       );
       const changes = workflow.match(/^ {2}changes:\n(?:(?!^ {2}[a-z][\w-]*:\n)[\s\S])*/m)?.[0];
-      const script = changes?.split('        run: |\n')[1]?.replace(/^ {10}/gm, '');
-      expect(script, filename).toBeDefined();
-      if (!script) return;
-
+      const profile = changes?.match(/^ {10}profile: ([a-z]+)$/m)?.[1];
+      expect(profile).toBe('overlay');
+      const script = reviewedAction(cwd);
       const outputPath = join(cwd, 'outputs.txt');
-      const result = spawnSync('bash', ['-c', script], {
-        cwd,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          CHECKOUT_OUTCOME: 'success',
-          RUNTIME_OUTCOME: 'success',
-          EVENT_NAME: 'pull_request',
-          BASE_SHA: base,
-          HEAD_SHA: head,
-          RUNNER_TEMP: cwd,
-          GITHUB_OUTPUT: outputPath,
-        },
-      });
-      expect(result.status, `${filename}: ${result.stderr}`).toBe(0);
-      expect(existsSync(marker)).toBe(false);
-      expect(readFileSync(outputPath, 'utf8').trim().split('\n')).toEqual(
-        SCOPES.map((scope) => `${scope}=true`)
-      );
+      const run = (base: string, eventHead: string) => {
+        writeFileSync(outputPath, '');
+        const result = spawnSync('bash', ['-e', '-c', script], {
+          cwd,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+            CLASSIFIER_PROFILE: profile,
+            GITHUB_ACTION_PATH: cwd,
+            GITHUB_EVENT_NAME: 'pull_request',
+            BASE_SHA: base,
+            HEAD_SHA: eventHead,
+            RUNNER_TEMP: cwd,
+            GITHUB_OUTPUT: outputPath,
+          },
+        });
+        expect(result.status, `${filename}: ${result.stderr}`).toBe(0);
+        expect(existsSync(marker)).toBe(false);
+        return readFileSync(outputPath, 'utf8').trim().split('\n');
+      };
+      expect(run(missing, head)).toEqual(SCOPES.map((scope) => `${scope}=true`));
+      const selected = run(trusted, docs);
+      expect(selected).toContain('quality=false');
+      expect(selected).toContain('semgrep=true');
+      expect(selected).toHaveLength(SCOPES.length);
     });
   }
-});
+);
 
 function expectSource(scopes: Scopes): void {
   expect(scopes).toMatchObject({

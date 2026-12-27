@@ -115,7 +115,21 @@ uncached runs if provisioning or the browser set changes.
 
 The userscript-manager preparer is a separately bounded **host** command that requires the runtime selected by [`.node-version`](.node-version) and enforced by `assertQualifiedRuntime` in [the preparer](validation/windows/prepare-userscript-manager.ts). Its experimental `node:zlib` ZIP reader is covered by the existing adversarial archive, direct-transport and staged-cleanup fixtures. Node 22/24 remain supported for other project routes, but preparation rejects them before network or filesystem mutation. [The Windows validation guide](validation/windows/README.md) records the local tests, historical extraction evidence and separate source-bound Windows installation gate.
 
-Small workflow shell blocks remain runner bootstrap, checkout, output, and action-launch adapters; revisit them when tested Node entrypoints preserve trusted-source and write ordering. `scripts/release/verify-publication.ts` owns the locked release Latest and existing-asset guard; the workflow invokes it before the publish action.
+CI and security use the pinned [change classification Action](https://github.com/PiesP/browser-core/tree/4bd33a16f92e6913b948f8130c67222b8217263d/automation/actions/classify-changes)
+after Node setup. The Action loads the base revision's classifier on pull
+requests and merge groups. The local `scripts/ci/classify-workflow-changes.ts`
+owns path and diff policy. Each job grants only read access to contents and
+enables every scope if checkout, setup or classification fails. When changing
+the Action pin, refresh the test-only snapshots under
+`test/fixtures/classifier-provider` from that revision and review their
+SHA-256 values. Run the classification and workflow-scope unit suites.
+The automation pin is independent of the runtime gitlink.
+
+Shell still runs bootstrap, checkout and launch steps and evaluates the
+required OSV and security summaries. These jobs interpret every selected and
+skipped result without a checkout or a project runtime.
+`scripts/release/verify-publication.ts` owns the locked release Latest and
+existing-asset guard. The workflow invokes it before the publish action.
 
 Git hooks remain Bash because Git invokes them before pinned Node setup. Browser, Git and vendor binaries are tools rather than handwritten project languages.
 

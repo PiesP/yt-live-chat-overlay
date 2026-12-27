@@ -1,0 +1,71 @@
+name: Classify browser workflow changes
+description: Run the consumer's reviewed path classifier after supported Node setup
+
+inputs:
+  profile:
+    description: Consumer classifier contract (converter, overlay, or gallery)
+    required: true
+
+outputs:
+  all:
+    description: Whether the converter or overlay selected every gate
+    value: ${{ steps.classify.outputs.all }}
+  quality:
+    description: Whether to run quality checks
+    value: ${{ steps.classify.outputs.quality }}
+  unit:
+    description: Whether to run unit tests
+    value: ${{ steps.classify.outputs.unit }}
+  core:
+    description: Whether to run overlay core checks
+    value: ${{ steps.classify.outputs.core }}
+  e2e:
+    description: Whether to run end-to-end tests
+    value: ${{ steps.classify.outputs.e2e }}
+  build:
+    description: Whether to run the build
+    value: ${{ steps.classify.outputs.build }}
+  dependency:
+    description: Whether to run the converter dependency scan
+    value: ${{ steps.classify.outputs.dependency }}
+  osv:
+    description: Whether to run the overlay or gallery dependency scan
+    value: ${{ steps.classify.outputs.osv }}
+  codeql:
+    description: Whether to run converter CodeQL analysis
+    value: ${{ steps.classify.outputs.codeql }}
+  codeql_actions:
+    description: Whether to run CodeQL Actions analysis
+    value: ${{ steps.classify.outputs.codeql_actions }}
+  codeql_javascript:
+    description: Whether to run CodeQL JavaScript analysis
+    value: ${{ steps.classify.outputs.codeql_javascript }}
+  semgrep:
+    description: Whether to run Semgrep
+    value: ${{ steps.classify.outputs.semgrep }}
+  semgrep_full:
+    description: Whether to run the full converter Semgrep scan
+    value: ${{ steps.classify.outputs.semgrep_full }}
+  security_tools:
+    description: Whether to check converter scanner pins
+    value: ${{ steps.classify.outputs.security_tools }}
+  pinned_tools:
+    description: Whether to check overlay scanner pins
+    value: ${{ steps.classify.outputs.pinned_tools }}
+  reason:
+    description: Gallery classification reason
+    value: ${{ steps.classify.outputs.reason }}
+
+runs:
+  using: composite
+  steps:
+    - name: Classify the consumer checkout
+      id: classify
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CLASSIFIER_PROFILE: ${{ inputs.profile }}
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+      run: node "$GITHUB_ACTION_PATH/classify.ts"
