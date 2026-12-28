@@ -373,7 +373,7 @@ packages:
 
   '@piesp/browser-core@file:packages/core':
     resolution: {directory: packages/core, type: directory}
-    engines: {node: ^22.24.0 || ^24.24.0 || >=26.15.0, pnpm: '>=12.14.0'}
+    engines: {node: ^22.24.0 || ^24.24.0 || >=26.15.1, pnpm: '>=12.14.0'}
 
   '@playwright/test@1.66.1':
     resolution: {integrity: sha512-JDVkFvGJAOGyod8pCw6ts/Xz/IWaL0zo9VFLMRwZhrHocq2jEohmLJo1urZBTISHj2OGodaJX9y+O5Jpi85TgA==}
