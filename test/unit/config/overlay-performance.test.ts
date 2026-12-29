@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PiesP
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
@@ -74,6 +77,17 @@ function fixture(replica: number): Report {
 }
 
 describe('hosted overlay evidence', () => {
+  it('compares the PR merge ref with its own base for pixel parity', () => {
+    const workflow = readFileSync(
+      resolve(import.meta.dirname, '../../../.github/workflows/overlay-performance.yaml'),
+      'utf8'
+    );
+    expect(workflow).toContain(
+      'BASE: ${{ inputs.baseline || github.event.pull_request.base.sha }}'
+    );
+    expect(workflow).toContain('CANDIDATE: ${{ inputs.candidate || github.sha }}');
+  });
+
   it('requires two distinct runners, matched inputs and complete cohorts', () => {
     const a = fixture(1),
       b = fixture(2);

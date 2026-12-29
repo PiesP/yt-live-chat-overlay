@@ -1,11 +1,13 @@
 # Hosted overlay comparison
 
 Use **Actions → Overlay performance → Run workflow** on a reviewed ref.
-Supply full commit SHAs reachable from that checkout. The default A is
-`b496a29e151819767be2c6cedba7d92c5e79941f`, before the layout changes.
-B defaults to the selected ref. The first manual comparison uses
-`57ea7c5986265b126376c6c2bd79a28596b61900`. Changes to this harness in
-same-repository PRs also run it. Use a new run to replicate a result.
+Use full commit SHAs reachable from that checkout. The manual baseline
+defaults to `143a37548a968ae56756c88cf8ee9a0e96ddb062`, before fixed-layout
+reuse. B defaults to the selected ref. For same-repository harness PRs,
+compare the event's base SHA with its merge ref. Older measurements against
+`b496a29e151819767be2c6cedba7d92c5e79941f` predate changes to the rendered
+pixels and cannot qualify the new fixed-mode comparisons. Use a new run to
+replicate a result.
 The workflow is read-only, advisory and independent of release publication.
 
 ## What runs

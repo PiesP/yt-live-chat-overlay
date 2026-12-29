@@ -6,7 +6,7 @@ on:
       baseline:
         description: Baseline commit SHA (40 hex characters, reachable from the selected ref)
         required: true
-        default: 'b496a29e151819767be2c6cedba7d92c5e79941f'
+        default: '143a37548a968ae56756c88cf8ee9a0e96ddb062'
         type: string
       candidate:
         description: Candidate commit SHA (blank uses the selected ref)
@@ -58,7 +58,7 @@ jobs:
         run: test "$(node -p "require('@playwright/test/package.json').version")" = "1.66.1"
       - name: Measure mixed chat, Worker and frame work with null and delay controls
         env:
-          BASE: ${{ inputs.baseline || 'b496a29e151819767be2c6cedba7d92c5e79941f' }}
+          BASE: ${{ inputs.baseline || github.event.pull_request.base.sha }}
           CANDIDATE: ${{ inputs.candidate || github.sha }}
           REPLICA: ${{ matrix.replica }}
         run: |
