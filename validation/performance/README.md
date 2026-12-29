@@ -39,7 +39,9 @@ input accounting, actual monitor latency or long-session memory.
   snapshot. Older protocols report aggregate admission. Check every
   per-message outcome when supplied. The P95 round trip starts at postMessage.
   This case does not claim the 240 messages were displayed.
-- **render-main / render-worker** use scrolling mode and sum time inside
+- **render-main / render-worker** use scrolling mode. **top-main / top-worker**
+  and **bottom-main / bottom-worker** use the same text and authors with ordinary messages only,
+  so paid animations do not change the comparison image. Each of the six cases sums time inside
   48 consecutive render callbacks after 12 complete warm frames. All 60
   frames remain in the report. The first 12 are excluded from the sum and
   frame-interval P95.
@@ -47,8 +49,9 @@ input accounting, actual monitor latency or long-session memory.
   from elapsed wall time including startup and waiting, and the P95 interval
   between callback starts. Neither is a measurement of GPU completion.
 
-After each drawing test a downscaled Canvas readback must contain nonzero
-alpha. This checks for blank output, not text or screenshot equality.
+After timing, fixed comparisons require matching full-size Canvas RGBA hashes
+and final draw order across all samples on each runner. Other drawing cases
+check a downscaled readback for nonzero alpha only.
 A 1280×1440 viewport at DPR 1 leaves space for the full mix. In a separate
 1000-pixel-high setup trial, cards and lane reservations prevented all
 16 top-mode messages from appearing at once. Do not infer behavior on

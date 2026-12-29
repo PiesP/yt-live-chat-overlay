@@ -34,6 +34,33 @@ describe('source-bound FAR observer', () => {
     expect(() => new Script(observed)).not.toThrow();
   });
 
+  it('identifies the minified Worker painter with active layouts and rejects ambiguous matches', async () => {
+    const context = createContext({
+      Blob,
+      Worker: class {},
+      HTMLMediaElement: class {},
+      window: {},
+    });
+    new Script(farColorPrelude(false)).runInContext(context);
+    const base = 'function Z(e,t,n,r,i,a,o,s,c,l,u,d,f,p=`0px`,m,h){return t.content.length>0}';
+    const wrap = (body: string): Blob => {
+      Object.assign(context, {
+        source: body + ';var OffscreenCanvas;self.onmessage=e=>{renderer.handleMessage(e)};',
+      });
+      return new Script('new Blob([source],{type:"text/javascript"})').runInContext(context);
+    };
+    for (const painter of [base, base.replace(',m,h)', ',m)'), base.replace(',m,h)', ')')]) {
+      expect(await wrap(painter).text()).toContain('Z=globalThis.__ytFarWrap(Z)');
+    }
+    expect(() => wrap(base + base.replace('function Z', 'function W'))).toThrow(/painter changed/);
+    expect(() =>
+      wrap(
+        base.replace('t.content.length>0', 'false') +
+          ';function decoy(t){return t.content.length>0}'
+      )
+    ).toThrow(/painter changed/);
+  });
+
   it('rejects packaged drift and preserves the original page bytes around its insertion', () => {
     expect(() => observeFarColorPage('main();')).toThrow();
     const source = 'function renderRegularMessage(){}\n\tmain();\n';

@@ -5,17 +5,20 @@ import type { ChatMessage } from '@app-types';
 import {
   type AnyCanvasContext,
   renderRegularMessage,
+  renderWrappedContentSegments,
   renderSegment,
   type TextBitmapCache,
   warmTextBitmapCache,
 } from '@renderer/canvas/shared';
 import { LaneAllocator, type LanePlacement } from '@renderer/layout/lane-allocator';
+import { releaseCardPlan, releaseCardPlans } from '@renderer/layout/paid-card-plan';
 import { getRegularContentBounds } from '@renderer/layout/row-geometry';
 import { estimateMessageDimensions } from '@renderer/shared';
 import {
   clearTextMeasurementCaches,
   getFontString,
   measureTextTopBounds,
+  measureTextHeight,
 } from '@renderer/text-measure';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -569,4 +572,159 @@ describe('complete ordinary row geometry', () => {
     expect(measure).toHaveBeenCalledTimes(2);
     expect(ctx.getImageData(0, 0, 400, 200).data).toEqual(directPixels);
   });
+});
+
+describe('fixed ordinary draw layout', () => {
+  it.each(['ink', 'height'] as const)(
+    'refreshes a provisional %s after a successful layout probe',
+    (failed) => {
+      const ctx = createCanvas(220, 180).getContext('2d')!;
+      const owner = {};
+      const font = getFontString(24, 'bold', family);
+      const word = 'Recovered';
+      let ready = false;
+      const measure = vi
+        .spyOn(CanvasRenderingContext2D.prototype, 'measureText')
+        .mockImplementation(
+          (text) =>
+            ({
+              width: 90,
+              actualBoundingBoxLeft: 0,
+              actualBoundingBoxRight: 90,
+              actualBoundingBoxAscent:
+                !ready && text === (failed === 'height' ? 'Mg' : word)
+                  ? NaN
+                  : text === 'Mg'
+                    ? 21
+                    : 3,
+              actualBoundingBoxDescent: text === 'Mg' ? (failed === 'height' ? 30 : 1) : 15,
+            }) as TextMetrics
+        );
+      const draw = (active?: object) =>
+        renderWrappedContentSegments(
+          ctx,
+          [{ type: 'text', content: word }],
+          0,
+          0,
+          200,
+          3,
+          'black',
+          24,
+          0,
+          0,
+          noBitmap,
+          noImages,
+          () => font,
+          () => 90,
+          undefined,
+          active,
+          family
+        );
+      const initial = draw(owner);
+      ready = true;
+      if (failed === 'ink')
+        expect(measureTextTopBounds(font, 24, word, ctx)).toEqual({ above: 3, below: 15 });
+      else expect(measureTextHeight(font, 24)).toBe(51);
+      const fresh = draw();
+      expect(measure).toHaveBeenCalled();
+      expect(initial).not.toBe(fresh);
+      expect(draw(owner)).toBe(fresh);
+    }
+  );
+
+  it.each(['top', 'bottom'] as const)(
+    'reuses %s rows only for matching active content and metrics',
+    (mode) => {
+      const owner = {};
+      const content = [
+        { type: 'text' as const, content: 'Hello مرحبا 한글 abc 👩‍💻' },
+        { type: 'emoji' as const, emoji: { url: 'ready', alt: '🙂', fallbackText: '미소' } },
+      ];
+      const msg = { id: 'same', text: 'fallback', content };
+      const config = {
+        mode,
+        showAuthor: false,
+        fontSize: 22,
+        fontWeight: 'bold',
+        fontFamily: family,
+        color: '#000000',
+        outlineWidthPx: 0,
+        outlineOpacity: 0,
+        backgroundColor: '#00000000',
+        messageWidth: 160,
+        messageHeight: 170,
+      };
+      const emoji = createCanvas(16, 16);
+      emoji.getContext('2d')!.fillRect(0, 0, 16, 16);
+      let ready = false;
+      const images = { get: (url: string) => (ready && url === 'ready' ? emoji : null) };
+      let ctx: AnyCanvasContext = createCanvas(200, 180).getContext('2d')!;
+      let override: string | undefined;
+      const getFont = (size: number) => getFontString(size, 'bold', config.fontFamily);
+      const measure = vi.fn((text: string) => ctx.measureText(text).width);
+      const draw = (active?: object) => {
+        ctx.clearRect(0, 0, 200, 180);
+        renderRegularMessage(
+          ctx,
+          msg,
+          0,
+          0,
+          config,
+          noBitmap,
+          images,
+          Boolean,
+          noImages,
+          Boolean,
+          getFont,
+          measure,
+          override,
+          undefined,
+          undefined,
+          active
+        );
+        return new Uint8Array(ctx.getImageData(0, 0, 200, 180).data.buffer).toHex();
+      };
+      const compare = () => {
+        measure.mockClear();
+        const first = draw(owner);
+        expect(measure).toHaveBeenCalled();
+        measure.mockClear();
+        expect(draw(owner)).toBe(first);
+        expect(measure).not.toHaveBeenCalled();
+        expect(draw()).toBe(first);
+        return first;
+      };
+      const original = compare();
+      ready = true;
+      measure.mockClear();
+      const loaded = draw(owner);
+      expect(measure).not.toHaveBeenCalled();
+      expect(loaded).not.toBe(original);
+      expect(draw()).toBe(loaded);
+      content[1]!.emoji!.url = 'replaced';
+      expect(compare()).toBe(original);
+      content[0]!.content = '第二 테스트';
+      expect(compare()).not.toBe(original);
+      override = '새 번역 123';
+      compare();
+      override = 'updated translation';
+      compare();
+      override = undefined;
+      compare();
+      config.messageWidth = 128;
+      compare();
+      config.outlineWidthPx = 2;
+      compare();
+      config.fontSize = 18;
+      compare();
+      clearTextMeasurementCaches();
+      compare();
+      ctx = new OffscreenCanvas(200, 180).getContext('2d')!;
+      compare();
+      releaseCardPlan(owner);
+      compare();
+      releaseCardPlans([owner]);
+      compare();
+    }
+  );
 });

@@ -26,8 +26,10 @@ import {
 } from '@renderer/layout/card-layout';
 import { getRegularContentBounds } from '@renderer/layout/row-geometry';
 import {
+  canRetainCardFont,
   getFontString,
   getTextMeasurementGeneration,
+  hasPendingFontHeight,
   measureBoundingBoxWidth,
   measureTextHeight,
   measureTextTopBounds,
@@ -438,6 +440,7 @@ function measureWrappedLineWidth(line: readonly SharedRenderPiece[], spaceWidth:
 }
 
 export interface PreparedWrappedContent {
+  estimated?: true;
   lines: VisualInlinePiece<SharedEmojiPiece>[][];
   lineHeight: number;
   above: number;
@@ -446,6 +449,49 @@ export interface PreparedWrappedContent {
   inkLeft: number;
   inkRight: number;
   truncated: boolean;
+}
+
+// Only live ordinary fixed rows retain a draw layout. The Worker measures against
+// the current canvas font. Images stay outside the plan and are looked up on every draw.
+const fixedLayouts = new WeakMap<
+  object,
+  {
+    ctx: AnyCanvasContext;
+    font: string;
+    fontSize: number;
+    generation: number;
+    width: number;
+    maxLines: number;
+    outline: number;
+    segments: SharedContentSegment[];
+    layout: PreparedWrappedContent;
+  }
+>();
+
+export function releaseFixedLayout(activeCard: object): void {
+  fixedLayouts.delete(activeCard);
+}
+
+function sameSegments(
+  previous: SharedContentSegment[],
+  current: readonly SharedContentSegment[]
+): boolean {
+  return (
+    previous.length === current.length &&
+    previous.every((saved, i) => {
+      const part = current[i];
+      if (!part || saved.type !== part.type) return false;
+      if (part.type === 'text') return saved.content === part.content;
+      return (
+        saved.emojiUrl === part.emojiUrl &&
+        saved.emojiAlt === part.emojiAlt &&
+        saved.emojiFallbackText === part.emojiFallbackText &&
+        saved.emoji?.url === part.emoji?.url &&
+        saved.emoji?.alt === part.emoji?.alt &&
+        saved.emoji?.fallbackText === part.emoji?.fallbackText
+      );
+    })
+  );
 }
 
 const wrappedInkCache = new WeakMap<object, Map<string, { left: number; right: number }>>();
@@ -593,6 +639,7 @@ export function prepareWrappedContent(
     visibleWidth
   );
   const base = measureTextTopBounds(font, fontSize, undefined, context, use);
+  let estimated = base.estimated === true;
   let above = base.above;
   let below = base.below;
   for (const line of visualLines) {
@@ -602,6 +649,7 @@ export function prepareWrappedContent(
       // An image may fail after preparation, so reserve the visible fallback's
       // ink even while the bitmap is currently available in one renderer.
       const bounds = measureTextTopBounds(font, fontSize, text, context, use);
+      estimated ||= bounds.estimated === true;
       above = Math.max(above, bounds.above);
       below = Math.max(below, bounds.below);
     }
@@ -615,6 +663,7 @@ export function prepareWrappedContent(
   );
   const lineHeight = contentLineHeight + requiredStrokeInset * 2;
   return {
+    ...(estimated || hasPendingFontHeight(font) ? { estimated: true as const } : {}),
     lines: visualLines,
     lineHeight,
     above: above + requiredStrokeInset,
@@ -1521,7 +1570,8 @@ export function renderRegularMessage(
   measureTextFn: (text: string, direction?: TextDirection) => number,
   overrideText?: string | null,
   letterSpacing = '0px',
-  activeBidiPlans?: ActiveBidiRunPlanCache
+  activeBidiPlans?: ActiveBidiRunPlanCache,
+  activeCard?: object
 ): void {
   const {
     showAuthor,
@@ -1609,7 +1659,10 @@ export function renderRegularMessage(
       textBitmapCache,
       emojiCache,
       getFontFn,
-      measureTextFn
+      measureTextFn,
+      undefined,
+      activeCard,
+      fontFamily
     );
     ctx.restore();
     return;
@@ -1703,7 +1756,9 @@ export function renderWrappedContentSegments<
   emojiCache: TEmojiCache,
   getFontFn: (fontSize: number) => string,
   measureTextFn?: (text: string, direction?: TextDirection) => number,
-  prepared?: PreparedWrappedContent
+  prepared?: PreparedWrappedContent,
+  activeCard?: object,
+  fontFamily?: string
 ): number {
   if (segments.length === 0) return y;
 
@@ -1714,9 +1769,25 @@ export function renderWrappedContentSegments<
     measureTextFn ??
     ((text: string, direction: TextDirection = 'ltr') => measureTextWidth(text, font, direction));
   const emojiSize = Math.round(fontSize * rendererLayout.emojiSize);
-  const layout =
-    prepared ??
-    prepareWrappedContent(
+  const retain = activeCard && fontFamily && canRetainCardFont(fontFamily);
+  const cached = retain && fixedLayouts.get(activeCard);
+  let layout = prepared;
+  if (
+    !layout &&
+    cached &&
+    cached.ctx === ctx &&
+    cached.font === font &&
+    cached.fontSize === fontSize &&
+    cached.generation === getTextMeasurementGeneration() &&
+    cached.width === maxWidth &&
+    cached.maxLines === maxLines &&
+    cached.outline === outlineWidthPx &&
+    sameSegments(cached.segments, segments)
+  ) {
+    layout = cached.layout;
+  }
+  if (!layout) {
+    layout = prepareWrappedContent(
       segments,
       maxWidth,
       maxLines,
@@ -1727,6 +1798,23 @@ export function renderWrappedContentSegments<
       outlineWidthPx,
       'draw'
     );
+    if (retain && !layout.estimated) {
+      fixedLayouts.set(activeCard, {
+        ctx,
+        font,
+        fontSize,
+        generation: getTextMeasurementGeneration(),
+        width: maxWidth,
+        maxLines,
+        outline: outlineWidthPx,
+        layout,
+        // Same-ID edits can mutate a segment or its nested emoji in place.
+        segments: segments.map((part) =>
+          part.emoji ? { ...part, emoji: { ...part.emoji } } : { ...part }
+        ),
+      });
+    } else if (activeCard) releaseFixedLayout(activeCard);
+  }
   const visibleLineCount = layout.lines.length;
   if (visibleLineCount === 0) {
     ctx.restore();

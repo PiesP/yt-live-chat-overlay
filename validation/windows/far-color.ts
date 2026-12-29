@@ -13,6 +13,7 @@ import {
   installNativePageScriptProbe,
   type NativePageScriptProbe,
 } from './native-page-script-probe.ts';
+import { regularMessageFunctionName, regularPainterBody } from './placement-timing.ts';
 import { buildVisibleWatchHtml } from './visible-watch.ts';
 
 const URL = 'https://www.youtube.com/watch?v=windows410FarColor';
@@ -148,26 +149,16 @@ export function observeFarColorPage(source: string): string {
   );
 }
 
-function regularPainter(source: string): string {
-  if (source.includes('function renderRegularMessage(')) return 'renderRegularMessage';
-  const matches = [
-    ...source.matchAll(/function ([A-Za-z_$][\w$]*)\(e,t,n,r,i,a,o,s,c,l,u,d,f,p=`0px`\)\{/gu),
-  ].filter((match) => source.slice(match.index, match.index + 1800).includes('t.content.length>0'));
-  if (matches.length !== 1) throw new Error('Packaged Worker regular painter changed');
-  const name = matches[0]?.[1];
-  if (!name) throw new Error('Packaged Worker painter name unavailable');
-  return name;
-}
-
 /** Instrument only the production Worker Blob; preserve its handler and classifier. */
 export function farColorPrelude(forceFallback: boolean): string {
   const runtime = installColorRuntime.toString();
-  const painter = regularPainter.toString();
+
   return (
     `;(${installColorRuntime.toString()})(false);\n` +
     `
     const runtime = ${JSON.stringify(runtime)};
-    const painter = ${painter};
+    const regularPainterBody = ${regularPainterBody.toString()};
+    const painter = ${regularMessageFunctionName.toString()};
     const NativeBlob = Blob;
     globalThis.Blob = new Proxy(NativeBlob, { construct(target, args) {
       const [parts, options] = args;
@@ -176,6 +167,7 @@ export function farColorPrelude(forceFallback: boolean): string {
         const handler = /self\\.onmessage=([A-Za-z_$][\\w$]*)=>\\{([A-Za-z_$][\\w$]*)\\.handleMessage\\(\\1\\)\\};?\\s*$/.exec(source);
         if (!handler) throw new Error('Packaged Worker handler changed');
         const name = painter(source);
+        if (!name) throw new Error('Packaged Worker regular painter changed');
         const suffix = '\\n;(' + runtime + ')(true);globalThis.__ytFarRenderer=' + handler[2] + ';' + name + '=globalThis.__ytFarWrap(' + name + ');';
         return Reflect.construct(target, [[source + suffix], options]);
       }

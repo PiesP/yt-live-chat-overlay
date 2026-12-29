@@ -6,13 +6,21 @@ export const cases = {
   'mixed-main': { route: 'main', task: 'mixed', count: 16 },
   'mixed-worker': { route: 'worker', task: 'mixed', count: 16 },
   'worker-batches': { route: 'worker', task: 'batch', count: 240 },
-  'render-main': { route: 'main', ...steady },
-  'render-worker': { route: 'worker', ...steady },
+  'render-main': { route: 'main', mode: 'scroll', ...steady },
+  'render-worker': { route: 'worker', mode: 'scroll', ...steady },
+  'top-main': { route: 'main', mode: 'top', ...steady },
+  'top-worker': { route: 'worker', mode: 'top', ...steady },
+  'bottom-main': { route: 'main', mode: 'bottom', ...steady },
+  'bottom-worker': { route: 'worker', mode: 'bottom', ...steady },
 } as const;
 export type CaseId = keyof typeof cases;
 type Config = (typeof cases)[CaseId] & { delay: number };
 type FrameReport = { ids: string[]; elapsed: number[]; intervals: number[]; delayMs: number };
-export function messages(count: number) {
+export function messages(spec: (typeof cases)[CaseId]) {
+  // Fixed comparisons need identical pixels. Keep pulsing cards in the mixed
+  // first-frame and scrolling cases, outside the ordinary row comparison.
+  const fixed = spec.task === 'render' && spec.mode !== 'scroll';
+  const count = spec.count;
   const texts = [
     'Ready for the next scene',
     '다음 장면을 기다립니다',
@@ -26,15 +34,17 @@ export function messages(count: number) {
   return Array.from({ length: count }, (_, i) => {
     const text = texts[i % texts.length];
     if (!text) throw new Error('Missing workload text');
+    const paid = !fixed && i % 8 === 4;
+    const member = !fixed && i % 8 === 5;
     return {
       id: 'bench-' + i,
       author: 'guest' + i,
       authorType: i % 8 === 6 ? 'moderator' : 'normal',
-      kind: i % 8 === 4 ? 'superchat' : i % 8 === 5 ? 'membership' : 'text',
+      kind: paid ? 'superchat' : member ? 'membership' : 'text',
       text,
       content: [{ type: 'text', content: text }],
-      ...(i % 8 === 4 ? { superChat: { amount: '$10', tier: 'red' } } : {}),
-      ...(i % 8 === 5 ? { membershipHeader: 'Member for 12 months' } : {}),
+      ...(paid ? { superChat: { amount: '$10', tier: 'red' } } : {}),
+      ...(member ? { membershipHeader: 'Member for 12 months' } : {}),
     };
   });
 }
@@ -145,7 +155,7 @@ export async function exercise({
     safeBottom: 0,
     translationEnabled: false,
     depthLayersEnabled: false,
-    danmakuMode: spec.task === 'render' ? 'scroll' : 'top',
+    danmakuMode: spec.task === 'render' ? spec.mode : 'top',
     fadeDurationMs: 0,
   };
   const renderer = new window.OverlaySubject.CanvasRenderer(overlay, settings);
@@ -272,16 +282,20 @@ export async function exercise({
       ids = await captured;
     }
     let pixels = 0;
+    let fixedDigest: string | null = null;
     if (frame) {
       for (let i = 0; i < (diagnose ? 6 : 3); i++) await new Promise(requestAnimationFrame);
       const canvas = host.querySelector('canvas');
+      if (!canvas) throw new Error('Missing output canvas');
       const probe = document.createElement('canvas');
-      probe.width = 320;
-      probe.height = 360;
+      const fixed = spec.task === 'render' && spec.mode !== 'scroll';
+      probe.width = fixed ? canvas.width : 320;
+      probe.height = fixed ? canvas.height : 360;
       const ctx = probe.getContext('2d');
-      if (!ctx || !canvas) throw new Error('Missing output canvas');
-      ctx.drawImage(canvas, 0, 0, 320, 360);
-      const rgba = ctx.getImageData(0, 0, 320, 360).data;
+      if (!ctx) throw new Error('Missing readback context');
+      ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
+      const rgba = ctx.getImageData(0, 0, probe.width, probe.height).data;
+      if (fixed) fixedDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', rgba)).toHex();
       for (let i = 3; i < rgba.length; i += 4) if (rgba[i]) pixels++;
     }
     if (failure || manager.isActive !== workerRoute || manager.workerRef !== worker)
@@ -298,6 +312,7 @@ export async function exercise({
       receipts,
       perId,
       pixels,
+      fixedDigest,
       elapsed: frame?.elapsed ?? [],
       intervals: frame?.intervals ?? [],
     };

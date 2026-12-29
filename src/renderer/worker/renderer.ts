@@ -115,8 +115,8 @@ import {
 } from '@renderer/layout/message-schedule';
 import {
   preparePaidCardPlan,
-  releasePaidCardPlan,
-  releasePaidCardPlans,
+  releaseCardPlan,
+  releaseCardPlans,
 } from '@renderer/layout/paid-card-plan';
 import {
   getRegularContentBounds,
@@ -1399,9 +1399,7 @@ export class WorkerRenderer {
       return true;
     }
 
-    if (existing.kind === 'superchat' || existing.kind === 'membership') {
-      releasePaidCardPlan(existing);
-    }
+    releaseCardPlan(existing);
     this.activeBidiPlans.delete(msg.id);
     if (msg.presentationAccounting === 'reported') existing.wasPresented = true;
     if (existing.wasPresented) existing.hasUndrawnPayload = true;
@@ -1579,7 +1577,7 @@ export class WorkerRenderer {
   }
 
   private handleDestroy(): void {
-    releasePaidCardPlans(this.activeMessages);
+    releaseCardPlans(this.activeMessages);
     this.activeBidiPlans.clear();
     this.entryPacing.clear();
     this.drainCursors.clear();
@@ -1624,7 +1622,7 @@ export class WorkerRenderer {
    * preserving decoded-image and text-bitmap caches.
    */
   private handleClearState(epoch = this.currentEpoch): void {
-    releasePaidCardPlans(this.activeMessages);
+    releaseCardPlans(this.activeMessages);
     this.activeBidiPlans.clear();
     this.entryPacing.clear();
     this.drainCursors.clear();
@@ -2162,7 +2160,7 @@ export class WorkerRenderer {
       if (elapsed >= msg.duration) {
         this.removeMessageLookup(msg.id);
         this.releaseQueuedAssetsForOwner(msg.id);
-        releasePaidCardPlan(msg);
+        releaseCardPlan(msg);
         this.activeBidiPlans.delete(msg.id);
         this.expiredMessagesScratch.push(msg);
         continue;
@@ -2366,7 +2364,8 @@ export class WorkerRenderer {
                 this.boundMeasureTextCached,
                 overrideText,
                 msg.speedTier === SPEED_TIER.FAR ? '1px' : undefined,
-                this.activeBidiPlans
+                this.activeBidiPlans,
+                msg
               );
             }
             if (

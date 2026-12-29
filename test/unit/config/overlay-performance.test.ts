@@ -30,7 +30,7 @@ function fixture(replica: number): Report {
     cases: (Object.keys(cases) as CaseId[]).map((id) => {
       const spec = cases[id];
       function sample(ms = 120, delayMs = 0): Sample {
-        const ids = messages(spec.count).map((m) => m.id);
+        const ids = messages(spec).map((m) => m.id);
         const frames = spec.task === 'render' ? 60 : spec.task === 'batch' ? 0 : 1;
         const elapsed = Array.from({ length: frames }, () => 2.5);
         if (frames === 60) {
@@ -47,6 +47,7 @@ function fixture(replica: number): Report {
             () => 1
           ),
           pixels: frames ? 300 : 0,
+          fixedDigest: spec.task === 'render' && spec.mode !== 'scroll' ? 'a'.repeat(64) : null,
           perId: spec.route === 'worker' ? spec.count : 0,
           elapsed,
           intervals: elapsed.slice(1),
@@ -81,10 +82,39 @@ describe('hosted overlay evidence', () => {
       'inconclusive',
       'inconclusive',
       'inconclusive',
+      'inconclusive',
+      'inconclusive',
+      'inconclusive',
+      'inconclusive',
     ]);
     expect(() => compare(a, { ...b, boot: a.boot })).toThrow(/distinct runners/);
     b.cases[1]!.pairs.pop();
     expect(() => compare(a, b)).toThrow(/Incomplete or reordered/);
+  });
+  it('separates fixed mode, scroll and renderer in the input identity', () => {
+    const modes = [
+      'render-main',
+      'render-worker',
+      'top-main',
+      'top-worker',
+      'bottom-main',
+      'bottom-worker',
+    ] as const;
+    expect(new Set(modes.map(inputHash)).size).toBe(modes.length);
+    const a = fixture(1),
+      b = fixture(2);
+    b.cases[5]!.input = inputHash('render-main');
+    expect(() => compare(a, b)).toThrow(/mismatch/i);
+  });
+  it('rejects changed fixed pixels and reordered IDs even on a nonblank frame', () => {
+    const a = fixture(1),
+      b = fixture(2);
+    const sample = b.cases[5]!.pairs[1]!.b;
+    sample.fixedDigest = 'b'.repeat(64);
+    expect(() => compare(a, b)).toThrow(/Fixed raster differs/);
+    sample.fixedDigest = 'a'.repeat(64);
+    sample.ids.reverse();
+    expect(() => compare(a, b)).toThrow(/Fixed draw order differs/);
   });
   it('retains startup observations without charging them to steady rendering', () => {
     const a = fixture(1),

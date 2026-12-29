@@ -4,6 +4,7 @@
 import type { FontWeight } from '@app-types';
 import type { TextDirection } from '@renderer/canvas/bidi-layout';
 import {
+  releaseFixedLayout,
   type PreparedWrappedContent,
   prepareWrappedContent,
   type SharedContentSegment,
@@ -11,31 +12,12 @@ import {
 import { TRANSLATION_FONT_SCALE, TRANSLATION_GAP_PX } from '@renderer/constants';
 import { getAuthorPhotoSlotWidth, getAuthorRowHeight } from '@renderer/layout/card-layout';
 import {
+  canRetainCardFont,
   getFontString,
   getTextMeasurementGeneration,
   measureTextHeight,
 } from '@renderer/text-measure';
-import { DEFAULT_FONT_FAMILY, rendererLayout, spacing } from '@util/design-tokens';
-
-// A document or Worker can register a new face after the first draw without changing
-// the CSS family string or the renderer's settings generation. Keep those draws live.
-function canRetainPaidFont(fontFamily: string): boolean {
-  const faces =
-    typeof document === 'undefined'
-      ? (globalThis as { fonts?: FontFaceSet }).fonts
-      : document.fonts;
-  if (!faces?.size) return true;
-  if (fontFamily !== DEFAULT_FONT_FAMILY) return false;
-  // The default begins with system-ui. Only its named -apple-system fallback
-  // could resolve to a registered face. An escaped CSS spelling is ambiguous.
-  for (const face of faces) {
-    const family = face.family.trim().toLowerCase();
-    if (family.includes('\\') || family.replace(/^["']|["']$/g, '') === '-apple-system') {
-      return false;
-    }
-  }
-  return true;
-}
+import { rendererLayout, spacing } from '@util/design-tokens';
 
 export interface PaidCardPlanInput {
   activeCard?: object | undefined;
@@ -98,12 +80,13 @@ const retainedPlans = new WeakMap<
 >();
 
 /** Release plans even when the renderer keeps the expired draw state in scratch storage. */
-export function releasePaidCardPlan(activeCard: object): void {
+export function releaseCardPlan(activeCard: object): void {
   retainedPlans.delete(activeCard);
+  releaseFixedLayout(activeCard);
 }
 
-export function releasePaidCardPlans(activeCards: readonly object[]): void {
-  for (const activeCard of activeCards) releasePaidCardPlan(activeCard);
+export function releaseCardPlans(activeCards: readonly object[]): void {
+  for (const activeCard of activeCards) releaseCardPlan(activeCard);
 }
 
 function sameLayoutInputs(a: LayoutInputs, b: LayoutInputs): boolean {
@@ -133,7 +116,7 @@ function sameLayoutInputs(a: LayoutInputs, b: LayoutInputs): boolean {
 
 /** Single measured row plan for estimation and both Canvas renderers. */
 export function preparePaidCardPlan(input: PaidCardPlanInput): PaidCardPlan {
-  const retain = !!input.activeCard && canRetainPaidFont(input.fontFamily);
+  const retain = !!input.activeCard && canRetainCardFont(input.fontFamily);
   const retained = input.activeCard && retainedPlans.get(input.activeCard);
   if (
     retain &&
@@ -266,6 +249,6 @@ export function preparePaidCardPlan(input: PaidCardPlanInput): PaidCardPlan {
   if (input.activeCard && retain) {
     const { activeCard, measure: _measure, measureHeight: _measureHeight, ...inputs } = input;
     retainedPlans.set(activeCard, { inputs, generation: getTextMeasurementGeneration(), plan });
-  } else if (input.activeCard && retained) releasePaidCardPlan(input.activeCard);
+  } else if (input.activeCard && retained) releaseCardPlan(input.activeCard);
   return plan;
 }
