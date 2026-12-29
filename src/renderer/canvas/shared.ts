@@ -663,7 +663,7 @@ export function prepareWrappedContent(
   );
   const lineHeight = contentLineHeight + requiredStrokeInset * 2;
   return {
-    ...(estimated || hasPendingFontHeight(font) ? { estimated: true as const } : {}),
+    ...(estimated ? { estimated: true as const } : {}),
     lines: visualLines,
     lineHeight,
     above: above + requiredStrokeInset,
@@ -1798,7 +1798,7 @@ export function renderWrappedContentSegments<
       outlineWidthPx,
       'draw'
     );
-    if (retain && !layout.estimated) {
+    if (retain && !layout.estimated && !hasPendingFontHeight(font)) {
       fixedLayouts.set(activeCard, {
         ctx,
         font,
