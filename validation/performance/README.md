@@ -70,6 +70,12 @@ the second VM. Inject a timed wait before ingress for mixed and batch
 tests. In render tests insert a single synchronous stall in the 25th
 measured callback. Never include controls in the unmodified A/B samples.
 
+The raw evidence keeps the original millisecond samples. After validation,
+the analyzer rounds each elapsed time and measured delay to the nearest
+nanosecond before subtraction. It computes the median, MAD and decision bounds
+in that unit and converts the results to milliseconds for reporting. A tie at
+the required gain or loss threshold is inconclusive.
+
 Positive paired gain is median(A − B) divided by median(A). Use the median
 absolute deviation (MAD) of the paired differences. A/A noise is the
 absolute median difference plus twice MAD. Above max(1 ms, 15% of A),
