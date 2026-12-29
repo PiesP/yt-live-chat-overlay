@@ -4,7 +4,7 @@
 import type { FontWeight } from '@app-types';
 import type { TextDirection } from '@renderer/canvas/bidi-layout';
 import {
-  releaseFixedLayout,
+  releaseRegularLayout,
   type PreparedWrappedContent,
   prepareWrappedContent,
   type SharedContentSegment,
@@ -82,7 +82,7 @@ const retainedPlans = new WeakMap<
 /** Release plans even when the renderer keeps the expired draw state in scratch storage. */
 export function releaseCardPlan(activeCard: object): void {
   retainedPlans.delete(activeCard);
-  releaseFixedLayout(activeCard);
+  releaseRegularLayout(activeCard);
 }
 
 export function releaseCardPlans(activeCards: readonly object[]): void {

@@ -10,6 +10,7 @@ import type { DanmakuMode, FontWeight } from '@app-types';
 import { EMOJI_ALIAS_PATTERN } from '@chat/message-helpers';
 import {
   resolveTextDirection,
+  textRequiresBidiResolution,
   resolveVisualInlineLines,
   type ActiveBidiRunPlanCache,
   resolveVisualInlinePieces,
@@ -451,25 +452,27 @@ export interface PreparedWrappedContent {
   truncated: boolean;
 }
 
-// Only live ordinary fixed rows retain a draw layout. The Worker measures against
-// the current canvas font. Images stay outside the plan and are looked up on every draw.
-const fixedLayouts = new WeakMap<
+// An active card owns at most one layout. Scrolling retains only the text
+// classification. Font metrics, image readiness and drawing stay live.
+const regularLayouts = new WeakMap<
   object,
-  {
-    ctx: AnyCanvasContext;
-    font: string;
-    fontSize: number;
-    generation: number;
-    width: number;
-    maxLines: number;
-    outline: number;
-    segments: SharedContentSegment[];
-    layout: PreparedWrappedContent;
-  }
+  | { mode: 'scroll'; text: string; direct: boolean }
+  | {
+      mode: 'fixed';
+      ctx: AnyCanvasContext;
+      font: string;
+      fontSize: number;
+      generation: number;
+      width: number;
+      maxLines: number;
+      outline: number;
+      segments: SharedContentSegment[];
+      layout: PreparedWrappedContent;
+    }
 >();
 
-export function releaseFixedLayout(activeCard: object): void {
-  fixedLayouts.delete(activeCard);
+export function releaseRegularLayout(activeCard: object): void {
+  regularLayouts.delete(activeCard);
 }
 
 function sameSegments(
@@ -1528,6 +1531,23 @@ export function drawAuthorSection<T>(
 
 // ── Regular message rendering (shared between main-thread and worker) ────────
 
+// With no following piece there is no cursor to advance. A mixed-direction
+// string can still split into multiple runs, even when its first letter is LTR.
+function singleScrollingText(
+  segments: readonly SharedContentSegment[],
+  activeCard?: object
+): string | undefined {
+  const only = segments.length === 1 ? segments[0] : undefined;
+  if (only?.type !== 'text' || !only.content) return undefined;
+  const text = only.content;
+  const saved = activeCard && regularLayouts.get(activeCard);
+  if (saved?.mode === 'scroll' && saved.text === text) return saved.direct ? text : undefined;
+
+  const direct = !textRequiresBidiResolution(text);
+  if (activeCard) regularLayouts.set(activeCard, { mode: 'scroll', text, direct });
+  return direct ? text : undefined;
+}
+
 /** Minimal message shape consumed by renderRegularMessage. */
 export interface RegularMessageLike {
   id?: string;
@@ -1594,7 +1614,9 @@ export function renderRegularMessage(
   } = config;
   renderRegularMessageBackground(ctx, x, y, messageWidth, messageHeight, backgroundColor);
   const fixedMode = config.mode === 'top' || config.mode === 'bottom';
-  if (message.id && (fixedMode || overrideText || message.content.length === 0)) {
+  const single =
+    fixedMode || overrideText ? undefined : singleScrollingText(message.content, activeCard);
+  if (message.id && (fixedMode || overrideText || single || message.content.length === 0)) {
     activeBidiPlans?.delete(message.id);
   }
   if (fixedMode) {
@@ -1683,10 +1705,11 @@ export function renderRegularMessage(
   ).above;
   textY += textAbove;
 
-  if (overrideText) {
+  const directText = overrideText || single || (message.content.length === 0 ? message.text : '');
+  if (directText) {
     renderSegment(
       ctx,
-      overrideText,
+      directText,
       textX,
       textY,
       color,
@@ -1695,7 +1718,8 @@ export function renderRegularMessage(
       outlineOpacity,
       textBitmapCache,
       getFontFn,
-      letterSpacing
+      letterSpacing,
+      single ? 'ltr' : undefined
     );
   } else if (message.content.length > 0) {
     renderContentSegments(
@@ -1716,20 +1740,6 @@ export function renderRegularMessage(
       textAbove,
       activeBidiPlans,
       message.id
-    );
-  } else if (message.text.length > 0) {
-    renderSegment(
-      ctx,
-      message.text,
-      textX,
-      textY,
-      color,
-      fontSize,
-      outlineWidthPx,
-      outlineOpacity,
-      textBitmapCache,
-      getFontFn,
-      letterSpacing
     );
   }
 }
@@ -1777,11 +1787,12 @@ export function renderWrappedContentSegments<
     ((text: string, direction: TextDirection = 'ltr') => measureTextWidth(text, font, direction));
   const emojiSize = Math.round(fontSize * rendererLayout.emojiSize);
   const retain = activeCard && fontFamily && canRetainCardFont(fontFamily);
-  const cached = retain && fixedLayouts.get(activeCard);
+  const cached = retain && regularLayouts.get(activeCard);
   let layout = prepared;
   if (
     !layout &&
     cached &&
+    cached.mode === 'fixed' &&
     cached.ctx === ctx &&
     cached.font === font &&
     cached.fontSize === fontSize &&
@@ -1806,7 +1817,8 @@ export function renderWrappedContentSegments<
       'draw'
     );
     if (retain && !layout.estimated && !hasPendingFontHeight(font)) {
-      fixedLayouts.set(activeCard, {
+      regularLayouts.set(activeCard, {
+        mode: 'fixed',
         ctx,
         font,
         fontSize,
@@ -1820,7 +1832,7 @@ export function renderWrappedContentSegments<
           part.emoji ? { ...part, emoji: { ...part.emoji } } : { ...part }
         ),
       });
-    } else if (activeCard) releaseFixedLayout(activeCard);
+    } else if (activeCard) releaseRegularLayout(activeCard);
   }
   const visibleLineCount = layout.lines.length;
   if (visibleLineCount === 0) {

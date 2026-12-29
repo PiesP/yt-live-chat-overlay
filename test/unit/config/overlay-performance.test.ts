@@ -101,6 +101,8 @@ describe('hosted overlay evidence', () => {
       'inconclusive',
       'inconclusive',
       'inconclusive',
+      'inconclusive',
+      'inconclusive',
     ]);
     expect(() => compare(a, { ...b, boot: a.boot })).toThrow(/distinct runners/);
     b.cases[1]!.pairs.pop();
@@ -114,12 +116,29 @@ describe('hosted overlay evidence', () => {
       'top-worker',
       'bottom-main',
       'bottom-worker',
+      'single-main',
+      'single-worker',
     ] as const;
     expect(new Set(modes.map(inputHash)).size).toBe(modes.length);
     const a = fixture(1),
       b = fixture(2);
     b.cases[5]!.input = inputHash('render-main');
     expect(() => compare(a, b)).toThrow(/mismatch/i);
+  });
+  it('keeps ordinary scroll within the visible text limit and rejects reordered frames', () => {
+    for (const id of ['single-main', 'single-worker'] as const) {
+      const input = messages(cases[id]);
+      expect(input).toHaveLength(16);
+      for (const row of input) {
+        expect(row.kind).toBe('text');
+        expect(row.content).toEqual([{ type: 'text', content: row.text }]);
+        expect(Array.from(row.text).length).toBeLessThanOrEqual(80);
+      }
+      const b = fixture(2);
+      b.cases.find((row) => row.id === id)!.pairs[0]!.b.ids.reverse();
+      expect(() => compare(fixture(1), b)).toThrow(/Ordinary scroll draw order differs/);
+    }
+    expect(messages(cases['render-worker']).some((row) => row.kind === 'superchat')).toBe(true);
   });
   it('rejects changed fixed pixels and reordered IDs even on a nonblank frame', () => {
     const a = fixture(1),

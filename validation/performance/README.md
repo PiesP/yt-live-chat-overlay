@@ -43,9 +43,13 @@ input accounting, actual monitor latency or long-session memory.
   snapshot. Older protocols report aggregate admission. Check every
   per-message outcome when supplied. The P95 round trip starts at postMessage.
   This case does not claim the 240 messages were displayed.
-- **render-main / render-worker** use scrolling mode. **top-main / top-worker**
-  and **bottom-main / bottom-worker** use the same text and authors with ordinary messages only,
-  so paid animations do not change the comparison image. Each of the six cases sums time inside
+- **render-main / render-worker** use scrolling mode with the mixed input.
+  **single-main / single-worker** isolate 16 ordinary single-segment scrolling
+  messages with longer English, Korean, Japanese and Chinese sentences within
+  the 80-code-point display limit. Each frame must retain input order.
+  **top-main / top-worker**
+  and **bottom-main / bottom-worker** use the mixed input’s text and authors with ordinary messages only,
+  so paid animations do not change the comparison image. Each of the eight cases sums time inside
   48 consecutive render callbacks after 12 complete warm frames. All 60
   frames remain in the report. The first 12 are excluded from the sum and
   frame-interval P95.

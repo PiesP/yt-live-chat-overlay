@@ -2226,6 +2226,25 @@ async function waitForProbeConfig(
   );
 }
 
+export async function restoreFixedCapacity(
+  page: Page,
+  backend: Backend,
+  zeroStyle: Awaited<ReturnType<Page['addStyleTag']>>
+) {
+  // Keep the 100px constraint until the viewport fits the restored player.
+  // Releasing the safe area on a stale frame can reserve a single lane for
+  // a full display interval, even after the next resize supplies more lanes.
+  await page.setViewportSize({ width: 720, height: 1000 });
+  await zeroStyle.evaluate((element) => {
+    element.textContent =
+      '#movie_player { height: 800px !important; aspect-ratio: auto !important; }';
+  });
+  const restored = { viewportWidth: 720, playerHeight: 800, mode: 'top' } as const;
+  await waitForProbeConfig(page, backend, { ...restored, safeTop: 0.25, safeBottom: 0.5 });
+  await page.evaluate(() => window.__ytChatOverlay?.applySettings({ safeTop: 0, safeBottom: 0 }));
+  await waitForProbeConfig(page, backend, { ...restored, safeTop: 0, safeBottom: 0 });
+}
+
 export async function waitForIngress(page: Page, backend: Backend, id: string, timeoutMs = 5000) {
   await page.waitForFunction(
     ({ selectedBackend, messageId }) => {
@@ -2968,8 +2987,8 @@ async function runBackend(options: {
         'Transient zero capacity discarded a row'
       )
     );
-    await zeroStyle.evaluate((element) => element.parentNode?.removeChild(element));
-    await page.evaluate(() => window.__ytChatOverlay?.applySettings({ safeTop: 0, safeBottom: 0 }));
+    failureStage = 'restoration:capacity';
+    await restoreFixedCapacity(page, backend, zeroStyle);
     await send('restored');
     failureStage = 'restoration:zero';
     const deferredFrame = await observeVisible(IDS[7], true);
@@ -2983,19 +3002,7 @@ async function runBackend(options: {
         const layout = deferredFrame.layout === 'wide' ? 'wide' : 'stacked';
         return assertRestoredVisibility(deferredFrame, newFrame, IDS[7], IDS[8], layout);
       }) ?? null;
-    // Retain this document and backlog owner; give its existing fixed rows
-    // enough real lanes before the zero-rate source batch is admitted.
-    await page.setViewportSize({ width: 720, height: 1000 });
-    await page.addStyleTag({
-      content: '#movie_player { height: 800px !important; aspect-ratio: auto !important; }',
-    });
-    await waitForProbeConfig(page, backend, {
-      viewportWidth: 720,
-      playerHeight: 800,
-      safeTop: 0,
-      safeBottom: 0,
-      mode: 'top',
-    });
+    // Keep the restored player and backlog owner for the zero-rate batch.
     assert(
       await page.evaluate(() => {
         const player = document.querySelector('#movie_player')?.getBoundingClientRect();

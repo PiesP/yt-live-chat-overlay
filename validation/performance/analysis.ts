@@ -176,9 +176,9 @@ export function inputHash(id: CaseId) {
 
 function checkSample(id: CaseId, sample: Sample) {
   const spec = cases[id];
-  const expected = messages(spec)
-    .map((m) => m.id)
-    .sort();
+  const ordered = messages(spec).map((m) => m.id);
+  if ('single' in spec) assert.deepEqual(sample.ids, ordered, 'Ordinary scroll draw order differs');
+  const expected = ordered.sort();
   assert.deepEqual([...sample.ids].sort(), expected, 'Missing or duplicate IDs');
   const worker = spec.route === 'worker';
   if (spec.task === 'batch')

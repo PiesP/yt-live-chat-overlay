@@ -12,30 +12,44 @@ export const cases = {
   'top-worker': { route: 'worker', mode: 'top', ...steady },
   'bottom-main': { route: 'main', mode: 'bottom', ...steady },
   'bottom-worker': { route: 'worker', mode: 'bottom', ...steady },
+  'single-main': { route: 'main', mode: 'scroll', single: true, ...steady },
+  'single-worker': { route: 'worker', mode: 'scroll', single: true, ...steady },
 } as const;
 export type CaseId = keyof typeof cases;
 type Config = (typeof cases)[CaseId] & { delay: number };
 type FrameReport = { ids: string[]; elapsed: number[]; intervals: number[]; delayMs: number };
 export function messages(spec: (typeof cases)[CaseId]) {
-  // Fixed comparisons need identical pixels. Keep pulsing cards in the mixed
-  // first-frame and scrolling cases, outside the ordinary row comparison.
-  const fixed = spec.task === 'render' && spec.mode !== 'scroll';
+  // The mixed scroll case includes pulsing cards. Isolate ordinary text
+  // separately, without changing the fixed-mode raster controls.
+  const single = 'single' in spec;
+  const ordinary = single || (spec.task === 'render' && spec.mode !== 'scroll');
   const count = spec.count;
-  const texts = [
-    'Ready for the next scene',
-    '다음 장면을 기다립니다',
-    'مرحبا بالعالم',
-    '字幕とチャット',
-    'Thanks for the stream!',
-    'Great work ⭐',
-    'Hello world',
-    'Replay 42',
-  ];
+  const texts = single
+    ? [
+        'I missed the opening scene but I can still follow the story so far.',
+        'The sound of the rain on the window is my favorite part of this scene.',
+        '화면 오른쪽 끝에 있는 작은 간판에도 글자가 써 있는 걸 이제야 발견했네요.',
+        '다음 장면도 기대됩니다. 오늘은 자막이 있어서 이야기를 따라가기 편하네요.',
+        'この前の配信でも話していた場所ですね。夕方になると景色が変わってきれいです。',
+        '最初の場面からもう一度見てみると、いろいろなところにヒントが隠れていますね。',
+        '我刚才一直在看窗外的风景，回头才发现桌子上的那封信已经不见了。',
+        '背景里的小灯一盏接一盏地亮起来了，现在终于看清远处的那座小桥了。',
+      ]
+    : [
+        'Ready for the next scene',
+        '다음 장면을 기다립니다',
+        'مرحبا بالعالم',
+        '字幕とチャット',
+        'Thanks for the stream!',
+        'Great work ⭐',
+        'Hello world',
+        'Replay 42',
+      ];
   return Array.from({ length: count }, (_, i) => {
     const text = texts[i % texts.length];
     if (!text) throw new Error('Missing workload text');
-    const paid = !fixed && i % 8 === 4;
-    const member = !fixed && i % 8 === 5;
+    const paid = !ordinary && i % 8 === 4;
+    const member = !ordinary && i % 8 === 5;
     return {
       id: 'bench-' + i,
       author: 'guest' + i,
@@ -90,6 +104,7 @@ export function installProbe(spec: Config) {
       const valid =
         ids.length === spec.count &&
         new Set(ids).size === ids.length &&
+        (!('single' in spec) || ids.every((id, index) => id === 'bench-' + index)) &&
         ids.every(
           (id) =>
             /^bench-\d+$/.test(id) &&

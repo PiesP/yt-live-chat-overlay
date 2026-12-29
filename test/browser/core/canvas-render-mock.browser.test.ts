@@ -715,6 +715,63 @@ describe('renderRegularMessage mixed content layout', () => {
   };
   const noAuthorPhotos = new Map<string, CanvasImageSource>();
 
+  it.each(['scroll', 'reverse'] as const)(
+    'draws one ordinary %s run without measuring a following position',
+    (mode) => {
+      const ctx = createCanvas(640, 96).getContext('2d')!;
+      const fill = vi.spyOn(ctx, 'fillText');
+      const measure = vi.fn((text: string) => ctx.measureText(text).width);
+      const plans = new ActiveBidiRunPlanCache();
+      const owner = {};
+      const segment = { type: 'text' as const, content: 'English ends in עברית' };
+      const message = { id: 'same', text: 'unused', content: [segment] };
+      const draw = (override?: string) => {
+        fill.mockClear();
+        measure.mockClear();
+        renderRegularMessage(
+          ctx,
+          message,
+          startX,
+          10,
+          { ...config, mode },
+          textBitmapCache,
+          new Map(),
+          () => false,
+          noAuthorPhotos,
+          () => false,
+          () => 'bold 32px system-ui',
+          measure,
+          override,
+          '1px',
+          plans,
+          owner
+        );
+        return fill.mock.calls.map(([text]) => text);
+      };
+
+      expect(draw()).toHaveLength(2);
+      expect(plans.getUsage().entries).toBe(1);
+      for (const text of ['안녕하세요 日本語', '한글 👨‍👩‍👧', '123 ٤٥٦', ' ']) {
+        segment.content = text;
+        expect(draw()).toEqual([text]);
+        expect(measure).not.toHaveBeenCalled();
+        expect(draw()).toEqual([text]);
+        expect(measure).not.toHaveBeenCalled();
+        expect(plans.getUsage().entries).toBe(0);
+      }
+      segment.content = 'A \u2067אב\u2069';
+      expect(draw('replacement')).toEqual(['replacement']);
+      expect(draw().join('')).not.toMatch(/[\u2067\u2069]/u);
+      expect(plans.getUsage().entries).toBe(1);
+      segment.content = '';
+      expect(draw()).toEqual([]);
+      expect(plans.getUsage().entries).toBe(0);
+      message.content = [];
+      expect(draw()).toEqual(['unused']);
+      fill.mockRestore();
+    }
+  );
+
   it.each(['0px', '1px'])('reserves painted runs in one mixed text segment at %s', (gap) => {
     const text = 'A ١٢ أ '.repeat(6) + 'A';
     const message = {

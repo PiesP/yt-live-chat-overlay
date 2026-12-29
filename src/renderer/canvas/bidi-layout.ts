@@ -415,11 +415,16 @@ function piecesRequireBidiResolution<T>(
   const split = multiline || pieces.length > 1;
   for (const piece of pieces) {
     if (piece.type === 'object') continue;
-    for (const codePoint of piece.text) {
-      if (RESOLVER_ONLY_BIDI_CONTROLS.has(codePoint)) return true;
-      const bidiClass = bidi.getBidiCharTypeName(toResolverCharacter(codePoint));
-      if (bidiClass === 'R' || bidiClass === 'AL' || (split && bidiClass === 'AN')) return true;
-    }
+    if (textRequiresBidiResolution(piece.text, split)) return true;
+  }
+  return false;
+}
+
+export function textRequiresBidiResolution(text: string, split = false): boolean {
+  for (const codePoint of text) {
+    if (RESOLVER_ONLY_BIDI_CONTROLS.has(codePoint)) return true;
+    const bidiClass = bidi.getBidiCharTypeName(toResolverCharacter(codePoint));
+    if (bidiClass === 'R' || bidiClass === 'AL' || (split && bidiClass === 'AN')) return true;
   }
   return false;
 }
