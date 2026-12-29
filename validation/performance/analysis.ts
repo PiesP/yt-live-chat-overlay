@@ -128,17 +128,19 @@ export type Report = {
 
 export function inputHash(id: CaseId) {
   return createHash('sha256')
-    .update(JSON.stringify([cases[id], messages(cases[id].count)]))
+    .update(JSON.stringify([cases[id], messages(cases[id])]))
     .digest('hex');
 }
 
 function checkSample(id: CaseId, sample: Sample) {
   const spec = cases[id];
-  const expected = messages(spec.count)
+  const expected = messages(spec)
     .map((m) => m.id)
     .sort();
   assert.deepEqual([...sample.ids].sort(), expected, 'Missing or duplicate IDs');
   const worker = spec.route === 'worker';
+  if (spec.task === 'batch')
+    assert.equal(sample.snapshotPaused, true, 'Worker resumed before snapshot');
   assert.deepEqual([...sample.posted].sort(), worker ? expected : [], 'Posted IDs differ');
   assert.equal(
     sample.receipts.length,
@@ -168,8 +170,23 @@ function check(row: Observation, replica: number) {
     checkSample(row.id, sample);
   }
   const metrics = analyze(row.pairs, replica, row.id);
-  const normal = row.pairs.filter((p) => p.control === 'ab');
   const spec = cases[row.id];
+  if (spec.task === 'render' && spec.mode !== 'scroll') {
+    const control = row.warmup.a;
+    assert(
+      control.fixedDigest && /^[0-9a-f]{64}$/.test(control.fixedDigest),
+      'Missing fixed raster'
+    );
+    for (const sample of [
+      row.warmup.twin,
+      row.warmup.b,
+      ...row.pairs.flatMap((pair) => [pair.a, pair.b]),
+    ]) {
+      assert.equal(sample.fixedDigest, control.fixedDigest, 'Fixed raster differs');
+      assert.deepEqual(sample.ids, control.ids, 'Fixed draw order differs');
+    }
+  }
+  const normal = row.pairs.filter((p) => p.control === 'ab');
   const stats = (side: 'a' | 'b') => {
     const samples = normal.map((p) => p[side]);
     const p95 = (values: number[]) =>

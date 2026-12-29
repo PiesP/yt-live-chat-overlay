@@ -574,7 +574,8 @@ describe('drawStage', () => {
       expect.any(Function),
       undefined,
       undefined,
-      ctx.activeBidiPlans
+      ctx.activeBidiPlans,
+      message
     );
   });
 

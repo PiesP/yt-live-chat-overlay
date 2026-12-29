@@ -16,6 +16,26 @@
 import type { FontWeight } from '@app-types';
 import { DEFAULT_FONT_FAMILY } from '@util/design-tokens';
 
+// A document or Worker can register a new face after the first draw without changing
+// the CSS family string or the renderer's settings generation. Keep those draws live.
+export function canRetainCardFont(fontFamily: string): boolean {
+  const faces =
+    typeof document === 'undefined'
+      ? (globalThis as { fonts?: FontFaceSet }).fonts
+      : document.fonts;
+  if (!faces?.size) return true;
+  if (fontFamily !== DEFAULT_FONT_FAMILY) return false;
+  // The default begins with system-ui. Only its named -apple-system fallback
+  // could resolve to a registered face. An escaped CSS spelling is ambiguous.
+  for (const face of faces) {
+    const family = face.family.trim().toLowerCase();
+    if (family.includes('\\') || family.replace(/^["']|["']$/g, '') === '-apple-system') {
+      return false;
+    }
+  }
+  return true;
+}
+
 let measureCtx: CanvasRenderingContext2D | null | false = null;
 
 /** Callback invoked with wall-clock milliseconds each time measureTextWidth() performs a real measurement (not a cache hit). */
@@ -48,6 +68,12 @@ const WIDTH_CACHE_EVICT_BATCH = Math.floor(WIDTH_CACHE_MAX * 0.1);
  * The Worker measures "Mg" directly on its OffscreenCanvas context.
  */
 const fontMetricsCache = new Map<string, number | null>();
+
+// A later layout probe can replace a failed height without a settings reset.
+// Workers without a document use the stable fallback and have no failed entry.
+export function hasPendingFontHeight(font: string): boolean {
+  return fontMetricsCache.get(font) === null;
+}
 
 export interface TextTopBounds {
   /** Ink above the Canvas `top` origin (e.g. stacked combining marks). */

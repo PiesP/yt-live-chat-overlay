@@ -2062,7 +2062,7 @@ function wrappedContentFunctionName(source: string): string | null {
 
 // Recognize only the emitted painter syntax. Ambiguous slash tokens and template interpolation
 // fail closed instead of scanning outside the owning function.
-function regularPainterBody(source: string, start: number): string | null {
+export function regularPainterBody(source: string, start: number): string | null {
   const emitted = source.slice(start, start + 1800);
   const open = emitted.indexOf('{');
   if (open < 0) return null;
@@ -2081,11 +2081,11 @@ function regularPainterBody(source: string, start: number): string | null {
 }
 
 /** The shared regular painter is the source owner for both wrapped and inline text. */
-function regularMessageFunctionName(source: string): string | null {
+export function regularMessageFunctionName(source: string): string | null {
   if (source.includes('function renderRegularMessage(')) return 'renderRegularMessage';
   const matches = [
     ...source.matchAll(
-      /function ([A-Za-z_$][\w$]*)\(e,t,n,r,i,a,o,s,c,l,u,d,f,p=`0px`(?:,[A-Za-z_$][\w$]*)?\)\{/gu
+      /function ([A-Za-z_$][\w$]*)\(e,t,n,r,i,a,o,s,c,l,u,d,f,p=`0px`(?:,[A-Za-z_$][\w$]*){0,2}\)\{/gu
     ),
   ]
     .filter((match) => regularPainterBody(source, match.index)?.includes('t.content.length>0'))

@@ -909,6 +909,9 @@ describe('Windows placement timing probe', () => {
     expect(
       workerProbeSuffix(currentWorker.replace('O=Yt(e,t,D,O', 'Q=Yt(e,t,D,O'), undefined, true)
     ).toBeNull();
+    const fixedWorker = currentWorker.replace('p=`0px`,m)', 'p=`0px`,m,h)');
+    expect(workerProbeSuffix(fixedWorker, undefined, true)).toContain('wrapRegularMessage(Xt)');
+    expect(workerProbeSuffix(fixedWorker.replace(',m,h)', ',m,h,g)'), undefined, true)).toBeNull();
     const ambiguousWorker = currentWorker.replace(
       'return t.content.length>0',
       'if(i&&t.author){let T=Math.round(P*.85);O=Zt(e,t,D,O,y,T?0:0)}return t.content.length>0'

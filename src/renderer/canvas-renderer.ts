@@ -103,7 +103,7 @@ import {
   motionPlansCollide,
   resolveEffectiveMotionMode,
 } from '@renderer/layout/message-schedule';
-import { releasePaidCardPlan, releasePaidCardPlans } from '@renderer/layout/paid-card-plan';
+import { releaseCardPlan, releaseCardPlans } from '@renderer/layout/paid-card-plan';
 import {
   getRegularRowHeight,
   getRowSlotCount,
@@ -1083,9 +1083,7 @@ export class CanvasRenderer implements RuntimeRenderer {
 
     this.messageActivator.cancelTranslation(active);
     this.cancelReplacementTranslation(active);
-    if (active.message.kind === 'superchat' || active.message.kind === 'membership') {
-      releasePaidCardPlan(active);
-    }
+    releaseCardPlan(active);
     this.activeBidiPlans.delete(id);
     active.message = message;
     active.renderMessage = message;
@@ -1437,7 +1435,7 @@ export class CanvasRenderer implements RuntimeRenderer {
 
   /** Clear all active messages (used by overlay refresh). */
   clearActiveMessages(): void {
-    releasePaidCardPlans(this.activeMessages);
+    releaseCardPlans(this.activeMessages);
     this.activeBidiPlans.clear();
     this.activeMessages.length = 0;
     this.activeMessagesByLane.clear();
@@ -2784,7 +2782,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   private resetState(): void {
-    releasePaidCardPlans(this.activeMessages);
+    releaseCardPlans(this.activeMessages);
     this.activeBidiPlans.clear();
     this.recoveredPresentationAccounting = new WeakMap();
     this.cancelAllTranslationOwners();
@@ -2886,7 +2884,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   }
 
   private destroyResources(): void {
-    releasePaidCardPlans(this.activeMessages);
+    releaseCardPlans(this.activeMessages);
     this.activeBidiPlans.clear();
     this.cancelAllTranslationOwners();
     this._destroyed = true;
@@ -3139,7 +3137,7 @@ export class CanvasRenderer implements RuntimeRenderer {
         }
         this.fallbackRecoveryFailed = false;
         this.observability.setFrameTimingAvailable(true);
-        releasePaidCardPlans(this.activeMessages);
+        releaseCardPlans(this.activeMessages);
         this.activeBidiPlans.clear();
 
         this.activeMessages.length = 0;

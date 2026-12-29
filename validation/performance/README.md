@@ -1,11 +1,13 @@
 # Hosted overlay comparison
 
 Use **Actions → Overlay performance → Run workflow** on a reviewed ref.
-Supply full commit SHAs reachable from that checkout. The default A is
-`b496a29e151819767be2c6cedba7d92c5e79941f`, before the layout changes.
-B defaults to the selected ref. The first manual comparison uses
-`57ea7c5986265b126376c6c2bd79a28596b61900`. Changes to this harness in
-same-repository PRs also run it. Use a new run to replicate a result.
+Use full commit SHAs reachable from that checkout. The manual baseline
+defaults to `143a37548a968ae56756c88cf8ee9a0e96ddb062`, before fixed-layout
+reuse. B defaults to the selected ref. For same-repository harness PRs,
+compare the event's base SHA with its merge ref. Older measurements against
+`b496a29e151819767be2c6cedba7d92c5e79941f` predate changes to the rendered
+pixels and cannot qualify the new fixed-mode comparisons. Use a new run to
+replicate a result.
 The workflow is read-only, advisory and independent of release publication.
 
 ## What runs
@@ -33,13 +35,17 @@ input accounting, actual monitor latency or long-session memory.
   the first complete top-mode frame with all 16 distinct IDs. Include the
   matching admission receipt in Worker mode. This is simultaneous drawing,
   not just an empty queue.
-- **worker-batches** pause rendering, send 12 ordered batches of 20 and
+- **worker-batches** use the overlay's user pause and verify the Worker remains
+  paused in the final snapshot. Warmups also exercise a visibility pause and
+  resume before submission. Send 12 ordered batches of 20 and
   wait for each matching receipt before continuing. Time through the final
   admission. Outside timing verify the actual pending IDs from a Worker
   snapshot. Older protocols report aggregate admission. Check every
   per-message outcome when supplied. The P95 round trip starts at postMessage.
   This case does not claim the 240 messages were displayed.
-- **render-main / render-worker** use scrolling mode and sum time inside
+- **render-main / render-worker** use scrolling mode. **top-main / top-worker**
+  and **bottom-main / bottom-worker** use the same text and authors with ordinary messages only,
+  so paid animations do not change the comparison image. Each of the six cases sums time inside
   48 consecutive render callbacks after 12 complete warm frames. All 60
   frames remain in the report. The first 12 are excluded from the sum and
   frame-interval P95.
@@ -47,8 +53,9 @@ input accounting, actual monitor latency or long-session memory.
   from elapsed wall time including startup and waiting, and the P95 interval
   between callback starts. Neither is a measurement of GPU completion.
 
-After each drawing test a downscaled Canvas readback must contain nonzero
-alpha. This checks for blank output, not text or screenshot equality.
+After timing, fixed comparisons require matching full-size Canvas RGBA hashes
+and final draw order across all samples on each runner. Other drawing cases
+check a downscaled readback for nonzero alpha only.
 A 1280×1440 viewport at DPR 1 leaves space for the full mix. In a separate
 1000-pixel-high setup trial, cards and lane reservations prevented all
 16 top-mode messages from appearing at once. Do not infer behavior on

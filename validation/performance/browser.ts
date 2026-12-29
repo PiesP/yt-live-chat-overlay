@@ -47,7 +47,7 @@ export async function sample(
     }
     await page.addScriptTag({ content: probe + code.page });
     await page.addScriptTag({ content: 'window.runOverlay=' + exercise.toString() });
-    const input = messages(spec.count);
+    const input = messages(spec);
     const result = await page.evaluate(
       async (args) => {
         return Promise.race([
