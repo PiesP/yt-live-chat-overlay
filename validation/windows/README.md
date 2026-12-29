@@ -41,9 +41,11 @@ instant and does not claim that both rows were visible together.
 The 51-row zero-rate backlog must stay outside renderer ingress, then its first
 row must enter and paint after a same-page positive-rate update. A separate
 fresh page checks the positive cohort with its own distinct first-visible ID.
-Before the zero-rate batch, the same page expands to a measured 800px player
-inside a 720-by-1000 viewport so earlier fixed rows leave real lanes for the
-resumed backlog row. Its player bounds must fit the physical viewport. The
+To restore capacity, the same page keeps the 100px constraint while expanding
+the viewport to 720 by 1000. It then waits for a complete frame matching the
+800px player before releasing the safe area. This avoids reserving a single
+lane against an intermediate size. The restored player must still fit the
+physical viewport before the zero-rate batch. The
 fresh positive cohort returns to the 720-by-540 viewport before source input.
 It then navigates to fresh owned pages for
 matched stacked/wide presentation captures over the existing bright, dark, and

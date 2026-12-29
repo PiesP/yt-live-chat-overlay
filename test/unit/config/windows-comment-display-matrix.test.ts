@@ -49,6 +49,7 @@ import {
   planVisibleItemWait,
   presentationItem,
   presentationGeometry,
+  restoreFixedCapacity,
   scrollCurrentPreviewCanvasIntoView,
   snapshot,
   waitForPaidPlan,
@@ -355,6 +356,14 @@ describe('Windows comment display matrix contract', () => {
     };
     for (const backend of ['main', 'worker'] as const) {
       const partial = makeSample(backend, 960, 858, 598, 816, 0.10373333333333333);
+      const late = makeSample(backend, 960, 858, 640, 824.88944, 0.10653333333333333);
+      expect(planPaidCaptureWait(late, id, 58_472)).toMatchObject({
+        requiredVisibleFraction: 1,
+        remainingMs: 528,
+        timeoutMs: 0,
+        outcome: 'budget-exhausted',
+      });
+      expect(planPaidCaptureWait(late, id, 49_217).timeoutMs).toBeGreaterThan(0);
       const fullWait = planPaidCaptureWait(partial, id, 20_000);
       expect(fullWait).toMatchObject({ requiredVisibleFraction: 1, zeroFullExposureWindow: false });
       expect(fullWait.targetWindowMs).toBeGreaterThan(2500);
@@ -1656,6 +1665,76 @@ describe('Windows comment display matrix contract', () => {
     expect(plansCapped.frame?.cardPlans).toHaveLength(24);
     expect(plansCapped.frame?.truncated).toBe(true);
   });
+
+  it.each(['main', 'worker'] as const)(
+    'restores the full player before releasing the %s capacity mask',
+    async (backend) => {
+      let playerHeight = 100;
+      let viewportHeight = 540;
+      const config = { safeTop: 0.25, safeBottom: 0.5, mode: 'top' };
+      const frame = { complete: true, logicalWidth: 655, logicalHeight: 98 };
+      const selected = { latestRenderFrame: frame, exact: { config } };
+      const probe = {
+        ...(backend === 'main' ? selected : {}),
+        workers: backend === 'worker' ? [{ ready: true, sample: selected }] : [],
+        requestFlushIfDue: () => {},
+      };
+      const context = {
+        window: {
+          __ytPlacementProbe: probe,
+          __ytChatOverlay: {
+            applySettings: (next: { safeTop: number; safeBottom: number }) => {
+              expect([viewportHeight, playerHeight, frame.logicalHeight]).toEqual([1000, 800, 798]);
+              Object.assign(config, next);
+            },
+          },
+        },
+        innerWidth: 720,
+        document: {
+          querySelector: () => ({
+            getBoundingClientRect: () => ({ width: 655, height: playerHeight }),
+          }),
+        },
+      };
+      const page = {
+        setViewportSize: async ({ width, height }: { width: number; height: number }) => {
+          expect(width).toBe(720);
+          expect(playerHeight).toBe(100);
+          viewportHeight = height;
+        },
+        evaluate: async (fn: () => unknown) => runInNewContext(`(${fn.toString()})()`, context),
+        waitForFunction: async (fn: (arg: unknown) => unknown, arg: unknown) => {
+          const matches = () =>
+            runInNewContext(`(${fn.toString()})(${JSON.stringify(arg)})`, context);
+          if (config.safeTop !== 0) {
+            for (const height of [98, 368]) {
+              frame.logicalHeight = height;
+              expect(matches()).toBe(false);
+            }
+            frame.logicalHeight = 798;
+          }
+          expect(matches()).toBe(true);
+        },
+      } as unknown as Parameters<typeof restoreFixedCapacity>[0];
+      const element = {
+        parentNode: {
+          removeChild: () => {
+            playerHeight = 370;
+          },
+        },
+        set textContent(value: string) {
+          expect(viewportHeight).toBe(1000);
+          expect(value).toMatch(/height:\s*800px/);
+          playerHeight = 800;
+        },
+      };
+      const style = {
+        evaluate: async (fn: (input: typeof element) => unknown) => fn(element),
+      } as unknown as Parameters<typeof restoreFixedCapacity>[2];
+      await restoreFixedCapacity(page, backend, style);
+      expect(config).toMatchObject({ safeTop: 0, safeBottom: 0 });
+    }
+  );
 
   it('retrieves separately retained restoration frames after the earlier row expires', async () => {
     const deferredId = 'WINDOWS380_ZERO';
