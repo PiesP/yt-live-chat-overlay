@@ -590,6 +590,7 @@ describe('renderSegment bitmap cache', () => {
           cachedContext as unknown as AnyCanvasContext
         );
       }
+      const readScale = vi.spyOn(cachedContext, 'getTransform');
       renderSegment(
         cachedContext as unknown as AnyCanvasContext,
         text,
@@ -602,6 +603,8 @@ describe('renderSegment bitmap cache', () => {
         cache,
         () => font
       );
+      expect(readScale).toHaveBeenCalledTimes(1);
+      readScale.mockRestore();
       cacheSizes.push(bitmaps.size);
 
       const directCanvas = createCanvas(320 * dpr, 120 * dpr);

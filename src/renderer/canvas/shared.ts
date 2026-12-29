@@ -993,7 +993,8 @@ function drawBitmapAtCssSize(
   bitmap: CanvasImageSource,
   x: number,
   y: number,
-  originInset = 0
+  dpr: number,
+  originInset: number
 ): void {
   let bw = 0;
   let bh = 0;
@@ -1008,7 +1009,6 @@ function drawBitmapAtCssSize(
     ctx.drawImage(bitmap, x - originInset, y - originInset - (bitmapTopInsets.get(bitmap) ?? 0)); // fallback for non-canvas sources
     return;
   }
-  const dpr = getCanvasDpr(ctx);
   ctx.drawImage(
     bitmap,
     x - originInset,
@@ -1073,7 +1073,14 @@ export function renderSegment(
       bitmap = textBitmapCache.get(key);
     }
     if (bitmap) {
-      drawBitmapAtCssSize(ctx, bitmap, x, y, bitmapLeftInsets.get(bitmap) ?? bitmapOriginInset);
+      drawBitmapAtCssSize(
+        ctx,
+        bitmap,
+        x,
+        y,
+        dpr,
+        bitmapLeftInsets.get(bitmap) ?? bitmapOriginInset
+      );
       return;
     }
   }
