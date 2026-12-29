@@ -33,7 +33,9 @@ input accounting, actual monitor latency or long-session memory.
   the first complete top-mode frame with all 16 distinct IDs. Include the
   matching admission receipt in Worker mode. This is simultaneous drawing,
   not just an empty queue.
-- **worker-batches** pause rendering, send 12 ordered batches of 20 and
+- **worker-batches** use the overlay's user pause and verify the Worker remains
+  paused in the final snapshot. Warmups also exercise a visibility pause and
+  resume before submission. Send 12 ordered batches of 20 and
   wait for each matching receipt before continuing. Time through the final
   admission. Outside timing verify the actual pending IDs from a Worker
   snapshot. Older protocols report aggregate admission. Check every

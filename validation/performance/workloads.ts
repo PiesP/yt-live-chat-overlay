@@ -111,6 +111,7 @@ interface Instance {
   workerManager: { workerRef: Worker | null; isActive: boolean };
   addMessage(message: Message & { timestamp: number }): void;
   pause(): void;
+  resume(): void;
   setReplayMode(value: boolean): void;
   destroy(): void;
 }
@@ -139,11 +140,15 @@ export async function exercise({
   const host = document.createElement('div');
   host.style.cssText = 'position:relative;width:1280px;height:1440px';
   document.body.replaceChildren(host);
+  let toggleUserPause!: (paused: boolean) => void;
   const overlay = {
     getContainer: () => host,
     getDimensions: () => ({ width: 1280, height: 1440 }),
     onDimensionsChanged: () => () => {},
-    onUserPauseChanged: () => () => {},
+    onUserPauseChanged: (listener: (paused: boolean) => void) => {
+      toggleUserPause = listener;
+      return () => {};
+    },
     updateLiveRegion: () => {},
   };
   const settings = {
@@ -179,10 +184,11 @@ export async function exercise({
   let acknowledged!: () => void;
   let pending: string[] = [];
   let perId = 0;
+  type Snapshot = { ids: string[]; paused: boolean };
   let outstanding = 0,
     sentAt = 0,
     epoch = 0;
-  let snapshot!: (ids: string[]) => void;
+  let snapshot!: (value: Snapshot) => void;
   try {
     if (Boolean(worker) !== workerRoute || manager.isActive !== workerRoute)
       throw new Error('Wrong renderer route');
@@ -238,13 +244,15 @@ export async function exercise({
             acknowledged();
           }
           if (data.type === 'messageSnapshot' && data.requestId === 999) {
+            const paused = data.motionSnapshot?.isPaused === true;
             if (
               data.epoch !== epoch ||
               data.processedBatchSequence !== outstanding ||
+              !paused ||
               data.activeMessageIds.length
             )
-              failure = 'Invalid snapshot';
-            snapshot(data.pendingMessageIds);
+              failure = `Invalid snapshot: epoch=${data.epoch}/${epoch} batch=${data.processedBatchSequence}/${outstanding} paused=${paused} active=${data.activeMessageIds.length}`;
+            snapshot({ ids: data.pendingMessageIds, paused });
           }
         },
         true
@@ -252,7 +260,15 @@ export async function exercise({
       await started;
     }
     renderer.setReplayMode(true);
-    if (spec.task === 'batch') renderer.pause();
+    if (spec.task === 'batch') {
+      // A late visible intersection can clear a system pause. Keep admission
+      // frozen with the overlay's own user pause, including across that transition.
+      toggleUserPause(true);
+      if (diagnose) {
+        renderer.pause();
+        renderer.resume();
+      }
+    }
     await document.fonts.ready;
     // Submit at the same point in the browser refresh cycle on both arms.
     await new Promise(requestAnimationFrame);
@@ -273,13 +289,13 @@ export async function exercise({
     }
     const frame = spec.task === 'batch' ? null : await draws;
     const wall = performance.now() - start;
-    let ids = frame?.ids ?? [];
+    let captured: Snapshot | undefined;
     if (spec.task === 'batch' && worker) {
-      const captured = new Promise<string[]>((resolve) => {
+      const response = new Promise<Snapshot>((resolve) => {
         snapshot = resolve;
       });
       worker.postMessage({ type: 'snapshotMessages', requestId: 999, epoch });
-      ids = await captured;
+      captured = await response;
     }
     let pixels = 0;
     let fixedDigest: string | null = null;
@@ -307,10 +323,11 @@ export async function exercise({
           : wall,
       wall,
       delayMs: frame?.delayMs || delayMs,
-      ids,
+      ids: captured?.ids ?? frame?.ids ?? [],
       posted,
       receipts,
       perId,
+      snapshotPaused: captured?.paused ?? null,
       pixels,
       fixedDigest,
       elapsed: frame?.elapsed ?? [],

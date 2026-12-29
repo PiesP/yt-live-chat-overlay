@@ -139,6 +139,8 @@ function checkSample(id: CaseId, sample: Sample) {
     .sort();
   assert.deepEqual([...sample.ids].sort(), expected, 'Missing or duplicate IDs');
   const worker = spec.route === 'worker';
+  if (spec.task === 'batch')
+    assert.equal(sample.snapshotPaused, true, 'Worker resumed before snapshot');
   assert.deepEqual([...sample.posted].sort(), worker ? expected : [], 'Posted IDs differ');
   assert.equal(
     sample.receipts.length,

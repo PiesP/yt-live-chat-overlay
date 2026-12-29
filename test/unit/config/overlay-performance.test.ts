@@ -47,6 +47,7 @@ function fixture(replica: number): Report {
             () => 1
           ),
           pixels: frames ? 300 : 0,
+          snapshotPaused: spec.task === 'batch' ? true : null,
           fixedDigest: spec.task === 'render' && spec.mode !== 'scroll' ? 'a'.repeat(64) : null,
           perId: spec.route === 'worker' ? spec.count : 0,
           elapsed,
@@ -132,6 +133,9 @@ describe('hosted overlay evidence', () => {
     const a = fixture(1),
       b = fixture(2);
     const batch = b.cases[2]!.pairs[0]!.a;
+    batch.snapshotPaused = false;
+    expect(() => compare(a, b)).toThrow(/Worker resumed/);
+    batch.snapshotPaused = true;
     batch.ids[2] = batch.ids[1]!;
     expect(() => compare(a, b)).toThrow(/duplicate IDs/);
     batch.ids = [...batch.posted];
