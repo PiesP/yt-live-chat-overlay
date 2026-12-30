@@ -840,6 +840,7 @@ async function verifyFontGroupsAndPreferences(
             direction: element.getAttribute('dir'),
             reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
             forcedColors: matchMedia('(forced-colors: active)').matches,
+            customColorAdjustment: getComputedStyle(field).forcedColorAdjust,
           };
         });
         assert(
@@ -859,6 +860,10 @@ async function verifyFontGroupsAndPreferences(
           `${scenario.id}: session pause overflows the dialog`
         );
         assert(geometry.focused, `${scenario.id}: keyboard focus was lost`);
+        if (scenario.id === 'forced-colors') {
+          assert(geometry.forcedColors, 'Forced colors were not active');
+          assert.equal(geometry.customColorAdjustment, 'auto');
+        }
         if (scenario.language) assert.equal(geometry.direction, 'rtl');
         if (scenario.zoom) assert.equal(zoom?.observed, 2);
         // Page capture avoids element clipping coordinates at real tab zoom.
@@ -2315,6 +2320,26 @@ export async function run({
     await page.waitForTimeout(250);
     const canvasPath = join(output, 'yt-visual-canvas.png');
     const pagePath = join(output, 'yt-visual-page.png');
+    await canvas.scrollIntoViewIfNeeded();
+    const pauseLayout = await pauseIndicator.evaluate((badge) => {
+      const panel = document.getElementById('yt-chat-overlay-debug');
+      return {
+        badge: badge.getBoundingClientRect().toJSON(),
+        panel: panel?.getBoundingClientRect().toJSON() ?? null,
+      };
+    });
+    if (installedContext || expectedRenderer) assert(pauseLayout.panel, 'Missing debug panel');
+    const { badge, panel } = pauseLayout;
+    if (panel) {
+      assert(panel.width > 0 && panel.height > 0, 'Empty debug panel');
+      assert(
+        badge.top >= panel.bottom ||
+          badge.bottom <= panel.top ||
+          badge.left >= panel.right ||
+          badge.right <= panel.left,
+        'Debug panel covers the pause badge'
+      );
+    }
     await canvas.screenshot({ path: canvasPath, animations: 'disabled' });
     await page.screenshot({ path: pagePath, fullPage: true, animations: 'disabled' });
     assert((await stat(canvasPath)).size > 1_000, 'Canvas screenshot is unexpectedly small');
@@ -2507,6 +2532,7 @@ export async function run({
       observations: {
         browserVersion: browser.version(),
         canvas: canvasBox,
+        pauseLayout,
         settingsUi: settingsUiState,
         fixtureContent: ['Korean', 'Japanese', 'RTL', 'emoji', 'Super Chat', 'membership'],
         screenshots,

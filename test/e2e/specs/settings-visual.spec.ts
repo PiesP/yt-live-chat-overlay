@@ -101,8 +101,14 @@ test.describe('Settings UI Visual', () => {
       language: 'en',
     },
     {
-      name: 'Forced Colors',
-      media: { forcedColors: 'active' as const },
+      name: 'Forced Colors (dark)',
+      media: { forcedColors: 'active' as const, colorScheme: 'dark' as const },
+      width: 640,
+      language: 'en',
+    },
+    {
+      name: 'Forced Colors (light)',
+      media: { forcedColors: 'active' as const, colorScheme: 'light' as const },
       width: 640,
       language: 'en',
     },
@@ -139,9 +145,52 @@ test.describe('Settings UI Visual', () => {
       );
       await expect(weightGroup).toBeVisible();
       await expect(familyGroup).toBeVisible();
-      await expect(
-        familyGroup.locator('input.yt-chat-overlay-settings-font-custom-input')
-      ).toBeVisible();
+      const custom = familyGroup.locator('input.yt-chat-overlay-settings-font-custom-input');
+      await expect(custom).toBeVisible();
+      if (scenario.media.forcedColors === 'active') {
+        await custom.focus();
+        await expect(custom).toBeFocused();
+        await expect(custom).toHaveCSS('forced-color-adjust', 'auto');
+        const colors = await custom.evaluate((input) => {
+          // Resolve the current system palette rather than assuming RGB values.
+          const reference = document.createElement('input');
+          reference.style.cssText =
+            'forced-color-adjust:none;background:Field;color:FieldText;border-color:FieldText;outline-color:Highlight';
+          document.body.append(reference);
+          try {
+            const field = getComputedStyle(input);
+            const palette = getComputedStyle(reference);
+            const expected = [
+              palette.backgroundColor,
+              palette.color,
+              palette.borderTopColor,
+              palette.outlineColor,
+            ];
+            reference.style.color = 'GrayText';
+            expected.push(palette.color);
+            return {
+              expected,
+              actual: [
+                field.backgroundColor,
+                field.color,
+                field.borderTopColor,
+                field.outlineColor,
+                getComputedStyle(input, '::placeholder').color,
+              ],
+              focusVisible:
+                input.matches(':focus-visible') &&
+                field.outlineStyle !== 'none' &&
+                parseFloat(field.outlineWidth) > 0,
+            };
+          } finally {
+            reference.remove();
+          }
+        });
+        expect(colors.focusVisible).toBe(true);
+        expect(colors.actual).toEqual(colors.expected);
+        await custom.fill('Georgia, serif');
+        await expect(custom).toHaveValue('Georgia, serif');
+      }
       const bounds = await modal.evaluate((element) => {
         const rect = element.getBoundingClientRect();
         return {

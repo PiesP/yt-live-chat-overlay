@@ -3,6 +3,7 @@
 import type { OverlaySettings } from '@app-types';
 import { Overlay } from '@app/overlay';
 import { getActiveLanguage, resolveActiveLanguage } from '@i18n/index';
+import { ObservabilityReporter } from '@util/observability';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 function makeSettings(overrides: Partial<OverlaySettings> = {}): OverlaySettings {
@@ -308,6 +309,50 @@ describe('Overlay', () => {
       expect(overlay.getUserPauseState()).toBe(false);
     } finally {
       overlay.destroy();
+    }
+  });
+
+  it('separates the pause badge from live diagnostics when toggled before or after pausing', async () => {
+    const overlay = await createOverlayWithPlayer();
+    const reporter = new ObservabilityReporter();
+    try {
+      const player = document.getElementById('movie_player')!;
+      player.style.cssText = 'position: fixed; top: 0; right: 0; width: 320px; height: 180px';
+      const container = overlay.getContainer()!;
+      overlay.toggleUserPause();
+      const badge = Array.from(container.children).find((child) => child.textContent === 'Paused')!;
+      const original = badge.getBoundingClientRect();
+      expect(original.height).toBeGreaterThan(0);
+
+      reporter.setShowDebug(true);
+      vi.spyOn(performance, 'now').mockReturnValue(1000);
+      reporter.tick();
+      const panel = document.getElementById('yt-chat-overlay-debug')!;
+      expect(panel.textContent).toContain('Rcvd:');
+      const debugSettings = makeSettings({ showDebugOverlay: true });
+      overlay.updateSettings(debugSettings);
+      const checkLayout = () => {
+        const bounds = container.getBoundingClientRect();
+        const label = badge.getBoundingClientRect();
+        const hud = panel.getBoundingClientRect();
+        expect(label.height).toBeGreaterThan(0);
+        expect(label.bottom).toBeLessThanOrEqual(bounds.bottom);
+        expect(label.left).toBeGreaterThanOrEqual(bounds.left);
+        expect(label.right).toBeLessThanOrEqual(bounds.right);
+        expect(label.top).toBeGreaterThanOrEqual(hud.bottom);
+      };
+      checkLayout();
+      overlay.toggleUserPause();
+      expect(badge.getBoundingClientRect().height).toBe(0);
+      overlay.toggleUserPause();
+      checkLayout();
+      overlay.updateSettings(makeSettings());
+      reporter.setShowDebug(false);
+      expect(badge.getBoundingClientRect().top).toBe(original.top);
+    } finally {
+      reporter.destroy();
+      overlay.destroy();
+      vi.restoreAllMocks();
     }
   });
 

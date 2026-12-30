@@ -1238,6 +1238,26 @@ export function assertResizeSafeMotion(
   return proof;
 }
 
+/** Require the comment's visible canvas ink to fit in the page screenshot. */
+export function assertMotionCapture(snapshot: MatrixSnapshot, id: string): void {
+  const { draw } = assertCommittedVisibleItem(snapshot, id);
+  const { overlay, viewport } = snapshot;
+  assert(overlay && draw.rect);
+  const left = overlay.left + Math.max(0, draw.rect.left);
+  const right = overlay.left + Math.min(overlay.width, draw.rect.right);
+  const top = overlay.top + Math.max(0, draw.rect.top);
+  const bottom = overlay.top + Math.min(overlay.height, draw.rect.bottom);
+  assert(
+    left < right &&
+      top < bottom &&
+      left >= 0 &&
+      top >= 0 &&
+      right <= viewport.width &&
+      bottom <= viewport.height,
+    `${id} visible ink is outside the screenshot viewport`
+  );
+}
+
 export function assertBackend(
   snapshot: MatrixSnapshot,
   backend: Backend,
@@ -2935,8 +2955,13 @@ async function runBackend(options: {
       content: `#movie_player { height: ${motionHeight}px !important; aspect-ratio: auto !important; }`,
     });
     await page.setViewportSize({ width: 720, height: 540 });
+    await page.locator('#movie_player').evaluate((player) => {
+      player.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    });
     await waitForProbeConfig(page, backend, { viewportWidth: 720, playerHeight: motionHeight });
-    const resized = await capture('motion-resized');
+    const resized = await capture('motion-resized', true, (observed) => {
+      check(() => assertMotionCapture(observed, IDS[6]));
+    });
     assertBackend(resized, backend);
     check(() =>
       assert.deepEqual(

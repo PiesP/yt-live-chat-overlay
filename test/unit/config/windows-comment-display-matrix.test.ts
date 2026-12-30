@@ -22,6 +22,7 @@ import {
   assertBackend,
   assertCoherentVisibleFrame,
   assertCommittedVisibleItem,
+  assertMotionCapture,
   assertNoVisibleCardInk,
   assertOwnedContentInk,
   assertPreviewComparison,
@@ -2102,6 +2103,27 @@ describe('Windows comment display matrix contract', () => {
       )
     ).toThrow();
     expect(assertCommittedVisibleItem(committed, id).row.width).toBe(80);
+    const motion = {
+      ...committed,
+      viewport: { width: 720, height: 540, dpr: 1 },
+      overlay: { width: 655, height: 480, left: 25, top: 141 },
+      frame: {
+        ...committed.frame,
+        logicalWidth: 655,
+        logicalHeight: 480,
+        active: [{ id, x: 385, y: 396, width: 1096, height: 44 }],
+        draws: [{ id, alpha: 0.6, rect: { left: 394, top: 401, right: 1472, bottom: 441 } }],
+      },
+      activeNow: [{ id, x: 385, y: 396, width: 1096, height: 44 }],
+    };
+    expect(assertCommittedVisibleItem(motion, id).frameId).toBe(1);
+    expect(() => assertMotionCapture(motion, id)).toThrow(/outside the screenshot viewport/);
+    expect(() =>
+      assertMotionCapture({ ...motion, overlay: { ...motion.overlay, top: 120 } }, id)
+    ).toThrow(/outside the screenshot viewport/);
+    expect(() =>
+      assertMotionCapture({ ...motion, overlay: { ...motion.overlay, top: 30 } }, id)
+    ).not.toThrow();
     expect(() => assertCommittedVisibleItem({ ...committed, activeNow: [] }, id)).toThrow();
     expect(() =>
       assertCommittedVisibleItem(

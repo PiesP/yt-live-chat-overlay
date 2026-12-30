@@ -1251,6 +1251,19 @@ export const SETTINGS_UI_STYLES = `
         .yt-chat-overlay-settings-disclosure > summary:focus-visible {
           outline-color: Highlight;
         }
+        .yt-chat-overlay-settings-field input.yt-chat-overlay-settings-font-custom-input {
+          forced-color-adjust: auto;
+          background: Field;
+          color: FieldText;
+          border-color: FieldText;
+        }
+        .yt-chat-overlay-settings-font-custom-input::placeholder {
+          color: GrayText;
+          opacity: 1;
+        }
+        .yt-chat-overlay-settings-field input.yt-chat-overlay-settings-font-custom-input:focus-visible {
+          outline-color: Highlight;
+        }
         .yt-chat-overlay-settings-tab.active {
           border-bottom-color: Highlight;
           color: Highlight;
