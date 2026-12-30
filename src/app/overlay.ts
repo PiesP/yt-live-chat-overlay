@@ -308,6 +308,7 @@ export class Overlay {
 
   updateSettings(settings: OverlaySettings): void {
     this.settings = settings;
+    if (this.isUserPaused) this.showPauseIndicator(true);
     this.updateDimensions();
   }
 
@@ -484,10 +485,14 @@ export class Overlay {
         const el = document.createElement('div');
         el.textContent = t('Paused');
         el.style.cssText =
-          'position:absolute;top:8px;right:8px;z-index:100;background:rgba(0,0,0,0.7);color:#fff;font:14px/1.4 sans-serif;padding:4px 10px;border-radius:4px;pointer-events:none';
+          'position:absolute;z-index:100;background:rgba(0,0,0,0.7);color:#fff;font:14px/1.4 sans-serif;padding:4px 10px;border-radius:4px;pointer-events:none';
         this.container.appendChild(el);
         this.pauseIndicatorEl = el;
       }
+      // The diagnostics panel occupies the top right, including in fullscreen.
+      this.pauseIndicatorEl.style.inset = this.settings?.showDebugOverlay
+        ? 'auto 8px 8px auto'
+        : '8px 8px auto auto';
       this.pauseIndicatorEl.style.display = 'block';
     } else if (this.pauseIndicatorEl) {
       this.pauseIndicatorEl.style.display = 'none';
