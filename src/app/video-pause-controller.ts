@@ -72,6 +72,7 @@ export class VideoPauseController {
 
       // Seed a stall when the bound video already has a current frame but
       // lacks future data. Buffering events from the previous video expire.
+      lastPaused = undefined;
       waiting = !video.paused && video.readyState === HTMLMediaElement.HAVE_CURRENT_DATA;
       syncPause();
     };

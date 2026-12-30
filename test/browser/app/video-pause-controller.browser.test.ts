@@ -182,30 +182,33 @@ describe('VideoPauseController', () => {
     controller.stop();
   });
 
-  it('synchronizes the playing state after replacing a paused video', async () => {
-    vi.useFakeTimers();
-    const player = document.createElement('div');
-    player.id = 'movie_player';
-    const firstVideo = createVideo(true);
-    player.append(firstVideo);
-    document.body.append(player);
+  it.each([true, false])(
+    'synchronizes a playing replacement after paused=%s',
+    async (previousPaused) => {
+      vi.useFakeTimers();
+      const player = document.createElement('div');
+      player.id = 'movie_player';
+      const firstVideo = createVideo(previousPaused);
+      player.append(firstVideo);
+      document.body.append(player);
 
-    const setPaused = vi.fn();
-    const controller = new VideoPauseController();
-    controller.start({
-      pauseable: { setPaused },
-      isDisposed: () => false,
-    });
-    setPaused.mockClear();
+      const setPaused = vi.fn();
+      const controller = new VideoPauseController();
+      controller.start({
+        pauseable: { setPaused },
+        isDisposed: () => false,
+      });
+      setPaused.mockClear();
 
-    firstVideo.remove();
-    player.append(createVideo(false));
-    await Promise.resolve();
-    await vi.advanceTimersByTimeAsync(100);
+      firstVideo.remove();
+      player.append(createVideo(false));
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(100);
 
-    expect(setPaused).toHaveBeenCalledWith(false);
-    controller.stop();
-  });
+      expect(setPaused).toHaveBeenCalledExactlyOnceWith(false);
+      controller.stop();
+    }
+  );
 
   it('retires old video events on replacement and every binding on stop or restart', async () => {
     vi.useFakeTimers();
