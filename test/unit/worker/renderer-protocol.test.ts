@@ -3017,7 +3017,7 @@ describe('Worker message protocol', () => {
     });
 
     it.each([100, 0])(
-      'trims pending edits by their priority (%i) without losing their drop attribution',
+      'trims pending edits by priority (%i) without counting edits as new admissions',
       (replacementPriority) => {
         const renderer = initializeRenderer();
         const state = renderer as unknown as {
@@ -3058,7 +3058,7 @@ describe('Worker message protocol', () => {
         expect(state.pendingQueue.map(({ id }) => id)).toEqual(retained.map(({ id }) => id));
         const evictedId = replacementPriority === 100 ? 'pending-10' : 'pending-0';
         expect(state.messageById.has(evictedId)).toBe(false);
-        expect(state.dropReasons.queue_replaced).toBe(1);
+        expect(state.dropReasons.queue_replaced).toBe(0);
       }
     );
 

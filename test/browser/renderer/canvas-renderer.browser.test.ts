@@ -1258,12 +1258,13 @@ describe('CanvasRenderer', () => {
       const laterPaid = { ...paid, id: 'later-paid' };
       renderer.requeueAdmittedMessage(laterPaid, { trackDrops: false });
       expect(getPendingIds()).toEqual(['paid', 'later-paid']);
-      expect(discarded.mock.calls).toEqual([['queue_replaced'], ['queue_replaced']]);
+      // Removing the edit does not count as another admitted message drop.
+      expect(discarded).toHaveBeenCalledExactlyOnceWith('queue_replaced');
       renderer.setBackgrounded(false);
       renderer.requeueAdmittedMessage(newest, { trackDrops: false });
       await Promise.resolve();
       expect(getPendingIds()).toEqual(['paid', 'later-paid', 'newest']);
-      expect(discarded).toHaveBeenCalledTimes(2);
+      expect(discarded).toHaveBeenCalledTimes(1);
     } finally {
       renderer.destroy();
     }
@@ -3575,8 +3576,7 @@ describe('CanvasRenderer', () => {
           renderer.addMessage(makeMessage('admitted-later', 'queued during yield'));
           const transferred = await renderer.takePendingForRestart();
           expect(transferred.map(({ message, trackDrops }) => [message.text, trackDrops])).toEqual([
-            // Editing an unplaced row retains the original admission's drop accounting.
-            ['edited shared', true],
+            ['edited shared', false],
             ['queued during yield', true],
             ['prime', false],
           ]);

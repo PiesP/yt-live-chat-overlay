@@ -1065,12 +1065,8 @@ export class CanvasRenderer implements RuntimeRenderer {
         previousPresentation
       );
       this.dimensionCache.delete(id);
-      this.enqueueMessage(
-        message,
-        this.trackedPendingMessages.has(pending),
-        presentationAccounting,
-        pending
-      );
+      // An edit preserves queue order and presentation credit without a new admission.
+      this.enqueueMessage(message, false, presentationAccounting, pending);
       return true;
     }
 

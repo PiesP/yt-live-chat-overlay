@@ -1425,11 +1425,7 @@ export class WorkerRenderer {
         existing.presentationAccounting,
         msg.presentationAccounting
       );
-      const replacement = {
-        ...msg,
-        ...(accounting && { presentationAccounting: accounting }),
-        trackDrops: existing.trackDrops !== false,
-      };
+      const replacement = accounting ? { ...msg, presentationAccounting: accounting } : msg;
       if (msg.priority === existing.priority) {
         this.pendingQueue[pendingIndex] = replacement;
       } else {

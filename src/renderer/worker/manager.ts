@@ -769,7 +769,6 @@ export class RenderWorkerManager {
       : -1;
     const deferredForId = this.deferredIngress[deferredIndex];
     const isKnownReplacement = retained !== undefined || deferredForId !== undefined;
-    const trackPendingDrop = retained?.trackDrops ?? deferredForId?.trackDrops ?? trackDrops;
     const presentationAccounting = mergePresentationAccounting(
       mergePresentationAccounting(
         retained?.presentationAccounting,
@@ -788,7 +787,7 @@ export class RenderWorkerManager {
         message,
         id,
         priority,
-        trackPendingDrop,
+        trackDrops,
         localIndex >= 0 && this.pendingBatch[localIndex]?.saturationProbe === true,
         presentationAccounting,
         localIndex,
@@ -806,7 +805,7 @@ export class RenderWorkerManager {
           message,
           id,
           priority,
-          trackDrops: trackPendingDrop,
+          trackDrops,
           ...(presentationAccounting ? { presentationAccounting } : {}),
           epoch: this.currentEpoch,
         },
@@ -1067,12 +1066,7 @@ export class RenderWorkerManager {
           priority: entry.priority,
           burstSpeedMultiplier: this.computeBurstSpeedMultiplier(),
           settings: this.deps.settings,
-          // A posted owner may have retired before this edit arrives. The
-          // Worker keeps its accounting only when it actually replaces it.
-          trackDrops:
-            entry.sourceMessage.actionType === 'replace' && previousStates.get(entry.id)
-              ? false
-              : entry.trackDrops,
+          trackDrops: entry.trackDrops,
           ...(entry.presentationAccounting
             ? { presentationAccounting: entry.presentationAccounting }
             : {}),
