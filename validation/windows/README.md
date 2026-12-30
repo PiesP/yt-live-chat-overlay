@@ -96,9 +96,11 @@ placement continuity, first-presentation count, or restoration assertion fails.
 The resized motion row must still have a positive-alpha draw in its current
 complete frame and overlap the canvas with its committed rectangle. The
 fixture scrolls the player into view and checks that the visible canvas ink
-also fits within the page screenshot. Every presentation scene and layout
-checks source-bound sticker, membership, and ordinary ink against the
-committed card bounds. When those items are due
+also fits within the page screenshot. The motion phase turns off the debug
+panel so it cannot cover upper lanes, then restores it before the zero-capacity
+phase. Frame and presentation checks stay active throughout.
+Every presentation scene and layout checks source-bound sticker, membership,
+and ordinary ink against the committed card bounds. When those items are due
 in different frames, the fixture saves a separate JSON-only frame observation
 without increasing the PNG ceiling. The controlled 8-by-4 sticker image is
 attributed only after the matching scene's sticker ID entered the renderer;

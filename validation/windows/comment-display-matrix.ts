@@ -2845,6 +2845,9 @@ async function runBackend(options: {
     await openFresh();
     await page.evaluate(() =>
       window.__ytChatOverlay?.applySettings({
+        // A randomized upper lane can pass behind the fixed diagnostics panel.
+        // The source probes retain frame and presentation counts independently.
+        showDebugOverlay: false,
         danmakuMode: 'scroll',
         fontSize: 32,
         laneSpacing: 0,
@@ -2860,6 +2863,8 @@ async function runBackend(options: {
       reducedMotion: false,
     });
 
+    const debugPanel = page.locator('#yt-chat-overlay-debug');
+    await debugPanel.waitFor({ state: 'detached' });
     const motionBaseline = await snapshot(page, backend);
     assertBackend(motionBaseline, backend, 'before-input');
     await send('motion');
@@ -2993,6 +2998,7 @@ async function runBackend(options: {
     });
     await page.evaluate(() =>
       window.__ytChatOverlay?.applySettings({
+        showDebugOverlay: true,
         danmakuMode: 'top',
         safeTop: 0.25,
         safeBottom: 0.5,
@@ -3003,6 +3009,7 @@ async function runBackend(options: {
       playerHeight: 100,
       safeTop: 0.25,
     });
+    await debugPanel.waitFor({ state: 'attached' });
     await send('zero');
     await waitForIngress(page, backend, IDS[7]);
     const zero = await capture('zero-capacity', false);
