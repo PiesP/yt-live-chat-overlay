@@ -117,6 +117,7 @@ import {
 } from '@renderer/render-pause-state';
 import {
   type ConnectionStatus,
+  getBackgroundQueueLimit,
   mergePresentationAccounting,
   type RendererPendingAccounting,
   type RendererPendingMessage,
@@ -151,7 +152,6 @@ import { createLogger } from '@util/logging';
 import { MessageActivator } from '@util/message-activator';
 import { ObservabilityReporter } from '@util/observability';
 import { HighFirstPriorityBucketQueue } from '@util/priority-bucket-queue';
-import { scheduleOverlayTask } from '@util/scheduler-utils';
 
 const log = createLogger('RendererCanvas');
 const ASYNC_DRAIN_WORK_BUDGET_MS = 8;
@@ -255,6 +255,7 @@ export class CanvasRenderer implements RuntimeRenderer {
   /** Reused per candidate so multi-slot occupants are checked only once. */
   private readonly collisionScratch = new Set<CanvasMessage>();
   private readonly pendingQueue = new HighFirstPriorityBucketQueue();
+  private backgrounded = false;
   /** Pending messages whose eventual permanent discard contributes to drop metrics. */
   private readonly trackedPendingMessages = new WeakSet<ChatMessage>();
   /** Recovery attribution follows only retained ingress objects until placement. */
@@ -1063,10 +1064,13 @@ export class CanvasRenderer implements RuntimeRenderer {
         this.recoveredPresentationAccounting.get(pending),
         previousPresentation
       );
-      this.recoveredPresentationAccounting.delete(pending);
-      this.pendingQueue.removeAll([pending]);
       this.dimensionCache.delete(id);
-      this.enqueueMessage(message, false, presentationAccounting);
+      this.enqueueMessage(
+        message,
+        this.trackedPendingMessages.has(pending),
+        presentationAccounting,
+        pending
+      );
       return true;
     }
 
@@ -1206,27 +1210,47 @@ export class CanvasRenderer implements RuntimeRenderer {
   private enqueueMessage(
     message: ChatMessage,
     trackDrops: boolean,
-    presentationAccounting?: WorkerRecoveryMessage['presentationAccounting']
+    presentationAccounting?: WorkerRecoveryMessage['presentationAccounting'],
+    replacing?: ChatMessage
   ): void {
     const priority = CanvasRenderer.getMessagePriority(message);
 
-    const result = enqueueWithOverflow(
-      this.pendingQueue,
-      message,
-      priority,
-      (reason, discarded) => {
-        const discardedWasTracked =
-          reason === 'queue_priority' ? trackDrops : this.trackedPendingMessages.has(discarded);
-        if (discardedWasTracked) this.observability.onMessageDropped(reason);
-        if (reason === 'queue_replaced') this.trackedPendingMessages.delete(discarded);
-      },
-      this.settings.queueMaxSize
-    );
-    if (result === 'dropped') return;
+    if (replacing) {
+      if (
+        !this.pendingQueue.replace(
+          replacing,
+          message,
+          CanvasRenderer.getMessagePriority(replacing),
+          priority
+        )
+      ) {
+        return;
+      }
+      this.trackedPendingMessages.delete(replacing);
+      this.capacityDeferred.delete(replacing);
+      this.recoveredPresentationAccounting.delete(replacing);
+    } else if (this.backgrounded) {
+      this.pendingQueue.enqueue(message, priority);
+    } else {
+      const result = enqueueWithOverflow(
+        this.pendingQueue,
+        message,
+        priority,
+        (reason, discarded) => {
+          const discardedWasTracked =
+            reason === 'queue_priority' ? trackDrops : this.trackedPendingMessages.has(discarded);
+          if (discardedWasTracked) this.observability.onMessageDropped(reason);
+          if (reason === 'queue_replaced') this.trackedPendingMessages.delete(discarded);
+        },
+        this.settings.queueMaxSize
+      );
+      if (result === 'dropped') return;
+    }
     if (presentationAccounting)
       this.recoveredPresentationAccounting.set(message, presentationAccounting);
     if (trackDrops) this.trackedPendingMessages.add(message);
     else this.trackedPendingMessages.delete(message);
+    if (this.backgrounded && !this.trimBackgroundQueue(message)) return;
     this.imageFetchManager.prefetchImages(message);
 
     this.updateBacklogPause();
@@ -1349,20 +1373,28 @@ export class CanvasRenderer implements RuntimeRenderer {
     return retained;
   }
 
-  trimBackgroundQueue(): void {
-    if (this.pendingQueue.size <= this.settings.backgroundQueueMax) return;
-    // Defer trimming to a background task so it doesn't compete with
-    // frame-critical rendering or message processing.
-    void scheduleOverlayTask(
-      () => {
-        this.pendingQueue.trim(this.settings.backgroundQueueMax);
-        this.wakeForBacklogResume();
-      },
-      { priority: 'background' }
-    ).catch((error: unknown) => {
-      if (error instanceof DOMException && error.name === 'AbortError') return;
-      log.warn('renderer.background-queue.trim-failed', { error: String(error) });
-    });
+  setBackgrounded(backgrounded: boolean): void {
+    if (backgrounded === this.backgrounded) return;
+    this.backgrounded = backgrounded;
+    this.workerManager.setBackgrounded(backgrounded);
+    if (backgrounded) this.trimBackgroundQueue();
+  }
+
+  private trimBackgroundQueue(incoming?: ChatMessage): boolean {
+    const removed = this.pendingQueue.trim(
+      getBackgroundQueueLimit(this.settings.queueMaxSize, this.settings.backgroundQueueMax)
+    );
+    let retained = true;
+    for (const message of removed) {
+      const rejected = message === incoming;
+      if (rejected) retained = false;
+      if (this.trackedPendingMessages.delete(message)) {
+        this.observability.onMessageDropped(rejected ? 'queue_priority' : 'queue_replaced');
+      }
+      this.capacityDeferred.delete(message);
+      this.recoveredPresentationAccounting.delete(message);
+    }
+    return retained;
   }
 
   /** Drain all pending queue messages for re-injection (used by overlay refresh). */
@@ -2623,6 +2655,7 @@ export class CanvasRenderer implements RuntimeRenderer {
           this.settings.colors[key as keyof OverlaySettings['colors']]
       );
     this.updateSharedSettings(settings, options);
+    if (this.backgrounded) this.trimBackgroundQueue();
     this.wakeForBacklogResume();
     this.translationBatchSize = settings.translationBatchSize;
     if (translationConfigurationChanged) {
@@ -2722,10 +2755,6 @@ export class CanvasRenderer implements RuntimeRenderer {
       depthLayersEnabled: settings.depthLayersEnabled,
     });
     this.buildOpacityConfig();
-  }
-
-  setChatPanelOpen(open: boolean): void {
-    log.debug('renderer.chat-panel.changed', { open });
   }
 
   private pauseEffects(): void {

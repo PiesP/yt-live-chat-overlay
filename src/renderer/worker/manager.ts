@@ -234,6 +234,7 @@ export class RenderWorkerManager {
 
   private worker: Worker | null = null;
   private active = false;
+  private backgrounded = false;
   private _queueDepth = 0;
   private _activeMessageCount = 0;
   private _laneUtilization = 0;
@@ -768,6 +769,7 @@ export class RenderWorkerManager {
       : -1;
     const deferredForId = this.deferredIngress[deferredIndex];
     const isKnownReplacement = retained !== undefined || deferredForId !== undefined;
+    const trackPendingDrop = retained?.trackDrops ?? deferredForId?.trackDrops ?? trackDrops;
     const presentationAccounting = mergePresentationAccounting(
       mergePresentationAccounting(
         retained?.presentationAccounting,
@@ -786,7 +788,7 @@ export class RenderWorkerManager {
         message,
         id,
         priority,
-        trackDrops,
+        trackPendingDrop,
         localIndex >= 0 && this.pendingBatch[localIndex]?.saturationProbe === true,
         presentationAccounting,
         localIndex,
@@ -804,7 +806,7 @@ export class RenderWorkerManager {
           message,
           id,
           priority,
-          trackDrops,
+          trackDrops: trackPendingDrop,
           ...(presentationAccounting ? { presentationAccounting } : {}),
           epoch: this.currentEpoch,
         },
@@ -1008,7 +1010,7 @@ export class RenderWorkerManager {
     while (this.deferredIngress.length > 0) {
       const saturated = this.getProjectedWorkerWork() >= this.deps.settings.queueMaxSize;
       if (saturated && this.hasSaturationProbeInFlight()) return;
-      const index = this.nextDeferredIndex(saturated);
+      const index = this.nextDeferredIndex(saturated && !this.backgrounded);
       if (index < 0) return;
       const [entry] = this.deferredIngress.splice(index, 1);
       if (!entry) return;
@@ -1065,7 +1067,12 @@ export class RenderWorkerManager {
           priority: entry.priority,
           burstSpeedMultiplier: this.computeBurstSpeedMultiplier(),
           settings: this.deps.settings,
-          trackDrops: entry.trackDrops,
+          // A posted owner may have retired before this edit arrives. The
+          // Worker keeps its accounting only when it actually replaces it.
+          trackDrops:
+            entry.sourceMessage.actionType === 'replace' && previousStates.get(entry.id)
+              ? false
+              : entry.trackDrops,
           ...(entry.presentationAccounting
             ? { presentationAccounting: entry.presentationAccounting }
             : {}),
@@ -1250,6 +1257,35 @@ export class RenderWorkerManager {
     sendSetPausedToWorker({ worker: this.worker }, paused);
   }
 
+  setBackgrounded(backgrounded: boolean): void {
+    const worker = this.worker;
+    if (!this.active || !worker || this.backgrounded === backgrounded) return;
+
+    if (!backgrounded) {
+      // Settle inputs accepted while hidden under that limit. Post them before
+      // lifting the limit so a delayed receipt cannot release a hidden backlog
+      // into the foreground. The staged and deferred inputs are already bounded.
+      this.flushBatch();
+      for (const entry of this.deferredIngress.splice(0)) {
+        if (this.worker !== worker || entry.epoch !== this.currentEpoch) break;
+        this.prepareMessageForBatch(
+          entry.message,
+          entry.id,
+          entry.priority,
+          entry.trackDrops,
+          false,
+          entry.presentationAccounting
+        );
+      }
+      this.flushBatch();
+    }
+
+    if (this.worker !== worker) return;
+    worker.postMessage({ type: 'setBackgrounded', backgrounded });
+    this.backgrounded = backgrounded;
+    if (backgrounded) this.drainDeferredIngress();
+  }
+
   clearPausedDuration(): void {
     if (!this.active) return;
     this.worker?.postMessage({ type: 'clearPausedDuration' });
@@ -1379,6 +1415,7 @@ export class RenderWorkerManager {
   /** Destroy the render worker. */
   destroy(): void {
     this.active = false;
+    this.backgrounded = false;
     this._contextLost = false;
     this.resetWorkerStats();
     // Cancel pending message snapshot timeout

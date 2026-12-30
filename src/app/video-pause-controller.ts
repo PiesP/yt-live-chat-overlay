@@ -33,45 +33,27 @@ export class VideoPauseController {
   start(callbacks: VideoPauseCallbacks): void {
     // Clean up any previous observer/listeners from a prior start() call
     this.videoPauseCleanup?.();
-    const handlePause = (): void => {
-      if (callbacks.isDisposed()) return;
-      log.debug('app.video.paused');
-      callbacks.pauseable.setPaused(true);
+    let currentVideo = findElementMatch<HTMLVideoElement>(VIDEO_SELECTORS)?.element;
+    let waiting = false;
+    let lastPaused: boolean | undefined;
+
+    const syncPause = (): void => {
+      if (!currentVideo || callbacks.isDisposed()) return;
+      const paused =
+        currentVideo.paused || waiting || document.pictureInPictureElement === currentVideo;
+      if (paused === lastPaused) return;
+      lastPaused = paused;
+      callbacks.pauseable.setPaused(paused);
     };
 
-    const handlePlay = (): void => {
-      if (callbacks.isDisposed()) return;
-      log.debug('app.video.playing');
-      // Playback in PiP must not resume rendering in the page viewport.
-      callbacks.pauseable.setPaused(document.pictureInPictureElement === currentVideo);
-    };
-
-    // M5: Handle video buffering — pause comment flow during 'waiting' to
-    // prevent message accumulation that causes a burst flood on resume.
-    // The 'playing' event fires when buffering completes and playback resumes.
     const handleWaiting = (): void => {
-      if (callbacks.isDisposed()) return;
-      log.debug('app.video.buffering');
-      callbacks.pauseable.setPaused(true);
+      waiting = true;
+      syncPause();
     };
 
-    // M6: When entering PiP mode, the video leaves the page viewport — pause
-    // rendering to save CPU/GPU. On exit, resume normally.
-    const handleEnterPiP = (): void => {
-      if (callbacks.isDisposed()) return;
-      log.debug('app.video.pip-enter');
-      callbacks.pauseable.setPaused(true);
-    };
-
-    const handleLeavePiP = (): void => {
-      if (callbacks.isDisposed()) return;
-      // Only resume if the video is actually playing (not paused in PiP)
-      if (currentVideo && !currentVideo.paused) {
-        log.debug('app.video.pip-leave');
-        callbacks.pauseable.setPaused(false);
-      } else {
-        log.debug('app.video.pip-leave-still-paused');
-      }
+    const handlePlaying = (): void => {
+      waiting = false;
+      syncPause();
     };
 
     let videoListeners: AbortController | null = null;
@@ -79,19 +61,17 @@ export class VideoPauseController {
       videoListeners?.abort();
       videoListeners = new AbortController();
       const { signal } = videoListeners;
-      video.addEventListener('pause', handlePause, { signal });
-      video.addEventListener('play', handlePlay, { signal });
+      video.addEventListener('pause', syncPause, { signal });
+      video.addEventListener('play', syncPause, { signal });
       video.addEventListener('waiting', handleWaiting, { signal });
-      video.addEventListener('playing', handlePlay, { signal });
-      video.addEventListener('enterpictureinpicture', handleEnterPiP, { signal });
-      video.addEventListener('leavepictureinpicture', handleLeavePiP, { signal });
+      video.addEventListener('playing', handlePlaying, { signal });
+      video.addEventListener('enterpictureinpicture', syncPause, { signal });
+      video.addEventListener('leavepictureinpicture', syncPause, { signal });
 
-      // A video can already be paused before the controller binds (initial
-      // page load, SPA video replacement, or an autoplay-blocked player).
-      // The pause event may have fired before the listener existed, so sync
-      // the current state explicitly.
-      if (video.paused) handlePause();
-      else handlePlay();
+      // Seed a stall when the bound video already has a current frame but
+      // lacks future data. Buffering events from the previous video expire.
+      waiting = !video.paused && video.readyState === HTMLMediaElement.HAVE_CURRENT_DATA;
+      syncPause();
     };
 
     const detachListeners = (): void => {
@@ -107,13 +87,8 @@ export class VideoPauseController {
       }, REBIND_DEBOUNCE_MS);
     };
 
-    const initial = findElementMatch<HTMLVideoElement>(VIDEO_SELECTORS)?.element;
-
-    // Declare currentVideo BEFORE closures that reference it (handleLeavePiP
-    // at line ~71, rebindVideo at line ~117) to avoid TDZ fragility.
-    let currentVideo: HTMLVideoElement | undefined = initial;
-    if (initial) {
-      attachListeners(initial);
+    if (currentVideo) {
+      attachListeners(currentVideo);
     } else {
       log.debug('app.video.no-element');
     }
@@ -121,7 +96,6 @@ export class VideoPauseController {
     const rebindVideo = (): void => {
       const nextVideo = findElementMatch<HTMLVideoElement>(VIDEO_SELECTORS)?.element;
       if (nextVideo && nextVideo !== currentVideo) {
-        detachListeners();
         currentVideo = nextVideo;
         attachListeners(currentVideo);
         log.debug('app.video.rebound-listeners');

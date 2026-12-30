@@ -70,6 +70,28 @@ describe('VideoPauseController', () => {
     controller.stop();
   });
 
+  it('keeps the overlay paused after leaving PiP until buffering ends', () => {
+    const video = createVideo(false);
+    document.body.append(video);
+    const setPaused = vi.fn();
+    const controller = new VideoPauseController();
+    controller.start({ pauseable: { setPaused }, isDisposed: () => false });
+    try {
+      setPictureInPictureVideo(video);
+      video.dispatchEvent(new Event('enterpictureinpicture'));
+      video.dispatchEvent(new Event('waiting'));
+      setPaused.mockClear();
+      setPictureInPictureVideo(null);
+      video.dispatchEvent(new Event('leavepictureinpicture'));
+      video.dispatchEvent(new Event('play'));
+      expect(setPaused).not.toHaveBeenCalledWith(false);
+      video.dispatchEvent(new Event('playing'));
+      expect(setPaused).toHaveBeenCalledExactlyOnceWith(false);
+    } finally {
+      controller.stop();
+    }
+  });
+
   it('preserves a user pause when leaving PiP', () => {
     const player = document.createElement('div');
     player.id = 'movie_player';
@@ -91,6 +113,25 @@ describe('VideoPauseController', () => {
 
     expect(setPaused).not.toHaveBeenCalledWith(false);
     controller.stop();
+  });
+
+  it('recognizes a stall with a loaded frame before binding', () => {
+    const video = createVideo(false);
+    Object.defineProperty(video, 'readyState', {
+      configurable: true,
+      value: HTMLMediaElement.HAVE_CURRENT_DATA,
+    });
+    document.body.append(video);
+    const setPaused = vi.fn();
+    const controller = new VideoPauseController();
+    controller.start({ pauseable: { setPaused }, isDisposed: () => false });
+    try {
+      expect(setPaused).toHaveBeenCalledExactlyOnceWith(true);
+      video.dispatchEvent(new Event('playing'));
+      expect(setPaused).toHaveBeenLastCalledWith(false);
+    } finally {
+      controller.stop();
+    }
   });
 
   it('synchronizes an already-paused initial video', () => {
@@ -164,8 +205,8 @@ describe('VideoPauseController', () => {
     vi.useFakeTimers();
     const player = document.createElement('div');
     player.id = 'movie_player';
-    const firstVideo = createVideo(false);
-    const nextVideo = createVideo(true);
+    const firstVideo = createVideo(true);
+    const nextVideo = createVideo(false);
     player.append(firstVideo);
     document.body.append(player);
     const firstPause = vi.fn();
@@ -175,7 +216,7 @@ describe('VideoPauseController', () => {
     firstVideo.replaceWith(nextVideo);
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(100);
-    expect(firstPause).toHaveBeenLastCalledWith(true);
+    expect(firstPause).toHaveBeenLastCalledWith(false);
     firstPause.mockClear();
     firstVideo.dispatchEvent(new Event('play'));
     firstVideo.dispatchEvent(new Event('enterpictureinpicture'));
@@ -184,6 +225,7 @@ describe('VideoPauseController', () => {
     expect(firstPause).toHaveBeenCalledWith(true);
     controller.start({ pauseable: { setPaused: secondPause }, isDisposed: () => false });
     firstPause.mockClear();
+    nextVideo.dispatchEvent(new Event('waiting'));
     nextVideo.dispatchEvent(new Event('playing'));
     expect(firstPause).not.toHaveBeenCalled();
     expect(secondPause).toHaveBeenCalledWith(false);

@@ -113,7 +113,7 @@ export const ZH_CN: Record<string, string> = {
   'danmaku.maxScrollDurationDesc': '最大滚动动画时长 — 防止长消息爬行 (5-120秒, 默认 30000ms)',
   'danmaku.topBottomDurationDesc': '顶部/底部模式消息的固定显示时长 (1000-30000ms, 默认 4000)',
   'advanced.maxQueueDepthDesc': '消息被丢弃前的最大待处理队列深度 (50-1000, 默认 200)',
-  'advanced.tabTrimTargetDesc': '后台标签页整理时的目标活动消息数 (10-500, 默认 50)',
+  'advanced.tabTrimTargetDesc': '标签页在后台时的最大待显示消息数（10-500，默认 50）',
   'advanced.maxMessageAgeDesc': '淡出移除前的最大消息寿命 (10-300秒, 默认 60000ms)',
   'danmaku.messageSpacingDesc': '连续消息之间的间距（消息宽度的百分比） (2-30%, 默认 8)',
   'translation.enable': '启用翻译',

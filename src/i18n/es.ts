@@ -125,7 +125,7 @@ export const ES: Record<string, string> = {
   'advanced.maxQueueDepthDesc':
     'Profundidad máxima de cola pendiente antes de descartar mensajes (50-1000, predet. 200)',
   'advanced.tabTrimTargetDesc':
-    'Objetivo de mensajes activos al recortar pestaña en segundo plano (10-500, predet. 50)',
+    'Número máximo de mensajes en espera cuando la pestaña está en segundo plano (10-500, predet. 50)',
   'advanced.maxMessageAgeDesc':
     'Edad máxima del mensaje antes de eliminación por desvanecimiento (10-300s, predet. 60000ms)',
   'danmaku.messageSpacingDesc':

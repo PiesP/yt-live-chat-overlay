@@ -130,9 +130,9 @@ export const EN: Record<string, string> = {
   'advanced.replayPrefetchPagesDesc': 'Max pages to prefetch in replay mode',
   'advanced.stickerCache': 'Sticker Cache (MB)',
   'advanced.stickerCacheDesc': 'Max memory for sticker image cache (1-20 MB, default 1)',
-  'advanced.tabTrimTarget': 'Tab Trim Target',
+  'advanced.tabTrimTarget': 'Background Queue Limit',
   'advanced.tabTrimTargetDesc':
-    'Target active message count when trimming background tab (10-500, default 50)',
+    'Maximum number of pending messages while the tab is in the background (10-500, default 50)',
   'advanced.textCache': 'Text Cache (MB)',
   'advanced.textCacheDesc': 'Max memory for text bitmap cache (1-20 MB, default 4)',
   'advanced.translationBatchSize': 'Translation Batch Size',

@@ -341,7 +341,7 @@ describe('RuntimeManager (extended)', () => {
       } as unknown as RuntimeChatSource;
       internals.renderer = {
         pause: pauseRenderer,
-        trimBackgroundQueue: vi.fn(),
+        setBackgrounded: vi.fn(),
         destroy: vi.fn(),
       };
       Object.assign((rm as unknown as { standbyController: object }).standbyController, {

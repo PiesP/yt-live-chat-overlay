@@ -184,7 +184,6 @@ describe('RuntimeManager', () => {
       setStandbyStatus: vi.fn(),
       pauseForVideo: vi.fn(),
       resumeForVideo: vi.fn(),
-      trimBackgroundQueue: vi.fn(),
       drainPendingQueue: vi.fn(() =>
         pending.splice(0).map((message) => ({ message, trackDrops: true }))
       ),
@@ -224,6 +223,7 @@ describe('RuntimeManager', () => {
       internal.startVideoPauseListeners();
       internal.routeMessages([known]);
       expect(pending).toEqual([known]);
+      Object.defineProperty(video, 'paused', { configurable: true, value: false });
       video.dispatchEvent(new Event('play'));
       expect(renderer.drainPendingQueue).toHaveBeenCalledExactlyOnceWith();
       expect(renderer.resumeForVideo).toHaveBeenCalledExactlyOnceWith();
@@ -380,7 +380,7 @@ describe('RuntimeManager', () => {
       for (const { id, at } of fallbackOwners) ledger.move(id, owner(0, 'renderer'), at);
       ledger.verifyPending(fallbackOwners);
       paused = false;
-      video.dispatchEvent(new Event('play'));
+      video.dispatchEvent(new Event('playing'));
       expect(first.state.pendingQueue.toArray()).toEqual([]);
       const backlog = internal.backlogController?.drainPending() ?? [];
       expect(rows(backlog)).toEqual(rows(pending));
@@ -655,6 +655,98 @@ describe('RuntimeManager', () => {
       internals.overlay = null;
       rm.destroy();
       overlay.destroy();
+      container.remove();
+    }
+  });
+
+  it('keeps the watchdog idle after leaving PiP until video buffering ends', () => {
+    vi.useFakeTimers();
+    const rm = new RuntimeManager(createOpts());
+    const overlay = new Overlay();
+    const video = document.createElement('video');
+    video.className = 'html5-main-video';
+    Object.defineProperty(video, 'paused', { configurable: true, value: false });
+    const container = document.createElement('div');
+    container.append(video);
+    document.body.append(container);
+    vi.spyOn(overlay, 'getContainer').mockReturnValue(container);
+    vi.spyOn(overlay, 'getDimensions').mockReturnValue({ width: 640, height: 360 });
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    let pictureInPicture: HTMLVideoElement | null = null;
+    const previousPiP = Object.getOwnPropertyDescriptor(document, 'pictureInPictureElement');
+    Object.defineProperty(document, 'pictureInPictureElement', {
+      configurable: true,
+      get: () => pictureInPicture,
+    });
+    let paused = false;
+    const renderer = {
+      get isVideoPaused() {
+        return paused;
+      },
+      pauseForVideo: vi.fn(() => (paused = true)),
+      resumeForVideo: vi.fn(() => (paused = false)),
+      drainPendingQueue: vi.fn(() => []),
+      isWorkerAlive: vi.fn(() => true),
+      getQueueLength: vi.fn(() => 0),
+      getActiveMessageCount: vi.fn(() => 0),
+      getMsSinceLastRenderActivity: vi.fn(() => 45_000),
+      setConnectionStatus: vi.fn(),
+    };
+    const source = new LiveChatSource(() => makeDefaults());
+    const readHealth = source.getHealthSnapshot.bind(source);
+    vi.spyOn(source, 'getHealthSnapshot').mockImplementation((options) => ({
+      ...readHealth(options),
+      observerAlive: true,
+    }));
+    const internals = rm as unknown as {
+      state: string;
+      overlay: Overlay | null;
+      renderer: typeof renderer | null;
+      chatSource: LiveChatSource | null;
+      getRuntimeHealthSnapshot: () => { shouldRestart: boolean };
+      requestManagedRestart: (reason: 'watchdog') => void;
+      startVideoPauseListeners: () => void;
+      stopVideoPauseListeners: () => void;
+      startChatWatchdog: () => void;
+      stopChatWatchdog: () => void;
+    };
+    internals.state = 'active';
+    internals.overlay = overlay;
+    internals.renderer = renderer;
+    internals.chatSource = source;
+    const restart = vi.spyOn(internals, 'requestManagedRestart').mockImplementation(() => {});
+
+    try {
+      internals.startVideoPauseListeners();
+      renderer.resumeForVideo.mockClear();
+      internals.startChatWatchdog();
+      pictureInPicture = video;
+      video.dispatchEvent(new Event('enterpictureinpicture'));
+      video.dispatchEvent(new Event('waiting'));
+      pictureInPicture = null;
+      video.dispatchEvent(new Event('leavepictureinpicture'));
+      vi.advanceTimersByTime(45_000);
+      expect(source.getHealthSnapshot({ activeTimeoutMs: 30_000 }).recentlyActive).toBe(false);
+      expect(internals.getRuntimeHealthSnapshot().shouldRestart).toBe(false);
+      expect(restart).not.toHaveBeenCalled();
+      expect(renderer.resumeForVideo).not.toHaveBeenCalled();
+
+      video.dispatchEvent(new Event('playing'));
+      expect(renderer.resumeForVideo).toHaveBeenCalledOnce();
+      expect(source.getHealthSnapshot({ activeTimeoutMs: 30_000 }).recentlyActive).toBe(true);
+      vi.advanceTimersByTime(15_000);
+      expect(renderer.setConnectionStatus).toHaveBeenCalledExactlyOnceWith('connected');
+      expect(restart).not.toHaveBeenCalled();
+    } finally {
+      internals.stopChatWatchdog();
+      internals.stopVideoPauseListeners();
+      internals.renderer = null;
+      internals.overlay = null;
+      rm.destroy();
+      overlay.destroy();
+      visibility.mockRestore();
+      if (previousPiP) Object.defineProperty(document, 'pictureInPictureElement', previousPiP);
+      else Reflect.deleteProperty(document, 'pictureInPictureElement');
       container.remove();
     }
   });
@@ -1384,13 +1476,14 @@ describe('RuntimeManager', () => {
     const resumeStandby = vi.fn();
     const pauseRenderer = vi.fn();
     const resumeRenderer = vi.fn();
+    const setBackgrounded = vi.fn();
     const internals = rm as unknown as {
       hiddenSince: number | null;
       chatSource: { setPauseReason(reason: 'visibility', active: boolean): void } | null;
       renderer: {
         pause(): void;
         resume(): void;
-        trimBackgroundQueue(): void;
+        setBackgrounded(backgrounded: boolean): void;
       } | null;
       standbyController: {
         pause(): void;
@@ -1404,7 +1497,7 @@ describe('RuntimeManager', () => {
     internals.renderer = {
       pause: pauseRenderer,
       resume: resumeRenderer,
-      trimBackgroundQueue: vi.fn(),
+      setBackgrounded,
     };
     internals.standbyController = {
       pause: pauseStandby,
@@ -1423,6 +1516,7 @@ describe('RuntimeManager', () => {
     expect(setPauseReason).toHaveBeenLastCalledWith('visibility', true);
     expect(pauseStandby).toHaveBeenCalledOnce();
     expect(pauseRenderer).toHaveBeenCalledOnce();
+    expect(setBackgrounded).toHaveBeenLastCalledWith(true);
 
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
@@ -1434,6 +1528,7 @@ describe('RuntimeManager', () => {
     expect(setPauseReason).toHaveBeenLastCalledWith('visibility', false);
     expect(resumeStandby).toHaveBeenCalledOnce();
     expect(resumeRenderer).toHaveBeenCalledOnce();
+    expect(setBackgrounded).toHaveBeenLastCalledWith(false);
 
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
@@ -1450,7 +1545,7 @@ describe('RuntimeManager', () => {
         pause: vi.fn(),
         resume: vi.fn(),
         clearPausedDuration: vi.fn(),
-        trimBackgroundQueue: vi.fn(),
+        setBackgrounded: vi.fn(),
         drainPendingQueue: vi.fn<() => Array<{ message: ChatMessage; trackDrops: boolean }>>(
           () => []
         ),

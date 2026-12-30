@@ -1224,6 +1224,51 @@ describe('CanvasRenderer', () => {
     trackedQueue.destroy();
   });
 
+  it('keeps the highest priority and oldest ties in the background pending queue', async () => {
+    const renderer = new CanvasRenderer(
+      overlay,
+      makeSettings({ queueMaxSize: 8, backgroundQueueMax: 2.5 })
+    );
+    const old = makeMessage('old', 'old');
+    const recent = makeMessage('recent', 'recent');
+    const newest = makeMessage('newest', 'newest');
+    const paid: ChatMessage = {
+      ...makeMessage('paid', 'paid'),
+      kind: 'superchat',
+      superChat: { amount: '$10', tier: 'red' },
+    };
+    const discarded = vi.spyOn(renderer.observability, 'onMessageDropped');
+    const getPendingIds = () => renderer.getPendingQueueMessages().map(({ id }) => id);
+    try {
+      renderer.pauseForVideo();
+      for (const message of [old, recent, paid]) {
+        renderer.requeueAdmittedMessage(message, { trackDrops: true });
+      }
+      expect(getPendingIds()).toEqual(['paid', 'old', 'recent']);
+      const edited: ChatMessage = { ...old, text: 'edited', actionType: 'replace' };
+      renderer.requeueAdmittedMessage(edited, { trackDrops: false });
+      expect(renderer.getPendingQueueMessages()).toEqual([paid, edited, recent]);
+
+      renderer.setBackgrounded(true);
+      expect(getPendingIds()).toEqual(['paid', 'old']);
+      expect(discarded).toHaveBeenCalledExactlyOnceWith('queue_replaced');
+
+      renderer.requeueAdmittedMessage(newest, { trackDrops: false });
+      expect(getPendingIds()).toEqual(['paid', 'old']);
+      const laterPaid = { ...paid, id: 'later-paid' };
+      renderer.requeueAdmittedMessage(laterPaid, { trackDrops: false });
+      expect(getPendingIds()).toEqual(['paid', 'later-paid']);
+      expect(discarded.mock.calls).toEqual([['queue_replaced'], ['queue_replaced']]);
+      renderer.setBackgrounded(false);
+      renderer.requeueAdmittedMessage(newest, { trackDrops: false });
+      await Promise.resolve();
+      expect(getPendingIds()).toEqual(['paid', 'later-paid', 'newest']);
+      expect(discarded).toHaveBeenCalledTimes(2);
+    } finally {
+      renderer.destroy();
+    }
+  });
+
   it('replaces a pending message with the same id instead of duplicating it', () => {
     const renderer = new CanvasRenderer(overlay, makeSettings());
     const internals = renderer as unknown as {
@@ -3072,14 +3117,6 @@ describe('CanvasRenderer', () => {
     renderer.destroy();
   });
 
-  it('setChatPanelOpen works', () => {
-    const settings = makeSettings();
-    const renderer = new CanvasRenderer(overlay, settings);
-    expect(() => renderer.setChatPanelOpen(true)).not.toThrow();
-    expect(() => renderer.setChatPanelOpen(false)).not.toThrow();
-    renderer.destroy();
-  });
-
   it('destroy then further calls are safe no-ops', () => {
     const settings = makeSettings();
     const renderer = new CanvasRenderer(overlay, settings);
@@ -3538,7 +3575,8 @@ describe('CanvasRenderer', () => {
           renderer.addMessage(makeMessage('admitted-later', 'queued during yield'));
           const transferred = await renderer.takePendingForRestart();
           expect(transferred.map(({ message, trackDrops }) => [message.text, trackDrops])).toEqual([
-            ['edited shared', false],
+            // Editing an unplaced row retains the original admission's drop accounting.
+            ['edited shared', true],
             ['queued during yield', true],
             ['prime', false],
           ]);

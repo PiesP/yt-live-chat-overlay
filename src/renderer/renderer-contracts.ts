@@ -28,6 +28,11 @@ export type RendererPendingAccounting = {
 
 export type RendererPendingMessage = RendererPendingAccounting & { message: ChatMessage };
 
+/** Pending message counts use whole slots even for fractional stored settings. */
+export function getBackgroundQueueLimit(queueMaxSize: number, backgroundQueueMax: number): number {
+  return Math.floor(Math.min(queueMaxSize, backgroundQueueMax));
+}
+
 /** RuntimeManager's renderer operations; implementation state remains private. */
 export interface RuntimeRenderer extends StandbyStatusSink {
   readonly observability: ObservabilityReporter;
@@ -41,7 +46,6 @@ export interface RuntimeRenderer extends StandbyStatusSink {
   destroy(): void;
   updateSettings(settings: OverlaySettings, options?: { resetState?: boolean }): void;
   setConnectionStatus(status: ConnectionStatus): void;
-  setChatPanelOpen(open: boolean): void;
   setReplayMode(enabled: boolean): void;
   pause(): void;
   resume(): void;
@@ -52,7 +56,7 @@ export interface RuntimeRenderer extends StandbyStatusSink {
   prepareForRefresh(): void;
   resetAllocator(dimensions: OverlayDimensions | null): void;
   resetBurstDetector(): void;
-  trimBackgroundQueue(): void;
+  setBackgrounded(backgrounded: boolean): void;
   drainPendingQueue(): RendererPendingMessage[];
   takePendingForRestart(): Promise<RendererPendingMessage[]>;
   getBurstEmaRate(): number;

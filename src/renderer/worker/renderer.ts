@@ -129,7 +129,7 @@ import {
 import { accessiblePresentationText, isPresentableFrame } from '@renderer/presentation';
 import { resolveRequiredRenderAssets } from '@renderer/render-assets';
 import { measurePause, messagePauseAdjustment } from '@renderer/render-pause-state';
-import { mergePresentationAccounting } from '@renderer/renderer-contracts';
+import { getBackgroundQueueLimit, mergePresentationAccounting } from '@renderer/renderer-contracts';
 import {
   computeAgeFadeRate,
   computeInvFadeDuration,
@@ -534,6 +534,7 @@ export class WorkerRenderer {
   private animFrameId: number | null = null;
   private isDestroyed = false;
   private isPaused = false;
+  private backgrounded = false;
   private isUserPaused = false;
   private pauseStartTime: number | null = null;
   private pauseIncludesUserPause = false;
@@ -861,6 +862,7 @@ export class WorkerRenderer {
                 admittedMessages,
               });
             }
+            if (this.backgrounded) this.postStats(true);
             break;
           }
           case 'updateConfig':
@@ -1008,7 +1010,12 @@ export class WorkerRenderer {
                 this.reflowActiveMessages('policy');
               }
               if (geometryChanged || motionPolicyChanged) this.startRenderLoop();
+              if (this.backgrounded) this.trimBackgroundQueue();
             }
+            break;
+          case 'setBackgrounded':
+            this.backgrounded = data.backgrounded as boolean;
+            if (this.backgrounded) this.trimBackgroundQueue();
             break;
           case 'clearPausedDuration':
             if (!this.pauseIncludesUserPause) this.pauseStartTime = null;
@@ -1321,33 +1328,53 @@ export class WorkerRenderer {
     return bitmap.width * bitmap.height * 4;
   }
 
+  private get pendingQueueLimit(): number {
+    const limit = this.config?.queueMaxSize ?? DEFAULT_SETTINGS.queueMaxSize;
+    return this.backgrounded
+      ? getBackgroundQueueLimit(
+          limit,
+          this.config?.backgroundQueueMax ?? DEFAULT_SETTINGS.backgroundQueueMax
+        )
+      : limit;
+  }
+
+  private trimBackgroundQueue(): void {
+    if (this.pendingQueue.length <= this.pendingQueueLimit) return;
+    this.sortPendingQueueIfNeeded();
+    for (const evicted of this.pendingQueue.splice(this.pendingQueueLimit)) {
+      this.releaseEvictedPendingMessage(evicted);
+    }
+    this.postCapacityReceipt();
+    this.postStats(true);
+  }
+
   private enqueueMessage(msg: WorkerMessage): boolean {
     Object.assign(msg, this.measureMessageGeometry(msg));
     this.capacityDeferred.delete(msg);
     if (msg.actionType === 'replace' && this.replaceMessage(msg)) return true;
 
-    const maxSize = this.config?.queueMaxSize ?? 200;
-    if (this.pendingQueue.length >= maxSize) {
+    if (this.pendingQueue.length >= this.pendingQueueLimit) {
       let minIdx = 0;
       for (let i = 1; i < this.pendingQueue.length; i++) {
-        if ((this.pendingQueue[i]?.priority ?? 0) < (this.pendingQueue[minIdx]?.priority ?? 0)) {
+        const priority = this.pendingQueue[i]?.priority ?? 0;
+        const lowest = this.pendingQueue[minIdx]?.priority ?? 0;
+        // Background trimming keeps the oldest entry at equal priority.
+        if (priority < lowest || (this.backgrounded && priority === lowest)) {
           minIdx = i;
         }
       }
       const lowestPriority = this.pendingQueue[minIdx]?.priority;
       const soleOrdinary =
+        !this.backgrounded &&
         lowestPriority === 0 &&
         this.pendingQueue.filter((entry) => entry.priority === 0).length === 1;
-      const replaceOrdinary = msg.priority === 0 && lowestPriority === 0;
+      const replaceOrdinary = !this.backgrounded && msg.priority === 0 && lowestPriority === 0;
       if (
         lowestPriority !== undefined &&
         (replaceOrdinary || (msg.priority > lowestPriority && !soleOrdinary))
       ) {
         const evicted = this.pendingQueue[minIdx];
-        if (evicted) {
-          this.recordDrop(evicted, 'queue_replaced');
-          this.removeMessageLookup(evicted.id);
-        }
+        if (evicted) this.releaseEvictedPendingMessage(evicted);
         // Append after eviction so equal-priority overflow removes the next
         // oldest pending message instead of repeatedly replacing this newcomer.
         this.pendingQueue.splice(minIdx, 1);
@@ -1363,6 +1390,13 @@ export class WorkerRenderer {
       this.startRenderLoop();
     }
     return true;
+  }
+
+  private releaseEvictedPendingMessage(message: WorkerMessage): void {
+    this.recordDrop(message, 'queue_replaced');
+    this.removeMessageLookup(message.id);
+    this.capacityDeferred.delete(message);
+    this.releaseQueuedAssetsForOwner(message.id);
   }
 
   private removeMessageLookup(id: string): void {
@@ -1391,10 +1425,19 @@ export class WorkerRenderer {
         existing.presentationAccounting,
         msg.presentationAccounting
       );
-      const replacement = accounting ? { ...msg, presentationAccounting: accounting } : msg;
-      this.pendingQueue[pendingIndex] = replacement;
+      const replacement = {
+        ...msg,
+        ...(accounting && { presentationAccounting: accounting }),
+        trackDrops: existing.trackDrops !== false,
+      };
+      if (msg.priority === existing.priority) {
+        this.pendingQueue[pendingIndex] = replacement;
+      } else {
+        this.pendingQueue.splice(pendingIndex, 1);
+        this.pendingQueue.push(replacement);
+        this.pendingQueueSortNeeded = true;
+      }
       this.messageById.set(msg.id, replacement);
-      this.pendingQueueSortNeeded = true;
       if (this.animFrameId === null && !this.isDestroyed) this.startRenderLoop();
       return true;
     }

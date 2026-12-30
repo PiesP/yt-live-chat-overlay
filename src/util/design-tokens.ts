@@ -184,14 +184,6 @@ export const rendererLayout = {
     /** Border radius of the badge pill (px) */
     radius: 12,
   },
-  // SSOT: these 4 values mirror DEFAULT_SETTINGS in src/settings/defaults.ts
-  // Update there first if defaults need changing (circular dep prevents direct import).
-  /** Pending queue max size */
-  queueMaxSize: 200,
-  /** Background queue max */
-  backgroundQueueMax: 50,
-  /** Max message age for fade-out (ms) */
-  maxMessageAgeMs: 60_000,
   /** Delay after fullscreen change before updating dimensions (ms) */
   fullscreenUpdateDelayMs: 100,
   /** Z-index for the overlay container */

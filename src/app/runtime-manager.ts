@@ -1342,16 +1342,10 @@ export class RuntimeManager {
   /**
    * Monitor YouTube chat panel open/closed state.
    *
-   * When the panel opens or closes:
-   * - Renderer is notified (for future behavioral adjustments)
-   * - DOM chat watcher is installed/uninstalled: watching the native chat
-   *   DOM is wasted when the panel is closed since the target elements
-   *   don't exist
+   * Attach the DOM watcher while the panel's chat elements are available.
    */
   private startChatPanelMonitor(chatSource: ChatPanelSource): void {
     this.chatPanelObserver.start((state: ChatPanelState) => {
-      this.renderer?.setChatPanelOpen(state.isOpen);
-
       // Replay messages must come from the video-timestamped API path. DOM
       // messages only carry wall-clock timestamps and would render immediately.
       if (chatSource.mode === 'replay') {
@@ -1520,10 +1514,12 @@ export class RuntimeManager {
     const r = this.renderer;
     const isWorkerDead = r != null && !r.isWorkerAlive();
     const isUserPaused = this.overlay?.getUserPauseState() === true;
+    const isVideoPaused = this.isVideoPlaybackPaused();
     const isRendererStuck =
       r != null &&
       (isWorkerDead ||
         (!isUserPaused &&
+          !isVideoPaused &&
           r.getQueueLength() > 0 &&
           r.getActiveMessageCount() === 0 &&
           r.getMsSinceLastRenderActivity() >= RENDERER_STUCK_THRESHOLD_MS));
@@ -1540,15 +1536,6 @@ export class RuntimeManager {
         isRendererStuck,
       };
     }
-
-    // When the video is paused, chat is intentionally idle — don't treat
-    // it as stalled. Without this guard the watchdog would trigger a
-    // restart every CHAT_STALL_TIMEOUT_MS (30 s) and the new session
-    // would immediately hit the same state, causing a restart loop.
-    const video = this.getVideoElement();
-    // When no video element exists, we don't know the pause state — return
-    // false to avoid suppressing watchdog restarts based on an assumption.
-    const isVideoPaused = video?.paused ?? false;
 
     // When the chat source is in intentional fetch backoff (e.g. replay
     // source after consecutive failures), the silence is expected — don't
@@ -1679,7 +1666,7 @@ export class RuntimeManager {
         this.visibilityHandled = false;
         this.noteHidden();
         this.renderer?.pause();
-        this.renderer?.trimBackgroundQueue();
+        this.renderer?.setBackgrounded(true);
         this.chatSource?.setPauseReason('visibility', true);
         this.chatPanelObserver.pause();
         this.standbyController.pause();
@@ -1691,6 +1678,7 @@ export class RuntimeManager {
       // the first already performed the full resume sequence.
       if (this.visibilityHandled) return;
       this.visibilityHandled = true;
+      this.renderer?.setBackgrounded(false);
 
       // Resume chat panel observer — it was paused when the tab was hidden.
       this.chatPanelObserver.resume();
@@ -1740,8 +1728,6 @@ export class RuntimeManager {
       if (pendingMessages && pendingMessages.length > 0 && this.renderer) {
         this.ensureBacklogController(this.renderer);
         this.backlogController?.takeRendererPending(pendingMessages);
-      } else {
-        this.renderer?.trimBackgroundQueue();
       }
 
       this.chatSource?.setPauseReason('visibility', false);
@@ -1894,8 +1880,6 @@ export class RuntimeManager {
           if (pendingMessages && pendingMessages.length > 0 && this.renderer) {
             this.ensureBacklogController(this.renderer);
             this.backlogController?.takeRendererPending(pendingMessages);
-          } else {
-            this.renderer?.trimBackgroundQueue();
           }
           this.renderer?.resumeForVideo();
           this.backlogController?.resumePendingDelivery();
@@ -1918,6 +1902,12 @@ export class RuntimeManager {
     return match?.element ?? null;
   }
 
+  private isVideoPlaybackPaused(): boolean {
+    // The renderer also records buffering and PiP, where the media element
+    // can report paused=false while the chat source is intentionally paused.
+    return this.renderer?.isVideoPaused === true || this.getVideoElement()?.paused === true;
+  }
+
   private startChatWatchdog(): void {
     // Clear any existing timer before creating a new one — prevents
     // duplicate intervals when called from performOverlayRefresh or
@@ -1932,8 +1922,7 @@ export class RuntimeManager {
 
         // Skip checks while video is paused — the renderer intentionally
         // stops processing messages, so idle chat is expected.
-        const video = this.getVideoElement();
-        if (video?.paused) return;
+        if (this.isVideoPlaybackPaused()) return;
 
         const health = this.getRuntimeHealthSnapshot();
 

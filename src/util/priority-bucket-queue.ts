@@ -159,6 +159,24 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
     return undefined;
   }
 
+  /** Replace a live item in place unless its priority bucket changes. */
+  replace(previous: T, replacement: T, priority: number, replacementPriority: number): boolean {
+    const entry = this.buckets.get(priority);
+    if (!entry) return false;
+    const index = entry.msgs.indexOf(previous, entry.offset);
+    if (index < 0) return false;
+    if (priority === replacementPriority) {
+      entry.msgs[index] = replacement;
+      this._mutationRevision++;
+    } else {
+      entry.msgs.splice(index, 1);
+      this._size--;
+      this.reclaimConsumed(entry);
+      this.enqueue(replacement, replacementPriority);
+    }
+    return true;
+  }
+
   /**
    * Remove specific messages from the queue.
    * O(n) where n = total unconsumed messages across all buckets.
@@ -226,11 +244,12 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
 
   /**
    * Trim the queue to at most `maxSize` messages, keeping the
-   * highest-priority entries. Removes from lowest-priority
-   * buckets first. Used for background queue trimming.
+   * highest-priority entries and the oldest at equal priority.
+   * Returns the removed items so callers can release their accounting.
    */
-  trim(maxSize: number): void {
-    if (this._size <= maxSize) return;
+  trim(maxSize: number): T[] {
+    const removed: T[] = [];
+    if (this._size <= maxSize) return removed;
     this._mutationRevision++;
     let toRemove = this._size - maxSize;
     for (let i = this.priorityLevels.length - 1; i >= 0 && toRemove > 0; i--) {
@@ -241,11 +260,14 @@ export class HighFirstPriorityBucketQueue<T = ChatMessage> {
       if (entry.offset < entry.msgs.length) {
         const activeCount = entry.msgs.length - entry.offset;
         const removeCount = Math.min(toRemove, activeCount);
-        entry.msgs.length -= removeCount;
+        for (const item of entry.msgs.splice(entry.msgs.length - removeCount)) {
+          if (item !== undefined) removed.push(item);
+        }
         this._size -= removeCount;
         toRemove -= removeCount;
         this.reclaimConsumed(entry);
       }
     }
+    return removed;
   }
 }
