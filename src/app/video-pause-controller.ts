@@ -39,9 +39,11 @@ export class VideoPauseController {
 
     const syncPause = (): void => {
       if (!currentVideo || callbacks.isDisposed()) return;
-      const paused =
-        currentVideo.paused || waiting || document.pictureInPictureElement === currentVideo;
-      if (paused === lastPaused) return;
+      const inPiP = document.pictureInPictureElement === currentVideo;
+      const paused = currentVideo.paused || waiting || inPiP;
+      // Each native playback event in PiP must reaffirm the page pause. Outside
+      // PiP, coalesce duplicate states so play and playing cannot drain twice.
+      if (!inPiP && paused === lastPaused) return;
       lastPaused = paused;
       callbacks.pauseable.setPaused(paused);
     };

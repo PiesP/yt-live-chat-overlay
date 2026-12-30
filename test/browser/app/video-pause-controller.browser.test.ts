@@ -42,9 +42,15 @@ describe('VideoPauseController', () => {
     video.dispatchEvent(new Event('enterpictureinpicture'));
     expect(setPaused).toHaveBeenLastCalledWith(true);
     setPaused.mockClear();
+    Object.defineProperty(video, 'paused', { configurable: true, value: true });
+    video.dispatchEvent(new Event('pause'));
+    expect(setPaused).toHaveBeenCalledExactlyOnceWith(true);
+
+    Object.defineProperty(video, 'paused', { configurable: true, value: false });
     video.dispatchEvent(new Event('play'));
     video.dispatchEvent(new Event('playing'));
 
+    expect(setPaused.mock.calls).toEqual([[true], [true], [true]]);
     expect(setPaused).not.toHaveBeenCalledWith(false);
 
     setPictureInPictureVideo(null);
