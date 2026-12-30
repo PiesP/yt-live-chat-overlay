@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { OverlaySettings } from '@app-types';
-import { resolveActiveLanguage, t } from '@i18n/index';
+import { getActiveLanguage, resolveActiveLanguage, t } from '@i18n/index';
 import { getRegularCardInsets } from '@renderer/layout/card-layout';
 import { estimateMessageDimensions } from '@renderer/shared';
 import {
@@ -133,6 +133,35 @@ describe('SettingsUiForm', () => {
 
   it('constructs without throwing', () => {
     expect(() => new SettingsUiForm(getSettings, onPreview)).not.toThrow();
+  });
+
+  it.each([
+    ['en', 'pending messages'],
+    ['ko', '대기 메시지'],
+    ['ja', '待機メッセージ'],
+    ['es', 'mensajes en espera'],
+    ['zh-CN', '待显示消息'],
+    ['ar', 'الرسائل المنتظرة'],
+  ] as const)('describes the pending background queue in %s', (language, pendingMessages) => {
+    const previous = getActiveLanguage();
+    resolveActiveLanguage(language);
+    const form = new SettingsUiForm(getSettings, onPreview);
+    const modal = document.createElement('dialog');
+    try {
+      document.body.appendChild(modal);
+      modal.append(...form.createModalContent());
+      form.setModal(modal);
+      form.populateForm(getSettings());
+      const input = modal.querySelector<HTMLInputElement>('input[name="backgroundQueueMax"]');
+      expect(input?.title).toBe(t('advanced.tabTrimTargetDesc'));
+      expect(input?.title).toContain(pendingMessages);
+      expect(input?.labels?.item(0)?.textContent).toContain(t('advanced.tabTrimTarget'));
+      expect([input?.min, input?.max, input?.value]).toEqual(['10', '500', '200']);
+    } finally {
+      form.destroy();
+      modal.remove();
+      resolveActiveLanguage(previous);
+    }
   });
 
   it('createModalContent returns an array of nodes', () => {

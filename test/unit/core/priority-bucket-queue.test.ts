@@ -215,13 +215,24 @@ describe('HighFirstPriorityBucketQueue', () => {
   });
 
   describe('trim', () => {
+    it('keeps edited ties in place and appends edits that change priority to their new bucket', () => {
+      queue.enqueue('first', 100);
+      queue.enqueue('second', 100);
+      queue.enqueue('third', 0);
+      queue.enqueue('fourth', 0);
+      expect(queue.replace('third', 'edited-third', 0, 0)).toBe(true);
+      expect(queue.replace('first', 'edited-first', 100, 0)).toBe(true);
+      expect(queue.trim(3)).toEqual(['edited-first']);
+      expect(queue.toArray()).toEqual(['second', 'edited-third', 'fourth']);
+    });
+
     it('removes lowest-priority items when over maxSize', () => {
       queue.enqueue('high', 200);
       queue.enqueue('mid', 100);
       queue.enqueue('low1', 0);
       queue.enqueue('low2', 0);
 
-      queue.trim(3);
+      expect(queue.trim(3)).toEqual(['low2']);
       expect(queue.size).toBe(3);
       const items: string[] = [];
       while (!queue.isEmpty) items.push(queue.dequeue()!);
@@ -231,7 +242,7 @@ describe('HighFirstPriorityBucketQueue', () => {
     it('does nothing when within maxSize', () => {
       queue.enqueue('a', 100);
       queue.enqueue('b', 0);
-      queue.trim(10);
+      expect(queue.trim(10)).toEqual([]);
       expect(queue.size).toBe(2);
     });
 

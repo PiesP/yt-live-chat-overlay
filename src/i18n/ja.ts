@@ -121,7 +121,7 @@ export const JA: Record<string, string> = {
   'advanced.maxQueueDepthDesc':
     'メッセージがドロップされる前の最大待機キュー深度 (50-1000, デフォルト 200)',
   'advanced.tabTrimTargetDesc':
-    'バックグラウンドタブ整理時の目標アクティブメッセージ数 (10-500, デフォルト 50)',
+    'タブがバックグラウンドにある間の最大待機メッセージ数 (10-500、デフォルト 50)',
   'advanced.maxMessageAgeDesc':
     'フェードアウト除去前の最大メッセージ寿命 (10-300秒, デフォルト 60000ms)',
   'danmaku.messageSpacingDesc':

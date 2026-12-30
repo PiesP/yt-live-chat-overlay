@@ -648,16 +648,6 @@ describe('CanvasRenderer shared owners', () => {
     });
   });
 
-  // ── setChatPanelOpen ─────────────────────────────────────────────────
-
-  describe('setChatPanelOpen', () => {
-    it('does not throw for panel changes', () => {
-      const r = createRenderer();
-      expect(() => r.setChatPanelOpen(true)).not.toThrow();
-      expect(() => r.setChatPanelOpen(false)).not.toThrow();
-    });
-  });
-
   // ── getMsSinceLastRenderActivity ─────────────────────────────────────
 
   describe('getMsSinceLastRenderActivity', () => {

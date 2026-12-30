@@ -31,7 +31,7 @@ describe('native page-script fixture adapter', () => {
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
   });
 
-  async function fixture() {
+  async function fixture(started = true) {
     const root = await mkdtemp(join(tmpdir(), 'yt-native-page-probe-'));
     roots.push(root);
     await mkdir(join(root, 'dist-extension'));
@@ -84,7 +84,21 @@ describe('native page-script fixture adapter', () => {
         return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
       },
     };
-    const context = { serviceWorkers: () => [worker] } as unknown as BrowserContext;
+    const foreign = {
+      url: () => 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/background.js',
+    };
+    let workers = started ? [foreign, worker] : [foreign];
+    const warmupPage = {
+      route: vi.fn(),
+      goto: vi.fn(async () => {
+        workers = [foreign, worker];
+      }),
+      close: vi.fn(async () => {
+        expect(scripting.executeScript).toBe(original);
+      }),
+    };
+    const newPage = vi.fn(async () => warmupPage);
+    const context = { serviceWorkers: () => workers, newPage } as unknown as BrowserContext;
     const install = () =>
       installNativePageScriptProbe({
         context,
@@ -99,6 +113,14 @@ describe('native page-script fixture adapter', () => {
       original,
       scripting,
       window,
+      warmupPage,
+      newPage,
+      setAmbiguous: () => {
+        workers = [worker, { ...worker }];
+      },
+      setRuntimeId: (id: string) => {
+        chrome.runtime.id = id;
+      },
       setTabUrl: (url: string | undefined) => {
         tabUrl = url;
       },
@@ -130,6 +152,33 @@ describe('native page-script fixture adapter', () => {
     expect(() =>
       assertInstrumentedPageScript(base, instrumented.replace('main()', 'other()'))
     ).toThrow();
+  });
+
+  it('wakes an idle extension on an owned page and closes it before installing', async () => {
+    const harness = await fixture(false);
+    const probe = await harness.install();
+    expect(harness.newPage).toHaveBeenCalledOnce();
+    expect(harness.warmupPage.route).toHaveBeenCalledWith('**/*', expect.any(Function));
+    expect(harness.warmupPage.goto).toHaveBeenCalledWith(
+      'https://www.youtube.com/watch?v=windowsNativePageScriptWarmup',
+      { waitUntil: 'domcontentloaded', timeout: 30_000 }
+    );
+    expect(harness.warmupPage.close).toHaveBeenCalledOnce();
+    await probe.assertReady();
+    await probe.restore();
+  });
+
+  it('rejects an ambiguous worker or mismatched runtime identity without warming', async () => {
+    const ambiguous = await fixture();
+    ambiguous.setAmbiguous();
+    await expect(ambiguous.install()).rejects.toThrow('identity is ambiguous');
+    expect(ambiguous.newPage).not.toHaveBeenCalled();
+
+    const mismatched = await fixture();
+    mismatched.setRuntimeId('b'.repeat(32));
+    await expect(mismatched.install()).rejects.toThrow();
+    expect(mismatched.newPage).not.toHaveBeenCalled();
+    expect(mismatched.scripting.executeScript).toBe(mismatched.original);
   });
 
   it('replaces one exact document injection and restores its owned wrapper', async () => {

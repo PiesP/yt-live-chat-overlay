@@ -176,7 +176,7 @@ export const KO: Record<string, string> = {
   'danmaku.topBottomDurationDesc':
     '상단/하단 모드 메시지의 고정 표시 시간 (1000-30000ms, 기본 4000)',
   'advanced.maxQueueDepthDesc': '메시지가 드롭되기 전 최대 대기 큐 깊이 (50-1000, 기본 200)',
-  'advanced.tabTrimTargetDesc': '백그라운드 탭 정리 시 목표 활성 메시지 수 (10-500, 기본 50)',
+  'advanced.tabTrimTargetDesc': '탭이 백그라운드에 있을 때 최대 대기 메시지 수 (10-500, 기본 50)',
   'advanced.maxMessageAgeDesc': '페이드아웃 제거 전 최대 메시지 수명 (10-300초, 기본 60000ms)',
   'danmaku.messageSpacingDesc':
     '연속 메시지 사이의 간격을 메시지 너비의 백분율로 표시 (2-30%, 기본 8)',

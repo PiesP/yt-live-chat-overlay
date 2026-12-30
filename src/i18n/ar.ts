@@ -107,7 +107,7 @@ export const AR: Record<string, string> = {
   'danmaku.maxScrollDuration': 'الحد الأقصى لمدة التمرير (مللي ثانية)',
   'danmaku.topBottomDuration': 'مدة أعلى/أسفل (مللي ثانية)',
   'advanced.maxQueueDepth': 'الحد الأقصى لعمق قائمة الانتظار',
-  'advanced.tabTrimTarget': 'هدف تقليم التبويب',
+  'advanced.tabTrimTarget': 'حد قائمة الانتظار في الخلفية',
   'advanced.maxMessageAge': 'الحد الأقصى لعمر الرسالة (مللي ثانية)',
   'danmaku.messageSpacing': 'تباعد الرسائل (%)',
   'danmaku.exitPaddingDesc':
@@ -121,7 +121,7 @@ export const AR: Record<string, string> = {
   'advanced.maxQueueDepthDesc':
     'الحد الأقصى لعمق قائمة الانتظار قبل إسقاط الرسائل (50-1000، الافتراضي 200)',
   'advanced.tabTrimTargetDesc':
-    'عدد الرسائل النشطة المستهدف عند تقليم التبويب الخلفي (10-500، الافتراضي 50)',
+    'الحد الأقصى لعدد الرسائل المنتظرة عندما تكون علامة التبويب في الخلفية (10-500، الافتراضي 50)',
   'advanced.maxMessageAgeDesc':
     'الحد الأقصى لعمر الرسالة قبل الإزالة التدريجية (10-300 ثانية، الافتراضي 60000 مللي ثانية)',
   'danmaku.messageSpacingDesc':

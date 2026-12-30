@@ -3016,6 +3016,52 @@ describe('Worker message protocol', () => {
       expect(internals.messageById.get(original.id)?.translatedText).toBeUndefined();
     });
 
+    it.each([100, 0])(
+      'trims pending edits by priority (%i) without counting edits as new admissions',
+      (replacementPriority) => {
+        const renderer = initializeRenderer();
+        const state = renderer as unknown as {
+          pendingQueue: WorkerMessage[];
+          messageById: Map<string, WorkerMessage>;
+          dropReasons: { queue_replaced: number };
+        };
+        renderer.handleMessage(
+          makeEvent({ type: 'updateConfig', config: { backgroundQueueMax: 10 } })
+        );
+        const messages = Array.from({ length: 11 }, (_, index) =>
+          makeWorkerMessage({ id: `pending-${index}`, priority: 100 })
+        );
+        renderer.handleMessage(makeEvent({ type: 'addMessages', messages }));
+        renderer.handleMessage(
+          makeEvent({
+            type: 'addMessages',
+            messages: [
+              {
+                ...messages[0],
+                actionType: 'replace',
+                text: 'edited first',
+                priority: replacementPriority,
+                trackDrops: false,
+              },
+              {
+                ...messages[10],
+                actionType: 'replace',
+                text: 'edited last',
+                trackDrops: false,
+              },
+            ],
+          })
+        );
+        expect(state.pendingQueue).toHaveLength(11);
+        renderer.handleMessage(makeEvent({ type: 'setBackgrounded', backgrounded: true }));
+        const retained = replacementPriority === 100 ? messages.slice(0, 10) : messages.slice(1);
+        expect(state.pendingQueue.map(({ id }) => id)).toEqual(retained.map(({ id }) => id));
+        const evictedId = replacementPriority === 100 ? 'pending-10' : 'pending-0';
+        expect(state.messageById.has(evictedId)).toBe(false);
+        expect(state.dropReasons.queue_replaced).toBe(0);
+      }
+    );
+
     it('stops user-paused animation frames and resumes only after every pause cause clears', () => {
       const renderer = initializeRenderer();
       const requestFrame = vi.mocked(requestAnimationFrame);

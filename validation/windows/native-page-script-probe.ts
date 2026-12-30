@@ -7,13 +7,71 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
 
-import type { BrowserContext, Worker } from '@playwright/test';
+import type { BrowserContext, Page, Worker } from '@playwright/test';
 
 const PAGE_SCRIPT_PATH = 'dist-extension/page-script.js';
 const ENTRY_MARKER = '\n\tmain();\n';
 const PROBE_KEY = '__ytWindowsNativePageScriptProbe';
 const GENERATION_KEY = `${PROBE_KEY}Generation`;
 const MAX_PAGE_SCRIPT_BYTES = 2_097_152;
+const WARMUP_URL = 'https://www.youtube.com/watch?v=windowsNativePageScriptWarmup';
+
+/** Start an idle MV3 worker through the installed content script on an owned page. */
+export async function prepareExactBackgroundWorker(
+  context: BrowserContext,
+  extensionId: string,
+  warmupUrl: string,
+  html: string
+): Promise<{ worker: Worker; warmupPage: Page | null }> {
+  assert.match(extensionId, /^[a-p]{32}$/);
+  const expectedUrl = `chrome-extension://${extensionId}/background.js`;
+  const exactWorker = (): Worker | undefined => {
+    const workers = context.serviceWorkers().filter((worker) => worker.url() === expectedUrl);
+    assert(workers.length <= 1, 'Installed extension background identity is ambiguous');
+    return workers[0];
+  };
+  const validate = async (worker: Worker): Promise<void> => {
+    assert.equal(worker.url(), expectedUrl);
+    assert.equal(await worker.evaluate('chrome.runtime.id'), extensionId);
+    assert.equal(exactWorker(), worker, 'Exact extension background worker is unavailable');
+  };
+  const existing = exactWorker();
+  if (existing) {
+    await validate(existing);
+    return { worker: existing, warmupPage: null };
+  }
+
+  const warmupPage = await context.newPage();
+  try {
+    await warmupPage.route('**/*', (route) => {
+      const url = new URL(route.request().url());
+      if (url.protocol === 'chrome-extension:' && url.hostname === extensionId)
+        return route.continue();
+      if (url.href === warmupUrl && route.request().resourceType() === 'document')
+        return route.fulfill({ status: 200, contentType: 'text/html', body: html });
+      return route.fulfill({ status: 204 });
+    });
+    await warmupPage.goto(warmupUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    const worker =
+      exactWorker() ??
+      (await context.waitForEvent('serviceworker', {
+        predicate: (candidate) => candidate.url() === expectedUrl,
+        timeout: 15_000,
+      }));
+    await validate(worker);
+    return { worker, warmupPage };
+  } catch (error) {
+    try {
+      await warmupPage.close();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        'Extension background activation and warmup cleanup failed'
+      );
+    }
+    throw error;
+  }
+}
 
 function sha256(source: string): string {
   return createHash('sha256').update(source).digest('hex');
@@ -219,14 +277,19 @@ export async function installNativePageScriptProbe({
   assertInstrumentedPageScript(base, instrumentedSource);
   const functionSource = `function() {\n${instrumentedSource}\n}`;
   new Script(`(${functionSource})`, { filename: 'native-page-script-probe-function.js' });
-  const expectedUrl = `chrome-extension://${extensionId}/background.js`;
-  const workers = context.serviceWorkers().filter((candidate) => candidate.url() === expectedUrl);
-  assert.equal(workers.length, 1, 'Exact extension background worker is unavailable');
-  const worker: Worker | undefined = workers[0];
-  assert(worker);
+  assert.notEqual(fixtureUrl, WARMUP_URL, 'The measured fixture must own a separate document');
+  const { worker, warmupPage } = await prepareExactBackgroundWorker(
+    context,
+    extensionId,
+    WARMUP_URL,
+    '<!doctype html><html lang="en"><title>Extension background warmup</title></html>'
+  );
+  // Finish the warmup before installing the one-document wrapper.
+  await warmupPage?.close();
   const token = randomUUID();
   const generation = randomUUID();
   const preflight = await worker.evaluate<string>(`(() => {
+    if (chrome.runtime.id !== ${JSON.stringify(extensionId)}) throw new Error('Extension identity changed');
     if (globalThis[${JSON.stringify(PROBE_KEY)}])
       throw new Error('Native page-script probe is already installed');
     globalThis[${JSON.stringify(GENERATION_KEY)}] = ${JSON.stringify(generation)};

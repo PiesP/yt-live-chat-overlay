@@ -369,9 +369,10 @@ export function isValidControlMessage(value: unknown): boolean {
     case 'updateConfig':
       return isSafeConfig(value.config);
     case 'setPaused':
-      return value.paused === true || value.paused === false;
     case 'setUserPaused':
-      return value.paused === true || value.paused === false;
+      return typeof value.paused === 'boolean';
+    case 'setBackgrounded':
+      return typeof value.backgrounded === 'boolean';
     case 'updateTranslation':
       return (
         typeof value.id === 'string' &&

@@ -87,15 +87,3 @@ export function getPaidCardWidthBounds(
   );
   return { min: Math.min(designMin, max), max };
 }
-
-/** Clamp an author name to the remaining inner width after its stable photo slot. */
-export function getAuthorNameMaxWidth(
-  innerWidth: number,
-  configuredMaxWidth: number,
-  authorPhotoUrl?: string
-): number {
-  return Math.max(
-    1,
-    Math.min(configuredMaxWidth, Math.max(1, innerWidth - getAuthorPhotoSlotWidth(authorPhotoUrl)))
-  );
-}

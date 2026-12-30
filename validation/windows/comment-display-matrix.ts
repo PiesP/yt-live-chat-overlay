@@ -12,6 +12,7 @@ import { resolveLimits } from '../../src/settings/limits.ts';
 import {
   installNativePageScriptProbe,
   type NativePageScriptProbe,
+  prepareExactBackgroundWorker,
 } from './native-page-script-probe.ts';
 import {
   canvasProbePrelude,
@@ -3819,52 +3820,13 @@ export async function prepareManagerFifoBackground(
   extensionId: string,
   html: string
 ): Promise<{ warmupPage: Page | null; activation: 'already-running' | 'owned-fixture' }> {
-  const expectedUrl = `chrome-extension://${extensionId}/background.js`;
-  const exactWorkers = () =>
-    context.serviceWorkers().filter((worker) => worker.url() === expectedUrl);
-  const existing = exactWorkers();
-  assert(existing.length <= 1, 'Installed extension background identity is ambiguous');
-  if (existing.length === 1) {
-    assert.equal(await existing[0]?.evaluate('chrome.runtime.id'), extensionId);
-    return { warmupPage: null, activation: 'already-running' };
-  }
-
-  // A fresh loadUnpacked return can precede MV3 activation. A separate owned
-  // watch document wakes the exact installed extension before its scoped
-  // page-script probe is inserted for the measured document.
-  const warmupPage = await context.newPage();
-  const warmupUrl = 'https://www.youtube.com/watch?v=windows387BackgroundWarmup';
-  try {
-    await warmupPage.route('**/*', (route) => {
-      const url = new URL(route.request().url());
-      if (url.protocol === 'chrome-extension:' && url.hostname === extensionId)
-        return route.continue();
-      if (url.href === warmupUrl && route.request().resourceType() === 'document')
-        return route.fulfill({ status: 200, contentType: 'text/html', body: html });
-      return route.fulfill({ status: 204 });
-    });
-    await warmupPage.goto(warmupUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-    const worker =
-      exactWorkers()[0] ??
-      (await context.waitForEvent('serviceworker', {
-        predicate: (candidate) => candidate.url() === expectedUrl,
-        timeout: 15_000,
-      }));
-    assert.equal(exactWorkers().length, 1, 'Exact installed background worker is unavailable');
-    assert.equal(worker.url(), expectedUrl);
-    assert.equal(await worker.evaluate('chrome.runtime.id'), extensionId);
-    return { warmupPage, activation: 'owned-fixture' };
-  } catch (error) {
-    try {
-      await warmupPage.close();
-    } catch (cleanupError) {
-      throw new AggregateError(
-        [error, cleanupError],
-        'Manager FIFO background activation and warmup cleanup failed'
-      );
-    }
-    throw error;
-  }
+  const { warmupPage } = await prepareExactBackgroundWorker(
+    context,
+    extensionId,
+    'https://www.youtube.com/watch?v=windows387BackgroundWarmup',
+    html
+  );
+  return { warmupPage, activation: warmupPage ? 'owned-fixture' : 'already-running' };
 }
 
 async function runOverloadBackend(options: {
