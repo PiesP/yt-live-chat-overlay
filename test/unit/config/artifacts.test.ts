@@ -14,6 +14,7 @@ import {
   checkArtifacts,
 } from '../../../scripts/check/artifacts';
 import { DISTRIBUTION_NOTICE_BANNER } from '../../../tooling/vite/distribution-notices';
+import { piespNotice } from './license-notice';
 
 const temporaryRoots: string[] = [];
 
@@ -100,16 +101,16 @@ describe('distributed license notices', () => {
     );
   });
 
-  it.each(['2026 PiesP', 'Jason Johnston', 'Unicode, Inc.'])(
-    'rejects a bundle missing the full notice for %s',
-    (holder) => {
-      const source = `${DISTRIBUTION_NOTICE_BANNER}\nrender();`;
-      expect(source).toContain(holder);
-      expect(() => assertDistributionNotice(source, 'sample.user.js')).not.toThrow();
-      const incomplete = source.replaceAll(holder, '');
-      expect(() => assertDistributionNotice(incomplete, 'sample.user.js')).toThrow(
-        'sample.user.js'
-      );
-    }
-  );
+  it.each([
+    piespNotice('LICENSE'),
+    piespNotice('packages/core/LICENSE'),
+    'Jason Johnston',
+    'Unicode, Inc.',
+  ])('rejects a bundle missing the full notice for %s', (holder) => {
+    const source = `${DISTRIBUTION_NOTICE_BANNER}\nrender();`;
+    expect(source).toContain(holder);
+    expect(() => assertDistributionNotice(source, 'sample.user.js')).not.toThrow();
+    const incomplete = source.replaceAll(holder, '');
+    expect(() => assertDistributionNotice(incomplete, 'sample.user.js')).toThrow('sample.user.js');
+  });
 });

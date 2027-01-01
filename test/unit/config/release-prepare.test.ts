@@ -19,6 +19,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { DISTRIBUTION_NOTICE_BANNER } from '../../../tooling/vite/distribution-notices';
+import { piespNotice } from './license-notice';
 
 const root = resolve(import.meta.dirname, '../../..');
 const temporaryRoots: string[] = [];
@@ -292,7 +293,7 @@ describe('release preparation artifact versions', () => {
 
   it.each([
     ['dist/yt-live-chat-overlay.user.js', 'Unicode, Inc.'],
-    ['dist-extension/LICENSE', '2026 PiesP'],
+    ['dist-extension/LICENSE', piespNotice('LICENSE')],
     ['dist-extension-firefox/THIRD_PARTY_NOTICES.txt', 'Jason Johnston'],
   ])('rejects an incomplete notice in %s and preserves the previous bundle', (file, holder) => {
     const fixtureRoot = createReleaseFixture();
