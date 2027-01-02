@@ -32,11 +32,10 @@ describe('project setup actions', () => {
       resolve(realpathSync(resolve(root, 'node_modules', name)), 'package.json');
     const dependency = (owner: string, name: string) =>
       realpathSync(createRequire(installedManifest(owner)).resolve(`${name}/package.json`));
-    const playwright = realpathSync(installedManifest('playwright'));
-    expect(dependency('@playwright/test', 'playwright')).toBe(playwright);
+    const playwright = dependency('@playwright/test', 'playwright');
     expect(dependency('@vitest/browser-playwright', 'playwright')).toBe(playwright);
     expect(dependency('@axe-core/playwright', 'playwright-core')).toBe(
-      dependency('playwright', 'playwright-core')
+      realpathSync(createRequire(playwright).resolve('playwright-core/package.json'))
     );
   });
 

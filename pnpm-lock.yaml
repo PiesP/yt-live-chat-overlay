@@ -42,7 +42,7 @@ importers:
         specifier: ^4.14.1
         version: 4.14.1(playwright-core@1.66.1(patch_hash=7e61cb7b5ddea522ee77a0807f8407a06ffc813eed75af081d501e59f488d62d))
       '@playwright/test':
-        specifier: ^1.66.1
+        specifier: 1.66.1
         version: 1.66.1
       '@types/node':
         specifier: ^26.6.12
@@ -53,9 +53,6 @@ importers:
       '@vitest/coverage-v8':
         specifier: 'catalog:'
         version: 5.1.2(@vitest/browser@5.1.2)(vitest@5.1.2)
-      playwright:
-        specifier: 1.66.1
-        version: 1.66.1
       vite:
         specifier: 'catalog:'
         version: '@voidzero-dev/vite-plus-core@8.4.5000(@types/node@26.6.12)'

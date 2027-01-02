@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 
-import type { Browser } from 'playwright';
+import type { Browser } from '@playwright/test';
 
 import type { bundle } from './subject.ts';
 import { cases, exercise, installProbe, messages, type CaseId } from './workloads.ts';
