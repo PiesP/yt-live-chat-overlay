@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { cpus, release, totalmem } from 'node:os';
 
-import { chromium } from 'playwright';
+import { chromium } from '@playwright/test';
 
 import { analyze, inputHash, pauses, schedule, type Pair } from './analysis.ts';
 import { sample } from './browser.ts';
